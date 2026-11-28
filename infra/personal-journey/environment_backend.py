@@ -165,12 +165,22 @@ class Backend:
             generations.append(int(match[1]))
         if len(set(generations)) != 1:
             raise Refused("Partial credential rollout requires readback, never replay")
+        entry_generations = []
+        for side in ("source", "target"):
+            deployment = json.loads(self.kube("-n", NAMESPACE, "get", "deployment", "orders-entry-" + side, "-o", "json"))
+            reference = next(v["secret"]["secretName"] for v in deployment["spec"]["template"]["spec"]["volumes"] if v["name"] == "tls")
+            match = re.fullmatch(r"orders-entry-tls-v([0-9]+)", reference)
+            if not match or deployment["metadata"]["labels"].get("sova.run") != RUN:
+                raise Refused("Unknown entry credential generation")
+            entry_generations.append(int(match[1]))
+        if len(set(entry_generations)) != 1:
+            raise Refused("Partial entry rollout requires independent readback")
         entry = json.loads(self.kube("-n", NAMESPACE, "get", "svc", "orders-entry", "-o", "json"))
         if entry["metadata"]["uid"] != SERVICE_UID or entry["spec"]["selector"] != {
             "sova.run": RUN, "sova.role": "edge", "sova.side": "source"
         }:
             raise Refused("A changed route cannot be reset as a restart")
-        return {"source_state": scope["source_state"], "input_generation": generations[0]}
+        return {"source_state": scope["source_state"], "input_generation": generations[0], "entry_generation": entry_generations[0]}
 
     def renew_inputs(self, old, new, until):
         self.script("reissue_canary_certificates.py", "--inputs", old, "--output", new, "--renew-until", until)
@@ -247,6 +257,10 @@ class Backend:
         identifier = self.ssm.send_command(InstanceIds=[INSTANCE], DocumentName="AWS-RunShellScript",
             Comment="Preserve current deadline; bounded grace on next personal boot",
             Parameters={"commands": [command], "executionTimeout": ["30"]})["Command"]["CommandId"]
+        receipt = Path(self.config["workspace"]) / ("boot-stop-" + identifier + ".json")
+        metadata = {"command_id": identifier, "instance": INSTANCE,
+                    "code_sha256": hashlib.sha256(code).hexdigest(), "status": "PENDING"}
+        atomic_json(receipt, metadata)
         end = time.monotonic() + 50
         while time.monotonic() < end:
             try:
@@ -256,10 +270,12 @@ class Backend:
                 continue
             if response["Status"] not in ("Pending", "InProgress", "Delayed"):
                 if response["Status"] != "Success":
+                    atomic_json(receipt, {**metadata, "status": response["Status"]})
                     raise Refused("Next-boot guard was not confirmed")
                 value = json.loads(response["StandardOutputContent"])
                 if value.get("next_boot_grace_seconds") != 480 or value.get("active_deadline_extended") is not False:
                     raise Refused("Next-boot guard response differs")
+                atomic_json(receipt, {**metadata, "status": "Success", "result": value})
                 return
             time.sleep(.5)
         raise Refused("Next-boot guard command did not settle")
@@ -290,6 +306,58 @@ class Backend:
         return {"source_stopped": True, "target_generation_unchanged": True, "product_work_counts": counts,
                 "source_command_id": request["command_id"], "source_command_status": response["Status"],
                 "business_migration_qualified": False, "observed_at": datetime.now(UTC).isoformat()}
+
+    def reconcile_entry_failure(self, state):
+        if self.verify_source()["State"]["Name"] != "stopped":
+            raise Refused("Source must be stopped")
+        directory = Path(state["directory"])
+        if self.guest("cat", "/etc/machine-id").decode().strip() != MACHINE:
+            raise Refused("Destination machine differs")
+        namespace = json.loads(self.kube("get", "ns", NAMESPACE, "-o", "json"))
+        if namespace["metadata"]["uid"] != NS_UID:
+            raise Refused("Destination namespace differs")
+        report = read_private(directory / "entry-renewal/result.json")
+        if report.get("patches") != [] or report.get("tls_only") is not True:
+            raise Refused("An actual or uncertain entry patch requires manual review")
+        old_reference, next_reference = report["previous_secret"], report["new_secret"]
+        if (not re.fullmatch(r"orders-entry-tls-v[0-9]+", old_reference)
+                or not re.fullmatch(r"orders-entry-tls-v[0-9]+", next_reference)):
+            raise Refused("Unknown entry references")
+        if self.kube("-n", NAMESPACE, "get", "secret", next_reference, "--ignore-not-found", "-o", "name").strip():
+            raise Refused("A new entry Secret exists; do not replay creation")
+        for name, volume, expected in [("orders-app", "input", "orders-app-input-v" + str(state["generation"])),
+                ("orders-db", "input", "orders-db-input-v" + str(state["generation"])),
+                ("orders-entry-source", "tls", old_reference), ("orders-entry-target", "tls", old_reference)]:
+            deployment = json.loads(self.kube("-n", NAMESPACE, "get", "deploy", name, "-o", "json"))
+            references = [v["secret"]["secretName"] for v in deployment["spec"]["template"]["spec"]["volumes"] if v["name"] == volume]
+            if references != [expected] or deployment["metadata"]["labels"].get("sova.run") != RUN:
+                raise Refused("Observed workload generation differs")
+        counts = self.kube("-n", NAMESPACE, "exec", "deployment/orders-db", "--", "psql", "-XAt", "-U", "postgres",
+                           "-d", "sj_control_b0be270e62", "-c", "SELECT (SELECT count(*) FROM sova_control.plans),(SELECT count(*) FROM sova_control.operations),(SELECT count(*) FROM sova_control.effects)").decode().strip()
+        if counts != "0|0|0":
+            raise Refused("Existing product work prevents reconciliation")
+        reviewed = read_private(directory / "network/reviewed-plan.json")
+        applied = read_private(directory / "network/apply-result.json")
+        rules = self.ec2.describe_security_group_rules(Filters=[{"Name": "group-id", "Values": [reviewed["source_group_id"]]}])["SecurityGroupRules"]
+        if set(applied["ingress_rule_ids"]) & {r["SecurityGroupRuleId"] for r in rules}:
+            raise Refused("Trial ingress still exists")
+        endpoint = json.loads(self.guest("cat", "/run/sova-wireguard-" + RUN + "/state.json"))
+        if (endpoint.get("applied") is not False or endpoint["public_key"] != reviewed["target"]["public_key"]
+                or endpoint["expires_at"] != reviewed["expires_at"]):
+            raise Refused("Target link closure not confirmed")
+        if any(x["ifname"] == "sova-b0be" for x in json.loads(self.guest("ip", "-j", "link", "show"))):
+            raise Refused("WireGuard link still present")
+        for path in directory.glob("*/processes.json"):
+            for record in read_private(path)["processes"]:
+                found = subprocess.run(["ps", "-p", str(record["pid"]), "-o", "command="], capture_output=True)
+                if found.returncode == 0 and hashlib.sha256(found.stdout).hexdigest() == record["command_sha256"]:
+                    raise Refused("Recorded bridge is still active")
+        service = json.loads(self.kube("-n", NAMESPACE, "get", "svc", "orders-entry", "-o", "json"))
+        if service["metadata"]["uid"] != SERVICE_UID or service["spec"]["selector"] != {"sova.run": RUN, "sova.role": "edge", "sova.side": "source"}:
+            raise Refused("Original route differs")
+        return {"source_stopped": True, "target_generation_confirmed": True, "entry_unchanged": True,
+                "network_removed": True, "bridges_gone": True, "product_work_counts": counts,
+                "observed_at": datetime.now(UTC).isoformat(), "business_migration_qualified": False}
 
     def remove_ingress(self, directory):
         receipt = directory / "apply-result.json"

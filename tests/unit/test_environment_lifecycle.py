@@ -43,7 +43,7 @@ class Backend:
 
     def preflight(self, *_):
         self.effect("preflight")
-        return {"source_state": self.source, "input_generation": 4}
+        return {"source_state": self.source, "input_generation": 4, "entry_generation": 3}
 
     def inspect(self):
         return {"source_state": self.source}
@@ -114,6 +114,7 @@ def test_ready_requires_every_observation_and_repeat_up_has_no_effect(module, co
     driver = module.Lifecycle(config, backend)
     state = driver.up(2)
     assert state["state"] == "READY" and state["generation"] == 5
+    assert state["entry_generation"] == 4  # independent from DB/app generation
     assert all(s["status"] == "CONFIRMED" for s in state["steps"])
     assert backend.workload_writes == 0
     calls = list(backend.calls)
@@ -321,6 +322,8 @@ def test_entry_preparation_generates_real_bounded_tls_without_route_input(module
     entry.prepare(root, output)
     document = module.read_private(output / "resources.json")
     assert [x["kind"] for x in document["items"]] == ["Secret"]
+    assert document["items"][0]["apiVersion"] == "v1"
+    assert document["items"][0]["type"] == "Opaque"
     leaf = x509.load_pem_x509_certificate(base64.b64decode(document["items"][0]["data"]["entry.pem"]))
     ca.public_key().verify(leaf.signature, leaf.tbs_certificate_bytes, ec.ECDSA(leaf.signature_hash_algorithm))
     assert leaf.not_valid_after_utc <= until
@@ -366,6 +369,22 @@ def test_source_reconciliation_never_covers_a_target_mutation(module, config):
     backend.reconcile_source_failure = lambda *_: pytest.fail("No provider action allowed")
     with pytest.raises(module.Refused, match="source-only"):
         driver.reconcile_source_failure()
+
+
+def test_entry_reconciliation_requires_every_independent_close_observation(module, config):
+    backend = Backend("entry")
+    driver = module.Lifecycle(config, backend)
+    with pytest.raises(RuntimeError):
+        driver.up(2)
+    flags = {key: True for key in ["source_stopped", "target_generation_confirmed", "entry_unchanged", "network_removed", "bridges_gone"]}
+    backend.reconcile_entry_failure = lambda _state: {**flags, "network_removed": False}
+    with pytest.raises(module.Refused):
+        driver.reconcile_entry_failure()
+    assert module.read_private(driver.active)["state"] == "NEEDS_RECONCILIATION"
+    backend.reconcile_entry_failure = lambda _state: flags
+    closed = driver.reconcile_entry_failure()
+    assert closed["state"] == "DOWN" and closed["failed_attempt_closed"]
+    assert module.read_private(Path(closed["directory"]) / "failed-closed.json")["final_outcome"] == "FAILED_CLOSED"
 
 
 def test_next_boot_grace_preserves_deadline_and_is_idempotent(module):

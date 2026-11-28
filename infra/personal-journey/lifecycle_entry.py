@@ -44,7 +44,7 @@ def prepare(inputs, output):
             .add_extension(x509.KeyUsage(True, False, False, False, False, False, False, False, False), critical=True)
             .sign(ca_key, hashes.SHA256()))
     pem = cert.public_bytes(serialization.Encoding.PEM) + key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
-    secret = {"kind": "Secret", "metadata": {"name": "orders-entry-tls", "namespace": "sj-" + RUN,
+    secret = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque", "metadata": {"name": "orders-entry-tls", "namespace": "sj-" + RUN,
               "labels": {"sova.run": RUN}}, "immutable": True,
               "data": {"entry.pem": base64.b64encode(pem).decode(), "ca.pem": base64.b64encode((inputs / "pki/ca.pem").read_bytes()).decode()}}
     atomic_json(output / "entry.json", {"run_id": RUN, "namespace": "sj-" + RUN,

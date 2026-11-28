@@ -173,13 +173,16 @@ class Lifecycle:
             if before["source_state"] != "stopped":
                 raise Refused("Source is not stopped; do not interfere with another session")
             generation = before["input_generation"]
+            entry_generation = before["entry_generation"]
             if type(generation) is not int or not 1 <= generation < 32:
                 raise Refused("Consecutive supported input generation required")
+            if type(entry_generation) is not int or not 1 <= entry_generation < 32:
+                raise Refused("Consecutive supported entry generation required")
             directory = self.root / ("run-" + utcnow().strftime("%Y%m%dT%H%M%S") + "-" + os.urandom(4).hex())
             private_directory(directory)
             journal = {"version": 1, "run_id": RUN, "account": ACCOUNT, "instance": INSTANCE,
                        "state": "STARTING", "expires_at": until, "directory": str(directory),
-                       "inputs": str(old_inputs), "generation": generation, "steps": [],
+                       "inputs": str(old_inputs), "generation": generation, "entry_generation": entry_generation, "steps": [],
                        "compute_start_attempted": False, "storage_deleted": False,
                        "migration_complete": False, "scope": "existing_application_data_plane"}
             atomic_json(self.active, journal)
@@ -208,7 +211,8 @@ class Lifecycle:
                 for mode in ("prepare", "review", "apply"):
                     step("network_" + mode, lambda mode=mode: self.backend.network(mode, new_inputs, network, self.config))
                 links = step("verify_four_TLS_paths", lambda: self.backend.connect(new_inputs, network, directory / "connections"))
-                entry = step("renew_entry_TLS", lambda: self.backend.renew_entry(new_inputs, directory / "entry", generation))
+                entry = step("renew_entry_TLS", lambda: self.backend.renew_entry(new_inputs, directory / "entry", entry_generation))
+                journal["entry_generation"] = entry_generation + 1
                 observation = step("verify_actual_entry", lambda: self.backend.verify_entry(new_inputs, links, entry, directory / "entry-connection"))
                 if observation.get("verified") is not True:
                     raise Refused("Actual entry verification did not confirm recovery")
@@ -293,6 +297,27 @@ class Lifecycle:
             if path.exists():
                 raise Refused("Never replace an existing failed-attempt receipt")
             atomic_json(path, closed)
+            state.update(state="DOWN", failed_attempt_closed=True, reconciliation=observation)
+            atomic_json(self.active, state)
+            return state
+
+    def reconcile_entry_failure(self):
+        with exclusive(self.root):
+            state = read_private(self.active)
+            self.validate_journal(state)
+            names = [x["name"] for x in state["steps"]]
+            if (state["state"] != "NEEDS_RECONCILIATION" or names != ["renew_local_PKI", "unlock_existing_volume",
+                    "renew_owned_source", "renew_owned_target", "network_prepare", "network_review", "network_apply",
+                    "verify_four_TLS_paths", "renew_entry_TLS"] or any(x["status"] != "CONFIRMED" for x in state["steps"][:-1])
+                    or state["steps"][-1]["status"] != "RUNNING"):
+                raise Refused("Only the fully cleaned, unchanged-entry failure is supported")
+            observation = self.backend.reconcile_entry_failure(state)
+            if not all(observation.get(k) is True for k in ("source_stopped", "target_generation_confirmed", "entry_unchanged", "network_removed", "bridges_gone")):
+                raise Refused("Incomplete independent entry-failure settlement")
+            path = Path(state["directory"]) / "failed-closed.json"
+            if path.exists():
+                raise Refused("Never replace a failed-attempt receipt")
+            atomic_json(path, {**state, "final_outcome": "FAILED_CLOSED", "reconciliation": observation})
             state.update(state="DOWN", failed_attempt_closed=True, reconciliation=observation)
             atomic_json(self.active, state)
             return state
