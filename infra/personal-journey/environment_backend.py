@@ -1,0 +1,335 @@
+"""Fixed personal AWS/VM operations for environment_lifecycle; no wipe API."""
+from datetime import UTC, datetime, timedelta
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import tarfile
+import time
+
+from environment_lifecycle import (ACCOUNT, CLUSTER, INFRA, INSTANCE, MACHINE, NAMESPACE,
+                                   NS_UID, RUN, SERVICE_UID, VM, Refused, atomic_json,
+                                   digest, private_directory, read_private)
+
+PROXY_DIGEST = "sha256:36cbd2f5e9db6d6a6a012baabf58dcf77a2aba30d31792e140951e693674b30e"
+
+
+def verify_scan(image_dir, now):
+    from prepare_canary import artifact
+    from scan_built_image import bind_config
+
+    image = artifact(image_dir)
+    summary = json.loads((image_dir / "scan-summary.json").read_text())
+    report_path = image_dir / "scan.json"
+    report = json.loads(report_path.read_text())
+    db = summary["vulnerability_db"]
+    at = datetime.fromisoformat(summary["observed_at"])
+    if (not at <= now <= at + timedelta(hours=24)
+            or not datetime.fromisoformat(db["UpdatedAt"].replace("Z", "+00:00")) <= now
+            < datetime.fromisoformat(db["NextUpdate"].replace("Z", "+00:00"))
+            or summary.get("suppression_used") is not False
+            or summary["scanner_report_sha256"] != digest(report_path)
+            or any(x.get("Vulnerabilities") for x in report.get("Results", []))
+            or not report.get("Results")):
+        raise Refused("Fresh unsuppressed exact-image scan required")
+    bind_config(image, report, image_dir / "canary.oci.tar")
+    with tarfile.open(image_dir / "canary.oci.tar") as archive:
+        member = archive.extractfile("blobs/sha256/" + image["manifest_digest"].removeprefix("sha256:"))
+        if member is None:
+            raise Refused("Actual OCI manifest required")
+        manifest_bytes = member.read(1_048_577)
+        if len(manifest_bytes) > 1_048_576 or "sha256:" + hashlib.sha256(manifest_bytes).hexdigest() != image["manifest_digest"]:
+            raise Refused("OCI manifest bytes differ")
+        if json.loads(manifest_bytes)["config"]["digest"] != image["config_digest"]:
+            raise Refused("Manifest config binding differs")
+    if image["manifest_digest"] != PROXY_DIGEST:
+        raise Refused("Different proxy requires explicit deployment qualification")
+    return image
+
+
+class Backend:
+    def __init__(self, config):
+        import boto3
+        from botocore.config import Config
+
+        self.config = config
+        self.session = boto3.Session(profile_name="default", region_name="ap-northeast-2")
+        self.api_config = Config(connect_timeout=5, read_timeout=20, retries={"max_attempts": 1})
+        self.ec2 = self.session.client("ec2", config=self.api_config)
+        self.ssm = self.session.client("ssm", config=self.api_config)
+        self.codes = {p.name: digest(p) for p in INFRA.glob("*.py")}
+
+    def check_code(self):
+        if {p.name: digest(p) for p in INFRA.glob("*.py")} != self.codes:
+            raise Refused("Maintenance code changed during execution")
+
+    def verify_source(self):
+        if self.session.client("sts", config=self.api_config).get_caller_identity()["Account"] != ACCOUNT:
+            raise Refused("Wrong personal AWS account")
+        item = self.ec2.describe_instances(InstanceIds=[INSTANCE])["Reservations"][0]["Instances"][0]
+        if ({t["Key"]: t["Value"] for t in item.get("Tags", [])}.get("RunId") != RUN
+                or item["VpcId"] != "vpc-002676b70ba0209fd"):
+            raise Refused("Owned source identity changed")
+        return item
+
+    def command(self, argv, *, timeout=60, data=None):
+        environment = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
+                       "PYTHONPATH": str(INFRA.parents[1] / "src") + os.pathsep + self.config["security_source"]}
+        result = subprocess.run([str(x) for x in argv], input=data, capture_output=True, timeout=timeout, env=environment)
+        if result.returncode:
+            # No CalledProcessError, argv or remote stdout is exposed.
+            raise Refused("Maintenance subcommand refused; exit=" + str(result.returncode))
+        return result.stdout
+
+    def guest(self, *args):
+        return self.command(["limactl", "shell", "--workdir=/", VM, "--", "sudo", "-n", *args], timeout=90)
+
+    def kube(self, *args):
+        return self.guest("/var/lib/rancher/rke2/bin/kubectl", "--kubeconfig", "/etc/rancher/rke2/rke2.yaml",
+                          "--request-timeout=15s", *args)
+
+    def inspect(self):
+        item = self.verify_source()
+        rows = [json.loads(x) for x in self.command(["limactl", "list", "--json"]).splitlines() if x]
+        vm = next((x for x in rows if x["name"] == VM), None)
+        return {"account": ACCOUNT, "run_id": RUN, "source_state": item["State"]["Name"],
+                "vm_state": vm["status"] if vm else "MISSING", "storage_deleted": False}
+
+    def assert_idle(self):
+        if self.verify_source()["State"]["Name"] == "stopped":
+            return
+        if self.guest("cat", "/etc/machine-id").decode().strip() != MACHINE:
+            raise Refused("Cannot establish destination identity before maintenance stop")
+        namespace = json.loads(self.kube("get", "ns", NAMESPACE, "-o", "json"))
+        if namespace["metadata"]["uid"] != NS_UID:
+            raise Refused("Destination namespace replaced")
+        counts = self.kube("-n", NAMESPACE, "exec", "deployment/orders-db", "--", "psql", "-XAt",
+                           "-U", "postgres", "-d", "sj_control_b0be270e62", "-c",
+                           "SELECT (SELECT count(*) FROM sova_control.plans),(SELECT count(*) FROM sova_control.operations),(SELECT count(*) FROM sova_control.effects)").decode().strip()
+        if counts != "0|0|0":
+            raise Refused("Existing product work prevents uncoordinated maintenance stop")
+
+    def script(self, name, *args, timeout=480):
+        self.check_code()
+        if name not in self.codes:
+            raise Refused("Only fixed maintenance scripts may execute")
+        return self.command([self.config["python"], INFRA / name, *args], timeout=timeout)
+
+    def preflight(self, inputs, config):
+        private_directory(config["workspace"])
+        scope = self.inspect()
+        if scope["source_state"] != "stopped" or scope["vm_state"] not in ("Running", "Stopped"):
+            raise Refused("Stopped owned source and existing VM required")
+        # Scanning must be completed before AWS is started. No stale scan is
+        # accepted just because an older maintenance run once passed.
+        verify_scan(Path(config["proxy_image"]), datetime.now(UTC))
+        if Path(config["proxy_scan"]) != Path(config["proxy_image"]) / "scan.json":
+            raise Refused("The proxy scan must belong to this exact local artifact")
+        item = json.loads((inputs / "identity.json").read_text())
+        if item["run_id"] != RUN or item["namespace"] != NAMESPACE:
+            raise Refused("Existing input identity changed")
+        if scope["vm_state"] == "Stopped":
+            atomic_json(Path(config["workspace"]) / "vm-start.json", {"vm": VM, "requested": True,
+                        "cloud_compute_started": False, "at": datetime.now(UTC).isoformat()})
+            self.command(["limactl", "start", VM], timeout=180)
+        if self.guest("cat", "/etc/machine-id").decode().strip() != MACHINE:
+            raise Refused("Destination machine replaced")
+        uids = json.loads(self.kube("get", "ns", "kube-system", NAMESPACE, "-o", "json"))
+        if {x["metadata"]["name"]: x["metadata"]["uid"] for x in uids["items"]} != {
+            "kube-system": CLUSTER, NAMESPACE: NS_UID
+        }:
+            raise Refused("Destination cluster or namespace replaced")
+        # Reopening a retained encrypted file is necessary before a stopped VM
+        # can answer DB checks. No formatting or namespace recreation is used.
+        self.unlock_volume(inputs)
+        self.kube("-n", NAMESPACE, "rollout", "status", "deployment/orders-db", "--timeout=60s")
+        counts = self.kube("-n", NAMESPACE, "exec", "deployment/orders-db", "--", "psql", "-XAt",
+                           "-U", "postgres", "-d", "sj_control_b0be270e62", "-c",
+                           "SELECT (SELECT count(*) FROM sova_control.plans),(SELECT count(*) FROM sova_control.operations),(SELECT count(*) FROM sova_control.effects)").decode().strip()
+        if counts != "0|0|0":
+            raise Refused("Existing product work requires coordinated credential handoff")
+        generations = []
+        for kind in ("app", "db"):
+            deploy = json.loads(self.kube("-n", NAMESPACE, "get", "deployment", "orders-" + kind, "-o", "json"))
+            if deploy["metadata"]["labels"].get("sova.run") != RUN:
+                raise Refused("Deployment ownership changed")
+            secret = next(v["secret"]["secretName"] for v in deploy["spec"]["template"]["spec"]["volumes"] if v["name"] == "input")
+            match = re.fullmatch("orders-" + kind + r"-input-v([0-9]+)", secret)
+            if not match:
+                raise Refused("Unknown credential generation")
+            generations.append(int(match[1]))
+        if len(set(generations)) != 1:
+            raise Refused("Partial credential rollout requires readback, never replay")
+        entry = json.loads(self.kube("-n", NAMESPACE, "get", "svc", "orders-entry", "-o", "json"))
+        if entry["metadata"]["uid"] != SERVICE_UID or entry["spec"]["selector"] != {
+            "sova.run": RUN, "sova.role": "edge", "sova.side": "source"
+        }:
+            raise Refused("A changed route cannot be reset as a restart")
+        return {"source_state": scope["source_state"], "input_generation": generations[0]}
+
+    def renew_inputs(self, old, new, until):
+        self.script("reissue_canary_certificates.py", "--inputs", old, "--output", new, "--renew-until", until)
+
+    def unlock_volume(self, inputs):
+        self.script("restore_volume.py", "--inputs", inputs, timeout=160)
+
+    def renew_source(self, inputs, output):
+        self.script("renew_source.py", "--inputs", inputs, "--artifacts", output)
+
+    def renew_target(self, inputs, output, generation):
+        self.script("renew_target.py", "--inputs", inputs, "--artifacts", output,
+                    "--previous-generation", generation, "--generation", generation + 1)
+
+    def network(self, mode, inputs, output, config):
+        self.script("personal_wireguard.py", mode, "--inputs", inputs, "--artifacts", output,
+                    "--proxy-image", config["proxy_image"], "--proxy-scan", config["proxy_scan"])
+
+    def connect(self, inputs, network, output):
+        self.script("connect_wireguard.py", "--inputs", inputs, "--wireguard", network, "--artifacts", output)
+        path = output / "connections.json"
+        data = read_private(path)
+        if data.get("ready") is not True or data.get("listener_only") is not False or len(data.get("checks", {})) != 4:
+            raise Refused("Real four-path TLS verification is incomplete")
+        self.pin_processes(data["children"], output)
+        return path
+
+    def renew_entry(self, inputs, output, generation):
+        self.script("lifecycle_entry.py", "prepare", "--inputs", inputs, "--output", output)
+        self.script("renew_entry.py", "--prepared", output, "--artifacts", output.parent / "entry-renewal",
+                    "--tls-only", "--previous-generation", generation, "--generation", generation + 1)
+        return output
+
+    def verify_entry(self, inputs, links, entry, output):
+        self.script("lifecycle_entry.py", "verify", "--inputs", inputs, "--connections", links, "--output", output)
+        return read_private(output / "result.json")
+
+    def pin_processes(self, children, directory):
+        records = []
+        for child in children:
+            pid = child["pid"]
+            command = self.command(["ps", "-p", pid, "-o", "command="])
+            if not command.strip().startswith(b"ssh ") or str(directory).encode() not in command:
+                raise Refused("Only this run's pinned SSH processes can be recorded")
+            records.append({"pid": pid, "command_sha256": hashlib.sha256(command).hexdigest(),
+                            "started": self.command(["ps", "-p", pid, "-o", "lstart="]).decode().strip()})
+        atomic_json(directory / "processes.json", {"processes": records})
+
+    def stop_source(self):
+        item = self.verify_source()
+        state = item["State"]["Name"]
+        if state == "stopped":
+            return
+        if state not in ("running", "pending", "stopping"):
+            raise Refused("Unexpected source state; no force stop")
+        if state != "stopping":
+            self.ec2.stop_instances(InstanceIds=[INSTANCE])
+        self.ec2.get_waiter("instance_stopped").wait(InstanceIds=[INSTANCE], WaiterConfig={"Delay": 5, "MaxAttempts": 40})
+        if self.verify_source()["State"]["Name"] != "stopped":
+            raise Refused("Source stop readback failed")
+
+    def remove_ingress(self, directory):
+        receipt = directory / "apply-result.json"
+        if not receipt.exists():
+            return
+        record = read_private(receipt)
+        reviewed = read_private(directory / "reviewed-plan.json")
+        if reviewed["run_id"] != RUN or reviewed["source_instance"] != INSTANCE:
+            raise Refused("Network cleanup belongs to another scope")
+        group = reviewed["source_group_id"]
+        source = self.verify_source()
+        if {x["GroupId"] for x in source["SecurityGroups"]} != {group}:
+            raise Refused("The recorded security group is no longer the source group")
+        attached = self.ec2.describe_network_interfaces(Filters=[{"Name": "group-id", "Values": [group]}])["NetworkInterfaces"]
+        if not attached or any(x.get("Attachment", {}).get("InstanceId") != INSTANCE for x in attached):
+            raise Refused("Recorded group is not exclusive to the owned source")
+        found = self.ec2.describe_security_group_rules(Filters=[{"Name": "group-id", "Values": [group]}])["SecurityGroupRules"]
+        rules = {x["SecurityGroupRuleId"]: x for x in found}
+        revoke = []
+        for identifier in record.get("ingress_rule_ids", []):
+            if identifier not in rules:
+                continue
+            rule = rules[identifier]
+            tags = {t["Key"]: t["Value"] for t in rule.get("Tags", [])}
+            if (rule["IsEgress"] or rule["IpProtocol"] != "udp" or rule.get("FromPort") != 51820
+                    or rule.get("ToPort") != 51820 or rule.get("CidrIpv4") != reviewed["client_ip"] + "/32"
+                    or tags.get("RunId") != RUN or tags.get("Purpose") != "wireguard-personal-data-plane"):
+                raise Refused("Network rule identity changed; do not revoke")
+            revoke.append(identifier)
+        if revoke:
+            self.ec2.revoke_security_group_ingress(GroupId=group, SecurityGroupRuleIds=revoke)
+        remaining = self.ec2.describe_security_group_rules(Filters=[{"Name": "group-id", "Values": [group]}])["SecurityGroupRules"]
+        if set(record.get("ingress_rule_ids", [])) & {r["SecurityGroupRuleId"] for r in remaining}:
+            raise Refused("Recorded ingress rule still exists")
+        # Interface cleanup is performed only for a complete matching endpoint.
+        self.remove_target_endpoint(reviewed)
+
+    def remove_target_endpoint(self, reviewed):
+        from wireguard_endpoint import expired_archive_suffix
+        raw = self.guest("cat", "/run/sova-wireguard-" + RUN + "/state.json")
+        state = json.loads(raw)
+        if state["public_key"] != reviewed["target"]["public_key"] or state["expires_at"] != reviewed["expires_at"]:
+            raise Refused("Current target endpoint belongs to another run window")
+        if not state.get("applied"):
+            expired_archive_suffix(state, "target", datetime.now(UTC))
+            return
+        payload = {"side": "target", "action": "remove", "expires_at": reviewed["expires_at"], "removal_reason": "operator_stop"}
+        program = "import io,sys;sys.stdin=io.StringIO(" + repr(json.dumps(payload)) + ");exec(" + repr((INFRA / "wireguard_endpoint.py").read_text()) + ")"
+        self.guest("python3", "-c", program)
+
+    def stop_bridges(self, directory):
+        records = []
+        for file in directory.glob("*/processes.json"):
+            records.extend(read_private(file)["processes"])
+        for file in directory.glob("*/process.json"):
+            records.append(read_private(file))
+        for record in records:
+            pid = record["pid"]
+            if type(pid) is not int or pid <= 1:
+                raise Refused("Invalid recorded process identity")
+            result = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True)
+            if result.returncode:
+                continue
+            started = self.command(["ps", "-p", pid, "-o", "lstart="]).decode().strip()
+            if (hashlib.sha256(result.stdout).hexdigest() != record["command_sha256"]
+                    or started != record["started"] or not result.stdout.strip().startswith(b"ssh ")
+                    or str(directory).encode() not in result.stdout):
+                raise Refused("PID reused or bridge identity changed; do not signal")
+            os.kill(pid, signal.SIGTERM)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                check = subprocess.run(["ps", "-p", str(pid), "-o", "stat="], capture_output=True)
+                if check.returncode or check.stdout.strip().startswith(b"Z"):
+                    break
+                time.sleep(.1)
+            else:
+                raise Refused("Recorded bridge did not exit after SIGTERM; no force kill")
+
+
+def refresh_proxy(config):
+    """Fresh scan in a new local directory; preserve every earlier receipt."""
+    workspace = private_directory(config["workspace"])
+    trivy = Path(config["trivy"])
+    if digest(trivy) != config["trivy_sha256"]:
+        raise Refused("Pinned scanner changed")
+    output = workspace / ("proxy-scan-" + os.urandom(8).hex())
+    private_directory(output)
+    original = Path(config["proxy_image"])
+    for name in ("image.json", "canary.oci.tar"):
+        source = original / name
+        if source.is_symlink():
+            raise Refused("Unexpected image symlink")
+        shutil.copyfile(source, output / name)
+    cache = workspace / "trivy-cache"
+    private_directory(cache)
+    for argv in ([str(trivy), "image", "--cache-dir", str(cache), "--download-db-only"],
+                 [config["python"], str(INFRA / "scan_built_image.py"), "--image", str(output),
+                  "--trivy", str(trivy), "--cache", str(cache)]):
+        result = subprocess.run(argv, capture_output=True, timeout=240)
+        if result.returncode:
+            raise Refused("Fresh proxy scan failed before AWS start; no old PASS fallback")
+    verify_scan(output, datetime.now(UTC))
+    return {**config, "proxy_image": str(output), "proxy_scan": str(output / "scan.json")}
