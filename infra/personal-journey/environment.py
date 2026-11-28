@@ -15,7 +15,7 @@ DEFAULT = ROOT / ".local-notes/environment/config.json"
 def main(argv=None):
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("plan", "status", "up", "down"), nargs="?", default="plan")
+    parser.add_argument("operation", choices=("plan", "status", "up", "down", "reconcile-source-failure"), nargs="?", default="plan")
     parser.add_argument("--config", type=Path, default=DEFAULT)
     parser.add_argument("--hours", type=int, default=2)
     args = parser.parse_args(argv)
@@ -43,7 +43,8 @@ def main(argv=None):
                 plan(config, args.hours)
                 config = refresh_proxy(config)
             lifecycle = Lifecycle(config, Backend(config))
-            result = {"status": lifecycle.status, "up": lambda: lifecycle.up(args.hours), "down": lifecycle.down}[args.operation]()
+            result = {"status": lifecycle.status, "up": lambda: lifecycle.up(args.hours), "down": lifecycle.down,
+                      "reconcile-source-failure": lifecycle.reconcile_source_failure}[args.operation]()
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     except Exception as error:

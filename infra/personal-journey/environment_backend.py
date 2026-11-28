@@ -1,6 +1,7 @@
 """Fixed personal AWS/VM operations for environment_lifecycle; no wipe API."""
 from datetime import UTC, datetime, timedelta
 import hashlib
+import base64
 import json
 import os
 from pathlib import Path
@@ -225,11 +226,70 @@ class Backend:
             return
         if state not in ("running", "pending", "stopping"):
             raise Refused("Unexpected source state; no force stop")
+        guard_error = None
+        if state == "running":
+            try:
+                self.persist_boot_guard()
+            except Exception as exc:
+                guard_error = type(exc).__name__
         if state != "stopping":
             self.ec2.stop_instances(InstanceIds=[INSTANCE])
         self.ec2.get_waiter("instance_stopped").wait(InstanceIds=[INSTANCE], WaiterConfig={"Delay": 5, "MaxAttempts": 40})
         if self.verify_source()["State"]["Name"] != "stopped":
             raise Refused("Source stop readback failed")
+        if guard_error:
+            raise Refused("Source stopped, but next-boot guard requires independent readback")
+
+    def persist_boot_guard(self):
+        self.check_code()
+        code = (INFRA / "environment_boot_guard.py").read_bytes()
+        command = "python3 -c \"import base64;exec(base64.b64decode('" + base64.b64encode(code).decode() + "'))\""
+        identifier = self.ssm.send_command(InstanceIds=[INSTANCE], DocumentName="AWS-RunShellScript",
+            Comment="Preserve current deadline; bounded grace on next personal boot",
+            Parameters={"commands": [command], "executionTimeout": ["30"]})["Command"]["CommandId"]
+        end = time.monotonic() + 50
+        while time.monotonic() < end:
+            try:
+                response = self.ssm.get_command_invocation(CommandId=identifier, InstanceId=INSTANCE)
+            except self.ssm.exceptions.InvocationDoesNotExist:
+                time.sleep(.5)
+                continue
+            if response["Status"] not in ("Pending", "InProgress", "Delayed"):
+                if response["Status"] != "Success":
+                    raise Refused("Next-boot guard was not confirmed")
+                value = json.loads(response["StandardOutputContent"])
+                if value.get("next_boot_grace_seconds") != 480 or value.get("active_deadline_extended") is not False:
+                    raise Refused("Next-boot guard response differs")
+                return
+            time.sleep(.5)
+        raise Refused("Next-boot guard command did not settle")
+
+    def reconcile_source_failure(self, state):
+        if self.verify_source()["State"]["Name"] != "stopped":
+            raise Refused("Only an independently stopped source may be reconciled")
+        request = read_private(Path(state["directory"]) / "source/command.json")
+        if request["instance"] != INSTANCE:
+            raise Refused("Recorded source command belongs to another instance")
+        response = self.ssm.get_command_invocation(CommandId=request["command_id"], InstanceId=INSTANCE)
+        if response["Status"] not in ("Success", "Failed", "Cancelled", "TimedOut"):
+            raise Refused("Pending remote work must not resume after a new boot")
+        if self.guest("cat", "/etc/machine-id").decode().strip() != MACHINE:
+            raise Refused("Destination identity changed")
+        namespace = json.loads(self.kube("get", "ns", NAMESPACE, "-o", "json"))
+        if namespace["metadata"]["uid"] != NS_UID:
+            raise Refused("Destination namespace replaced")
+        for kind in ("app", "db"):
+            deployment = json.loads(self.kube("-n", NAMESPACE, "get", "deploy", "orders-" + kind, "-o", "json"))
+            references = [v["secret"]["secretName"] for v in deployment["spec"]["template"]["spec"]["volumes"] if v["name"] == "input"]
+            if references != ["orders-" + kind + "-input-v" + str(state["generation"])]:
+                raise Refused("Target changed after the source failure")
+        counts = self.kube("-n", NAMESPACE, "exec", "deployment/orders-db", "--", "psql", "-XAt", "-U", "postgres",
+                           "-d", "sj_control_b0be270e62", "-c", "SELECT (SELECT count(*) FROM sova_control.plans),(SELECT count(*) FROM sova_control.operations),(SELECT count(*) FROM sova_control.effects)").decode().strip()
+        if counts != "0|0|0":
+            raise Refused("Product work prevents maintenance reconciliation")
+        return {"source_stopped": True, "target_generation_unchanged": True, "product_work_counts": counts,
+                "source_command_id": request["command_id"], "source_command_status": response["Status"],
+                "business_migration_qualified": False, "observed_at": datetime.now(UTC).isoformat()}
 
     def remove_ingress(self, directory):
         receipt = directory / "apply-result.json"
@@ -268,6 +328,7 @@ class Backend:
         self.remove_target_endpoint(reviewed)
 
     def remove_target_endpoint(self, reviewed):
+        self.check_code()
         from wireguard_endpoint import expired_archive_suffix
         raw = self.guest("cat", "/run/sova-wireguard-" + RUN + "/state.json")
         state = json.loads(raw)

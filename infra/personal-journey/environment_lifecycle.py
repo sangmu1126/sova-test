@@ -271,3 +271,28 @@ class Lifecycle:
                 return state
             return {"state": "DOWN", "source_stopped": True, "storage_deleted": False,
                     "existing_untracked_local_processes_untouched": True}
+
+    def reconcile_source_failure(self):
+        """Close one stopped source-only attempt, with new independent reads.
+
+        Never covers a target rollout, network effect or a running source.
+        The failed attempt remains in its immutable per-run close receipt.
+        """
+        with exclusive(self.root):
+            state = read_private(self.active)
+            self.validate_journal(state)
+            if state["state"] != "NEEDS_RECONCILIATION" or [x["name"] for x in state["steps"]] != [
+                "renew_local_PKI", "unlock_existing_volume", "renew_owned_source"
+            ] or [x["status"] for x in state["steps"]] != ["CONFIRMED", "CONFIRMED", "RUNNING"]:
+                raise Refused("Only the source-only failure has an automated reconciliation contract")
+            observation = self.backend.reconcile_source_failure(state)
+            if observation.get("source_stopped") is not True or observation.get("target_generation_unchanged") is not True:
+                raise Refused("Independent stopped-source/unchanged-target observations required")
+            closed = {**state, "final_outcome": "FAILED_CLOSED", "reconciliation": observation}
+            path = Path(state["directory"]) / "failed-closed.json"
+            if path.exists():
+                raise Refused("Never replace an existing failed-attempt receipt")
+            atomic_json(path, closed)
+            state.update(state="DOWN", failed_attempt_closed=True, reconciliation=observation)
+            atomic_json(self.active, state)
+            return state

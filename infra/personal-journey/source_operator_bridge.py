@@ -12,10 +12,24 @@ from pathlib import Path
 import re
 import socket
 import subprocess
+import time
 
 
 def call(*args, check=True):
     return subprocess.run(args, check=check, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def wait_tcp(host, port, *, seconds=30):
+    """Only readiness observations repeat; firewall/address changes never do."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            with socket.create_connection((host, port), timeout=min(1, max(.01, deadline - time.monotonic()))):
+                return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Owned workload TCP readiness deadline exceeded") from None
+            time.sleep(.2)
 
 
 def main():
@@ -52,10 +66,10 @@ def main():
         call("iptables", "-I", "INPUT", "1", "-i", bridge, "-s", "10.246.0.0/24", "-j", chain)
         call("iptables", "-I", "FORWARD", "1", "-i", bridge, "!", "-o", bridge, "-j", "DROP")
         call("ip", "address", "add", "10.246.0.1/24", "dev", bridge)
-        with socket.create_connection(("10.246.0.10", 5432), timeout=3):
-            result["host_to_db_tcp"] = True
-        with socket.create_connection(("10.246.0.20", 8080), timeout=3):
-            result["host_to_app_tcp"] = True
+        wait_tcp("10.246.0.10", 5432)
+        result["host_to_db_tcp"] = True
+        wait_tcp("10.246.0.20", 8080)
+        result["host_to_app_tcp"] = True
         result["applied"] = True
         (root / "operator-bridge.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result))

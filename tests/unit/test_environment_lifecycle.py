@@ -340,3 +340,91 @@ def test_storage_delete_is_not_a_cli_operation(tmp_path):
     result = subprocess.run([sys.executable, str(INFRA / "environment.py"), "destroy"], capture_output=True)
     assert result.returncode == 2
     assert b"invalid choice" in result.stderr
+
+
+def test_failed_source_attempt_requires_fresh_readback_before_new_window(module, config):
+    backend = Backend("source")
+    driver = module.Lifecycle(config, backend)
+    with pytest.raises(RuntimeError):
+        driver.up(2)
+    backend.reconcile_source_failure = lambda _state: {"source_stopped": False, "target_generation_unchanged": True}
+    with pytest.raises(module.Refused):
+        driver.reconcile_source_failure()
+    assert module.read_private(driver.active)["state"] == "NEEDS_RECONCILIATION"
+    backend.reconcile_source_failure = lambda _state: {"source_stopped": True, "target_generation_unchanged": True}
+    state = driver.reconcile_source_failure()
+    assert state["state"] == "DOWN" and state["error_type"] == "RuntimeError"
+    preserved = module.read_private(Path(state["directory"]) / "failed-closed.json")
+    assert preserved["final_outcome"] == "FAILED_CLOSED" and preserved["steps"][-1]["status"] == "RUNNING"
+
+
+def test_source_reconciliation_never_covers_a_target_mutation(module, config):
+    backend = Backend("target")
+    driver = module.Lifecycle(config, backend)
+    with pytest.raises(RuntimeError):
+        driver.up(2)
+    backend.reconcile_source_failure = lambda *_: pytest.fail("No provider action allowed")
+    with pytest.raises(module.Refused, match="source-only"):
+        driver.reconcile_source_failure()
+
+
+def test_next_boot_grace_preserves_deadline_and_is_idempotent(module):
+    guard = importlib.import_module("environment_boot_guard")
+    text = "[Unit]\nDescription=Old timer\n[Timer]\nOnCalendar=2026-11-20 13:20:00 UTC\nPersistent=true\nUnit=sova-expiry.service\n[Install]\nWantedBy=timers.target\n"
+    service = "[Service]\nExecStart=/usr/bin/systemctl poweroff\n"
+    new = guard.prepare_unit(text, service, module.RUN)
+    assert "OnCalendar=2026-11-20 13:20:00 UTC" in new
+    assert "OnBootSec=8min\n" in new and "Persistent=false\n" in new
+    assert guard.prepare_unit(new, service, module.RUN) == new
+    assert "2026-11-29" not in new  # no silent extension of the absolute window
+
+
+@pytest.mark.parametrize("changed", ["run", "service", "duplicate", "unknown_timer"])
+def test_boot_grace_rejects_unowned_or_unknown_units(module, changed):
+    guard = importlib.import_module("environment_boot_guard")
+    text = "[Unit]\nDescription=Old\n[Timer]\nOnCalendar=2026-11-20 13:20:00 UTC\nPersistent=true\nUnit=sova-expiry.service\n[Install]\nWantedBy=timers.target\n"
+    service = "[Service]\nExecStart=/usr/bin/systemctl poweroff\n"
+    run = module.RUN
+    if changed == "run":
+        run = "other"
+    elif changed == "service":
+        service = "[Service]\nExecStart=/bin/true\n"
+    elif changed == "duplicate":
+        text += "[Timer]\nPersistent=false\n"
+    else:
+        text += "[Timer]\nOnUnitActiveSec=24h\n"
+    with pytest.raises(ValueError):
+        guard.prepare_unit(text, service, run)
+
+
+def test_tcp_readiness_repeats_reads_but_never_reapplies_network(module, monkeypatch):
+    bridge = importlib.import_module("source_operator_bridge")
+    calls = []
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+    def connect(*args, **kwargs):
+        calls.append(args[0])
+        if len(calls) < 3:
+            raise ConnectionRefusedError
+        return Connection()
+
+    monkeypatch.setattr(bridge.socket, "create_connection", connect)
+    monkeypatch.setattr(bridge.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(bridge, "call", lambda *_a, **_kw: pytest.fail("Readiness cannot mutate network"))
+    bridge.wait_tcp("10.246.0.20", 8080)
+    assert calls == [("10.246.0.20", 8080)] * 3
+
+
+def test_tcp_readiness_stays_bounded_when_workload_never_listens(module, monkeypatch):
+    bridge = importlib.import_module("source_operator_bridge")
+    now = iter([0, 0, 31])
+    monkeypatch.setattr(bridge.time, "monotonic", lambda: next(now))
+    monkeypatch.setattr(bridge.socket, "create_connection", lambda *_a, **_kw: (_ for _ in ()).throw(ConnectionRefusedError()))
+    with pytest.raises(RuntimeError, match="deadline"):
+        bridge.wait_tcp("10.246.0.20", 8080)
