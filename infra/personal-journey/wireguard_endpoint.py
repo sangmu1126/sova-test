@@ -53,9 +53,11 @@ def expired_archive_suffix(state, side, now):
     """Only a completed automatic cleanup may be reconciled for a new window."""
     until = datetime.fromisoformat(state["expires_at"])
     removed = datetime.fromisoformat(state["removed_at"])
+    manually_closed = state.get("removal_reason") == "operator_stop"
     if (side not in ("source", "target") or state.get("run_id") != RUN or state.get("side") != side
             or state.get("applied") is not False or state.get("private_key_persistent") is not False
-            or until.tzinfo is None or removed.tzinfo is None or not until <= removed <= now):
+            or until.tzinfo is None or removed.tzinfo is None or removed > now
+            or (not manually_closed and removed < until)):
         raise ValueError("Only an expired, removed, owned endpoint may be archived")
     if len(base64.b64decode(state["public_key"], validate=True)) != 32:
         raise ValueError("Expired public endpoint identity required")
@@ -179,6 +181,9 @@ def main():
                   "transfer": call("wg", "show", INTERFACE, "transfer").stdout.decode().strip(),
                   "key_file_exists": key.exists()}
     elif action == "remove":
+        reason = data.get("removal_reason", "expiry")
+        if reason not in ("expiry", "operator_stop"):
+            raise ValueError("Explicit bounded cleanup reason required")
         result = json.loads(state.read_text())
         if (result.get("run_id") != RUN or result.get("side") != side or not result.get("applied")
                 or result.get("expires_at") != until.isoformat()):
@@ -212,7 +217,7 @@ def main():
                     raise ValueError("Passthrough identity changed; do not stop it")
                 if container["State"].get("Running"):
                     call(*base, "stop", "--time", "5", name)
-        result.update(applied=False, removed_at=datetime.now(UTC).isoformat())
+        result.update(applied=False, removed_at=datetime.now(UTC).isoformat(), removal_reason=reason)
         state.write_text(json.dumps(result)+"\n")
     else:
         raise ValueError("Only explicit prepare/apply/observe/remove modes supported")
