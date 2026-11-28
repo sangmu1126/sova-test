@@ -231,7 +231,6 @@ resource "aws_instance" "source" {
       error_message = "The source deadline must be in the future and at most eight hours away."
     }
   }
-  depends_on = [aws_route_table_association.source, aws_iam_role_policy_attachment.ssm]
 }
 
 output "source_instance" { value = aws_instance.source.id }
