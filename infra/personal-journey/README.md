@@ -14,6 +14,8 @@ AMI는 [AWS의 공용 SSM 파라미터](https://docs.aws.amazon.com/AWSEC2/lates
 
 ## 비용과 보존
 
+기존 데이터를 유지하는 단일 명령은 [개인 환경 재개·중지 자동화](../../docs/personal-environment-lifecycle.md)를 따른다. `bin/sova-env up --hours 2`와 `bin/sova-env down`은 제품 이전·승인과 분리된 운영자 유지보수이며, 클라우드 저장소 삭제를 실행하지 않는다.
+
 현재 보존·과금 상태와 전체 재기동의 미검증 항목은 [2026-11-29 점검 기록](../../docs/development/personal-resource-hibernation-2026-11-29.md)을 따른다. Terraform 검증 통과는 앱·인증서·연결·암호화 볼륨까지의 일괄 복구 통과가 아니다.
 
 - 한 대의 `t4g.small`에 앞으로 최대 8시간 이내의 절대 정지 시각을 둔다. 타이머는 재부팅 시 수명을 연장하지 않는다. 이는 컴퓨트 시간 제한이며 청구액 상한이 아니다. 정지 상태와 타이머 동작은 별도 관측한다.

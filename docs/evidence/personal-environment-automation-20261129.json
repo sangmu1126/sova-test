@@ -1,0 +1,186 @@
+{
+  "version": 1,
+  "recorded_at": "2026-11-28T16:59:21.028617+00:00",
+  "scope": "Personal fixed AWS/VM app data-plane maintenance; no product migration or cold archive restore",
+  "final_code_commit": "38f7501d1379ab3b4e816a7d08515e43a1c17cbe",
+  "successful_live_up_code_commit": "1368840b2450be6e63907f28e99785faad75be2b",
+  "scripts_match_final_committed_bytes": true,
+  "files_sha256": {
+    "bin/sova-env": "b8b983a889cae3db26c65294a1556f1f5577fc649093bfc8a39d0a9acf39edd8",
+    "infra/personal-journey/environment.py": "0ccca60626facee7451d66b424f80e2a865096ba6a2eb85cd27e41ea5c63d226",
+    "infra/personal-journey/environment_backend.py": "b784738a5ab2c76cef5f17bb2dcaa3a0a7769cf327892675366d76fde9693cd3",
+    "infra/personal-journey/environment_boot_guard.py": "5722dcf6992cbe68f7df4d1c42380b579ac65ab490de663dedc2510c41880730",
+    "infra/personal-journey/environment_lifecycle.py": "59fcd22910d2f04d1e2602d081370c090e04725283d67e2ac49ba3d49903c447",
+    "infra/personal-journey/restore_volume.py": "373a4c5e33c84f670fa8ea9695ed2d23cb969b07a15adbf719b64977a087c21c",
+    "infra/personal-journey/lifecycle_entry.py": "961f0f58ed84fa7e8db99d520e6337ad887006fd1575b00c7eb294ee2ac58351",
+    "infra/personal-journey/source_operator_bridge.py": "d75d13408de4810b70a9f8a54cf509f81f828544abbf2e654700f29ac70cee6e",
+    "infra/personal-journey/wireguard_endpoint.py": "df7599e2f8d1fe279831f57d2aa33082170a2733d7ab3ab41ba509b03702cf0e",
+    "tests/unit/test_environment_lifecycle.py": "4d8e37574e7f70a8940c6dcec3b89777c0159b3014b6b4f87991d5a0de1e0cbb",
+    "tests/unit/test_environment_scan.py": "8200ea4086f616bdf7484f60ce5fad7e6caaca1b743fe41240849fd052a9781d"
+  },
+  "local_unit": {
+    "tests": 1461,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "local_unit_passed": 1461,
+  "live_up": {
+    "state": "READY",
+    "confirmed_steps": [
+      "renew_local_PKI",
+      "unlock_existing_volume",
+      "renew_owned_source",
+      "renew_owned_target",
+      "network_prepare",
+      "network_review",
+      "network_apply",
+      "verify_four_TLS_paths",
+      "renew_entry_TLS",
+      "verify_actual_entry"
+    ],
+    "source_data_rows_preserved": [
+      1,
+      1,
+      1
+    ],
+    "four_tls_paths": {
+      "source_db": {
+        "verified_tls": true,
+        "counts": [
+          1,
+          1,
+          1
+        ]
+      },
+      "source_app": {
+        "verified_tls": true,
+        "http_status": 200,
+        "body": {
+          "application_id": "orders-b0be270e62",
+          "side": "source"
+        }
+      },
+      "target_db": {
+        "verified_tls": true,
+        "counts": [
+          0,
+          0,
+          0
+        ]
+      },
+      "target_app": {
+        "verified_tls": true,
+        "http_status": 200,
+        "body": {
+          "application_id": "orders-b0be270e62",
+          "side": "target"
+        }
+      }
+    },
+    "entry": {
+      "verified": true,
+      "answers": [
+        "source_orders",
+        "source_orders",
+        "source_orders"
+      ],
+      "service_uid": "c5565701-1035-4140-aaf1-e6442a89b2d9",
+      "port": 58444,
+      "migration_complete": false
+    },
+    "input_generation": 6,
+    "entry_tls_generation": 5,
+    "expires_at": "2026-11-28T17:50:35.661983+00:00",
+    "platform_API_IdP_worker_started": false,
+    "business_operations_verified": false,
+    "C3_issued": false
+  },
+  "live_down": {
+    "state": "DOWN",
+    "source_stopped": true,
+    "cleanup_errors": [],
+    "stopped_at": "2026-11-28T16:53:21.218153+00:00",
+    "independent_readback": {
+      "observed_at": "2026-11-28T16:56:46.969087+00:00",
+      "account_verified": true,
+      "source_state": "stopped",
+      "owned_inbound_rule_count": 0,
+      "target_wireguard_interface_present": false,
+      "native_plan_operation_effect_counts": "0|0|0",
+      "pvc_phase": "Bound",
+      "root_ebs_preserved": true,
+      "product_migration_executed": false,
+      "cloud_storage_deleted": false,
+      "private_key_material_disclosed": false
+    }
+  },
+  "source_boot_guards": [
+    {
+      "code_sha256": "5722dcf6992cbe68f7df4d1c42380b579ac65ab490de663dedc2510c41880730",
+      "status": "Success",
+      "result": {
+        "next_boot_grace_seconds": 480,
+        "active_deadline_extended": false,
+        "live_timer_reloaded": false,
+        "existing_volume_changed": false
+      },
+      "receipt_sha256": "12443281d8b3d2d1118098d9378edea1de93d9f879d73d11f3632533f8cec278"
+    }
+  ],
+  "past_deadline_boot_tested": false,
+  "closed_LUKS_mount_tested": false,
+  "already_open_LUKS_identity_verified": true,
+  "retained_key_verification": {
+    "state": "NOT_CONFIRMED",
+    "reason": "Keychain secret read exceeded 20-second deadline; user access check pending",
+    "key_written_to_file": false
+  },
+  "retained_failed_attempts": [
+    {
+      "step": "renew_owned_source",
+      "outcome": "FAILED_CLOSED",
+      "reconciliation": {
+        "source_stopped": true,
+        "target_generation_unchanged": true,
+        "product_work_counts": "0|0|0",
+        "source_command_id": "c37b1dc8-8183-4848-9c03-eb7c3e896359",
+        "source_command_status": "Failed",
+        "business_migration_qualified": false,
+        "observed_at": "2026-11-28T16:44:14.010665+00:00"
+      },
+      "receipt_sha256": "b2eef022e991bc5b1b58a27a5fff4327f14e99f1b8149d9dece0b2b96771966c"
+    },
+    {
+      "step": "renew_entry_TLS",
+      "outcome": "FAILED_CLOSED",
+      "reconciliation": {
+        "source_stopped": true,
+        "target_generation_confirmed": true,
+        "entry_unchanged": true,
+        "network_removed": true,
+        "bridges_gone": true,
+        "product_work_counts": "0|0|0",
+        "observed_at": "2026-11-28T16:49:25.179334+00:00",
+        "business_migration_qualified": false
+      },
+      "receipt_sha256": "26f8ca1fc1389377b1007d4788d6c2ade9824080c123757f1d5ef19568ad2138"
+    }
+  ],
+  "storage_deleted": false,
+  "storage_costs_remain": true,
+  "cold_restore_implemented": false,
+  "model_called": false,
+  "VM_priority_changed": false,
+  "private_artifact_hashes": {
+    "ready-journal.json": "5890046a1e1115755ae3851110eccd7127408df60f475634636fa3285e87b3c6",
+    "independent-down-readback.json": "cdb107e97477d8ff435f05b44f6034c9b569b7d707bf2c7c1350bfc0b1b986e2",
+    "unit-final-02.xml": "540b0abc4cf68e18b45b9ae99d2340d317a9f8d8fb6b800d5315df5cb87a6741"
+  },
+  "private_run_artifact_hashes": {
+    "source/invocation.json": "16d3033b5ea0646d205ba6d8f3f01775b99afc5d624a9cb635c1a312e977691b",
+    "connections/connections.json": "bb1e0d5003bda7a58f9c56b367a0938f50fe262c3f5013030290bfd42d9fc6d5",
+    "entry-connection/result.json": "dc752c6d7b96d0c6ed7199afff43da324798fe77ca9203f27d5a8fe819bcc17c",
+    "entry-renewal/result.json": "be07eb5734322e9dac955305b4da31785e85df80a6038230014a675ad40b93eb"
+  }
+}
