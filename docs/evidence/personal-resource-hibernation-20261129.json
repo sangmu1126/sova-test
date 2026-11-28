@@ -1,0 +1,142 @@
+{
+  "version": 1,
+  "report_date_kst": "2026-11-29",
+  "inventory_observed_at": "2026-11-28T16:06:50.153748+00:00",
+  "last_readback": {
+    "observed_at": "2026-11-28T16:10:12.194901+00:00",
+    "report_date_kst": "2026-11-29",
+    "account_verified": true,
+    "run_id": "b0be270e62",
+    "instance_id": "i-04946f0e0c0548c3b",
+    "state": "stopped",
+    "compute_stop_required": false,
+    "compute_stop_api_called": false,
+    "source_started_for_test": false,
+    "data_deleted": false,
+    "local_vm_stopped": false,
+    "retained_storage_still_billable": true,
+    "other_project_resources_modified": false
+  },
+  "terraform_duplicate_fixed_commit": "40ba537",
+  "terraform_validate": {
+    "valid": true,
+    "errors": 0,
+    "warnings": 0,
+    "provider_version": "6.67.0",
+    "backend_initialized": false,
+    "plan_or_apply_run": false,
+    "raw_execution_result": "terraform validate -json after sandbox provider-start refusal; approved execution valid true"
+  },
+  "private_state_backup_sha256": "7a0fc68fe2a01a74010016fb1577296b286d642680a288fde0badb4648b9e124",
+  "enabled_regions_ec2_scanned": 17,
+  "all_nonterminated_ec2_states": [
+    "stopped",
+    "stopped",
+    "stopped"
+  ],
+  "owned_vpc_empty_services": {
+    "owned_vpc_nat_gateways": 0,
+    "owned_vpc_endpoints": 0,
+    "owned_vpc_load_balancers": 0,
+    "owned_vpc_rds": 0,
+    "owned_vpc_eks": 0
+  },
+  "retained_costs": {
+    "encrypted_ebs_gib": 16,
+    "s3_version_count": 6,
+    "s3_version_bytes": 587259825,
+    "ecr_images": 3,
+    "secret_metadata_preserved": true
+  },
+  "other_project_elastic_ips_untouched": 1,
+  "vm": {
+    "machine_id": "a789f623bca040989f282881d9a21654",
+    "uids": {
+      "kube-system": "9de35591-57a3-4759-bd73-6340e2de0b61",
+      "sj-b0be270e62": "565b91c4-4f6e-4d06-94c6-9f8803afa6c9"
+    },
+    "resources": [
+      {
+        "kind": "Deployment",
+        "name": "orders-app",
+        "uid": "cc395f66-d724-4a7d-aa23-390c45b7f2c3",
+        "replicas": 1,
+        "ready": 0,
+        "images": [
+          "local.sova.invalid/b0be270e62/app@sha256:f80bc08328b0f962151b949706589bd5db3a12803dfa3096fb700bd3fad5e208"
+        ],
+        "secret_references": [
+          "orders-app-input-v4"
+        ]
+      },
+      {
+        "kind": "Deployment",
+        "name": "orders-db",
+        "uid": "d89ce8d3-5f13-4cde-8bd4-03c4c8c0c383",
+        "replicas": 1,
+        "ready": 1,
+        "images": [
+          "local.sova.invalid/b0be270e62/db@sha256:01f80835db480f8403d638051eff0ace599264a908bad70a214b8952173363c5"
+        ],
+        "secret_references": [
+          "orders-db-input-v4"
+        ]
+      },
+      {
+        "kind": "Deployment",
+        "name": "orders-entry-source",
+        "uid": "be845432-cd20-4e45-a1c0-d2ed641f5127",
+        "replicas": 1,
+        "ready": 0,
+        "images": [
+          "local.sova.invalid/b0be270e62/proxy@sha256:36cbd2f5e9db6d6a6a012baabf58dcf77a2aba30d31792e140951e693674b30e"
+        ],
+        "secret_references": [
+          "orders-entry-tls-v4"
+        ]
+      },
+      {
+        "kind": "Deployment",
+        "name": "orders-entry-target",
+        "uid": "92556db9-12ed-49ed-9fdc-ef00f574e33a",
+        "replicas": 1,
+        "ready": 0,
+        "images": [
+          "local.sova.invalid/b0be270e62/proxy@sha256:36cbd2f5e9db6d6a6a012baabf58dcf77a2aba30d31792e140951e693674b30e"
+        ],
+        "secret_references": [
+          "orders-entry-tls-v4"
+        ]
+      },
+      {
+        "kind": "PersistentVolumeClaim",
+        "name": "orders-data",
+        "uid": "825b3745-7814-40e2-ae09-25ad96bc3deb",
+        "phase": "Bound",
+        "reclaim_policy": null,
+        "host_path": null
+      },
+      {
+        "kind": "PersistentVolume",
+        "name": "sj-b0be270e62-encrypted",
+        "uid": "da0e5637-0533-4447-b9df-2e897c07f433",
+        "phase": "Bound",
+        "reclaim_policy": "Retain",
+        "host_path": null
+      }
+    ],
+    "encrypted_volume_open": true,
+    "key_reference_exists": true,
+    "key_value_requested": false
+  },
+  "last_saved_inputs_expired_at": "2026-11-20T13:20:00Z",
+  "single_command_full_resume_verified": false,
+  "migration_complete": false,
+  "all_services_or_accounts_zero_cost_claimed": false,
+  "private_artifacts_sha256": {
+    "aws-inventory-before.json": "db95be9bf5a2febfc404a89c821d258567f381a7723a297e6cb92cf278ca0957",
+    "vm-recovery-inventory.json": "bc5478189b6f6f5e086d717b5ab8f6879d759393c9cf266c3c8eec60446e63c1",
+    "key-reference-check.json": "550f662032e0e76ff85a07292a11358e1ddb2122ab6f0abb727959bde4b93c6d",
+    "shutdown-result.json": "429fac2e1d40cd49f6732996f711b3e8d6b4350a059a5763661dca6b6236105d"
+  }
+}
