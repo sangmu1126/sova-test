@@ -447,3 +447,21 @@ def test_tcp_readiness_stays_bounded_when_workload_never_listens(module, monkeyp
     monkeypatch.setattr(bridge.socket, "create_connection", lambda *_a, **_kw: (_ for _ in ()).throw(ConnectionRefusedError()))
     with pytest.raises(RuntimeError, match="deadline"):
         bridge.wait_tcp("10.246.0.20", 8080)
+
+
+def test_keychain_timeout_refuses_cold_unlock_without_exposing_output(module, monkeypatch, tmp_path):
+    restore = importlib.import_module("restore_volume")
+    (tmp_path / "target-volume-key-reference.json").write_text(json.dumps({
+        "service": "sova.personal.qualification." + module.RUN, "account": "target-volume", "key_bytes": 64}))
+    monkeypatch.setattr(sys, "argv", ["restore_volume", "--inputs", str(tmp_path), "--verify-key-only"])
+    monkeypatch.setattr(restore, "identity", lambda: None)
+    monkeypatch.setattr(restore, "guest", lambda *_: json.dumps({"filesystems": [{"target": "/", "source": "/dev/root"}]}).encode())
+
+    def locked(*args, **kwargs):
+        assert args[0][0] == "/usr/bin/security" and kwargs["capture_output"] is True
+        raise subprocess.TimeoutExpired("keychain provider", 60, output=b"sensitive sentinel")
+
+    monkeypatch.setattr(restore.subprocess, "run", locked)
+    with pytest.raises(module.Refused, match="user approval") as caught:
+        restore.main()
+    assert "sensitive sentinel" not in str(caught.value)

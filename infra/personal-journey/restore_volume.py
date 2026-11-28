@@ -58,6 +58,7 @@ def decode_key(raw):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inputs", type=Path, required=True)
+    parser.add_argument("--verify-key-only", action="store_true", help="Verify the retained passphrase without changing the mapper or mount")
     args = parser.parse_args()
     identity()
     reference = json.loads((args.inputs / "target-volume-key-reference.json").read_text())
@@ -68,7 +69,7 @@ def main():
     # No key is required for an already verified active mount.
     mount = ROOT + "/mounted"
     current = json.loads(guest("findmnt", "-J", "-T", mount))["filesystems"][0]
-    if current["target"] == mount:
+    if current["target"] == mount and not args.verify_key_only:
         marker = guest("cat", mount + "/.sova-encrypted-volume").decode().strip()
         if current["source"] != "/dev/mapper/sova-" + RUN or marker != RUN:
             raise Refused("Unexpected active volume")
@@ -80,11 +81,25 @@ def main():
             raise Refused("Active mapper is not the original retained volume")
         print(json.dumps({"existing_volume_verified": True, "keychain_read": False, "formatted": False}))
         return
-    secret = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", reference["service"],
-                             "-a", reference["account"], "-w"], capture_output=True, timeout=20)
+    try:
+        secret = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", reference["service"],
+                                 "-a", reference["account"], "-w"], capture_output=True,
+                                timeout=60 if args.verify_key_only else 20)
+    except subprocess.TimeoutExpired:
+        raise Refused("Keychain access was not confirmed; user approval may be required") from None
     if secret.returncode:
         raise Refused("Existing Keychain key unavailable; user unlock may be required")
     key = decode_key(secret.stdout)
+    if args.verify_key_only:
+        # The identity/mount checks above and the existing LUKS UUID are
+        # verified separately. --test-passphrase never opens a new mapping.
+        result = subprocess.run(["limactl", "shell", "--workdir=/", VM, "--", "sudo", "-n", "cryptsetup",
+                                 "open", "--test-passphrase", "--type", "luks", "--key-file", "-", ROOT + "/data.luks"],
+                                input=key, capture_output=True, timeout=30)
+        if result.returncode:
+            raise Refused("Retained Keychain key does not unlock the original LUKS file")
+        print(json.dumps({"retained_key_verified": True, "mapper_or_mount_changed": False, "key_exported_to_file": False}))
+        return
     result = subprocess.run(["limactl", "shell", "--workdir=/", VM, "--", "sudo", "-n", "python3", "-c", PROGRAM],
                             input=key, capture_output=True, timeout=100)
     if result.returncode:
