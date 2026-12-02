@@ -1,0 +1,119 @@
+"""Destructive recovery boundaries, not a claim of cloud acceptance."""
+
+import base64
+import hashlib
+import importlib
+import io
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+
+@pytest.fixture
+def module(monkeypatch):
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[2] / "infra/personal-journey")
+    )
+    return importlib.import_module("cold_storage")
+
+
+def test_export_raw_holes_and_block_checksum(module, monkeypatch):
+    monkeypatch.setattr(module, "BLOCK", 8)
+    data = b"abcdefgh"
+    page = {
+        "BlockSize": 8,
+        "VolumeSize": 1,
+        "Blocks": [{"BlockIndex": 1, "BlockToken": "private"}],
+    }
+    ebs = SimpleNamespace(
+        list_snapshot_blocks=lambda **_: page,
+        get_snapshot_block=lambda **_: {
+            "BlockData": io.BytesIO(data),
+            "DataLength": 8,
+            "ChecksumAlgorithm": "SHA256",
+            "Checksum": base64.b64encode(hashlib.sha256(data).digest()).decode(),
+        },
+    )
+    out = io.BytesIO()
+    module.export_snapshot(ebs, "snap-bound", out, 1)
+    assert out.getvalue() == bytes(8) + data + bytes(8 * 2046)
+
+
+@pytest.mark.parametrize(
+    "change", [{"Checksum": "wrong"}, {"ChecksumAlgorithm": "SHA1"}, {"DataLength": 7}]
+)
+def test_export_corrupt_aws_block_is_rejected(module, monkeypatch, change):
+    monkeypatch.setattr(module, "BLOCK", 8)
+    response = {
+        "BlockData": io.BytesIO(b"abcdefgh"),
+        "DataLength": 8,
+        "ChecksumAlgorithm": "SHA256",
+        "Checksum": base64.b64encode(hashlib.sha256(b"abcdefgh").digest()).decode(),
+        **change,
+    }
+    ebs = SimpleNamespace(
+        list_snapshot_blocks=lambda **_: {
+            "BlockSize": 8,
+            "VolumeSize": 1,
+            "Blocks": [{"BlockIndex": 0, "BlockToken": "private"}],
+        },
+        get_snapshot_block=lambda **_: response,
+    )
+    with pytest.raises(module.Refused):
+        module.export_snapshot(ebs, "snap-bound", io.BytesIO(), 1)
+
+
+@pytest.mark.parametrize("index", [-1, 2048])
+def test_export_rejects_out_of_range_blocks(module, monkeypatch, index):
+    monkeypatch.setattr(module, "BLOCK", 8)
+    ebs = SimpleNamespace(
+        list_snapshot_blocks=lambda **_: {
+            "BlockSize": 8,
+            "VolumeSize": 1,
+            "Blocks": [{"BlockIndex": index, "BlockToken": "private"}],
+        }
+    )
+    with pytest.raises(module.Refused):
+        module.export_snapshot(ebs, "snap-bound", io.BytesIO(), 1)
+
+
+@pytest.mark.parametrize("raw", [b"", bytes(8 * 2048 - 1), bytes(8 * 2048 + 1)])
+def test_import_truncated_or_extra_data_never_sealed(module, monkeypatch, raw):
+    monkeypatch.setattr(module, "BLOCK", 8)
+    ebs = SimpleNamespace(
+        put_snapshot_block=lambda **_: pytest.fail("zero data should not be written")
+    )
+    with pytest.raises(module.Refused):
+        module.import_snapshot(ebs, "snap-bound", io.BytesIO(raw), 1)
+
+
+def test_import_binds_order_and_skips_zero_blocks(module, monkeypatch):
+    monkeypatch.setattr(module, "BLOCK", 8)
+    calls = []
+
+    def put(**kw):
+        calls.append(kw)
+        return {"Checksum": kw["Checksum"], "ChecksumAlgorithm": "SHA256"}
+
+    raw = b"abcdefgh" + bytes(8 * 2046) + b"ijklmnop"
+    result = module.import_snapshot(
+        SimpleNamespace(put_snapshot_block=put), "snap-bound", io.BytesIO(raw), 1
+    )
+    assert [c["BlockIndex"] for c in calls] == [0, 2047]
+    expected = hashlib.sha256(
+        hashlib.sha256(raw[:8]).digest() + hashlib.sha256(raw[-8:]).digest()
+    ).digest()
+    assert result == {
+        "blocks": 2,
+        "aggregate": base64.b64encode(expected).decode(),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+
+
+def test_wrong_restic_binary_refused_before_any_command(module, tmp_path):
+    tmp_path.chmod(0o700)
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools/restic").write_bytes(b"imposter")
+    with pytest.raises(module.Refused):
+        module.Archive(tmp_path)
