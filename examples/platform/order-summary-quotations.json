@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "scenario_digest": "aef34938f358dd2b5ecae5cadce9cd5281e87f8a3e568ecef379e04196e1ae75",
+  "workload_digest": "191b8e0b2598579ed299b0aac5f3b39012be1ce0a2ccc5ec3afbd74e7070ae0b",
+  "slo_digest": "12b09325c8516b0979ec5d5c269a7c9e7bf5705353221d43d2238171c31118b0",
+  "currency": "USD",
+  "horizon_months": 12,
+  "candidates": [
+    {
+      "id": "aws-baseline",
+      "environments": {
+        "aws-kr-scenario": {
+          "compute": [{"id": "aws-kr-scenario.compute","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["4000","4100"],"source_ref": "synthetic-cost:aws-kr-scenario.compute","source_digest": "45fb66570087a7cf1b548d290f0c34850d986950b05ea0d6837ba7ae3119c612","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "data": [{"id": "aws-kr-scenario.data","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["2500","2600"],"source_ref": "synthetic-cost:aws-kr-scenario.data","source_digest": "25e864f73e969edddce785c7393b27e5f812fed803afb5f5d1f914aa50bebd0f","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "network": [{"id": "aws-kr-scenario.network","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["800","900"],"source_ref": "synthetic-cost:aws-kr-scenario.network","source_digest": "60f32986612f87c8b5f85ef9ae482d270713d86c1bbe795eac951b41ce3a2ef6","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "security": [{"id": "aws-kr-scenario.security","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["450","550"],"source_ref": "synthetic-cost:aws-kr-scenario.security","source_digest": "808909b6e54a51a97a518a41716aef2aa77e074a6fde3c20b7b207df113d6645","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "ai": [{"id": "aws-kr-scenario.ai","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["1300","1400"],"source_ref": "synthetic-cost:aws-kr-scenario.ai","source_digest": "863a6ac6e0d64e71d99df40d66783c4619a061233297e3a2f30febba5666d4c9","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "observability": [{"id": "aws-kr-scenario.observability","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["550","650"],"source_ref": "synthetic-cost:aws-kr-scenario.observability","source_digest": "3bd8112a45c23ee9513242e3b8b3fdab6116f7088df9ccaebf14d69409bffe80","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "operations": [{"id": "aws-kr-scenario.operations","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["2900","3000"],"source_ref": "synthetic-cost:aws-kr-scenario.operations","source_digest": "ca26d79ee9d1fec4de7e8dd8df8eb4414460b96d788f5b9d2e0f6f5300fcb24b","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}]
+        }
+      },
+      "transition": {
+        "migration": [{"id": "aws-baseline.migration","unit": "one-time-scenario-unit","quantity": ["0","0"],"unit_price_minor": ["3200","3400"],"source_ref": "synthetic-cost:aws-baseline.migration","source_digest": "388747186003e0ed734501e7faa806055786161d4ae3dc9f5ca4ed1634888d86","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+        "overlap": [{"id": "aws-baseline.overlap","unit": "one-time-scenario-unit","quantity": ["0","0"],"unit_price_minor": ["1600","1800"],"source_ref": "synthetic-cost:aws-baseline.overlap","source_digest": "c4882c590c2c8682269de3f85cd8b0f6875e65a9ccb1c740ff0932af813601a5","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+        "egress": [{"id": "aws-baseline.egress","unit": "one-time-scenario-unit","quantity": ["0","0"],"unit_price_minor": ["1100","1300"],"source_ref": "synthetic-cost:aws-baseline.egress","source_digest": "09db3ec421226ccd20d0dec885cd7321e9b506c0de0ba4d54f3a772833f2fa53","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}]
+      }
+    },
+    {
+      "id": "gcp-managed",
+      "environments": {
+        "gcp-kr-scenario": {
+          "compute": [{"id": "gcp-kr-scenario.compute","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["2100","2200"],"source_ref": "synthetic-cost:gcp-kr-scenario.compute","source_digest": "7dc15a21b7e6f37cefd2a1a850dbe0eaeb959d1f79646d77000c50fbe3fe5c11","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "data": [{"id": "gcp-kr-scenario.data","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["1800","1900"],"source_ref": "synthetic-cost:gcp-kr-scenario.data","source_digest": "b6215ee4a69cadf0b94dd5cfab28717838f0095b55533afa7d03629cb8f30ad7","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "network": [{"id": "gcp-kr-scenario.network","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["600","700"],"source_ref": "synthetic-cost:gcp-kr-scenario.network","source_digest": "9ab5b14c7087d507ac6af7b06028d129d8f1886086e925a06b7072fec5917287","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "security": [{"id": "gcp-kr-scenario.security","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["400","500"],"source_ref": "synthetic-cost:gcp-kr-scenario.security","source_digest": "6d5d30a8d06159ef7e38e304be3a642353f6a65fc1d6eda7728731459ba3f630","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "ai": [{"id": "gcp-kr-scenario.ai","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["750","850"],"source_ref": "synthetic-cost:gcp-kr-scenario.ai","source_digest": "71b78a544fa91b487009fb32dd6c8b65c416d3f89a69a98ae00d01213defb040","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "observability": [{"id": "gcp-kr-scenario.observability","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["550","650"],"source_ref": "synthetic-cost:gcp-kr-scenario.observability","source_digest": "8ae52be458849da2c6194ebab67ad99d2c5d0f9091bd329947d79e50d2d62dc2","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "operations": [{"id": "gcp-kr-scenario.operations","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["1900","2000"],"source_ref": "synthetic-cost:gcp-kr-scenario.operations","source_digest": "d32edac73e33ccaddfa5de4280ea02111f596dcd6c3878197b6b631cef62949d","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}]
+        }
+      },
+      "transition": {
+        "migration": [{"id": "gcp-managed.migration","unit": "one-time-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["3200","3400"],"source_ref": "synthetic-cost:gcp-managed.migration","source_digest": "ef85eed1517e3b5bfd8d0d05636da10b3c3915d9a5502c11459ae173f9eaee31","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+        "overlap": [{"id": "gcp-managed.overlap","unit": "one-time-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["1600","1800"],"source_ref": "synthetic-cost:gcp-managed.overlap","source_digest": "d54001075cd59794ca0711924b122820a0cf83b13318819dcb76395884d700e6","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+        "egress": [{"id": "gcp-managed.egress","unit": "one-time-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["1100","1300"],"source_ref": "synthetic-cost:gcp-managed.egress","source_digest": "e5d32179d1fe37142ff5605627d28c473f1acc7a8aba8ca28c5c143dc59fadf4","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}]
+      }
+    },
+    {
+      "id": "onprem-rke2",
+      "environments": {
+        "rke2-kr-scenario": {
+          "compute": [{"id": "rke2-kr-scenario.compute","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["1100","1200"],"source_ref": "synthetic-cost:rke2-kr-scenario.compute","source_digest": "bfe6a7d583f5d501be6c6345e83f994117b1c7fed2702288fe4616d36f31d6ff","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "data": [{"id": "rke2-kr-scenario.data","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["1000","1100"],"source_ref": "synthetic-cost:rke2-kr-scenario.data","source_digest": "d6119295c192ff5190fa161fe5c89230f008c61e653cd7d7951d6ac706a131b2","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "network": [{"id": "rke2-kr-scenario.network","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["500","600"],"source_ref": "synthetic-cost:rke2-kr-scenario.network","source_digest": "76721854ed73bb980466e257f544c5480ca22db5b87b522a77cb0b01f7eba99a","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "security": [{"id": "rke2-kr-scenario.security","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["350","450"],"source_ref": "synthetic-cost:rke2-kr-scenario.security","source_digest": "4f50c22248106a1e2c77e0d81e11caf968c0c5ec22eb7f6301bced98449fb22a","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "ai": [{"id": "rke2-kr-scenario.ai","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["1300","1400"],"source_ref": "synthetic-cost:rke2-kr-scenario.ai","source_digest": "8c8c7de99462de358dded60b4b7b6ba589cb4f2edbe9babcf58d42787c6da741","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "observability": [{"id": "rke2-kr-scenario.observability","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["400","500"],"source_ref": "synthetic-cost:rke2-kr-scenario.observability","source_digest": "bea451e4e1825c82cf37572abfa98daa93593237fec10dcb8c1cdcf1a874b6b0","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "operations": [{"id": "rke2-kr-scenario.operations","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["5400","5500"],"source_ref": "synthetic-cost:rke2-kr-scenario.operations","source_digest": "a34c49b8b965c8de09de5d523e43d541a3a60fd5153f5efadc25c0a030086bba","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}]
+        }
+      },
+      "transition": {
+        "migration": [{"id": "onprem-rke2.migration","unit": "one-time-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["3200","3400"],"source_ref": "synthetic-cost:onprem-rke2.migration","source_digest": "e1bb06943b22f267bd4d092bbfbcb1e8a8b57384007c5323d9aab0c1f2517832","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+        "overlap": [{"id": "onprem-rke2.overlap","unit": "one-time-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["1600","1800"],"source_ref": "synthetic-cost:onprem-rke2.overlap","source_digest": "21f81680c94b3387fe654831b5090961765d04758961fcf7e3817f727c085316","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+        "egress": [{"id": "onprem-rke2.egress","unit": "one-time-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["1100","1300"],"source_ref": "synthetic-cost:onprem-rke2.egress","source_digest": "911421d7c78dfffc8fbff0a09d83bd6bb6085317218736066db3f7495be32e26","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}]
+      }
+    },
+    {
+      "id": "hybrid-aws-gcp",
+      "environments": {
+        "aws-kr-scenario": {
+          "compute": [{"id": "aws-kr-scenario.compute","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["4000","4100"],"source_ref": "synthetic-cost:aws-kr-scenario.compute","source_digest": "45fb66570087a7cf1b548d290f0c34850d986950b05ea0d6837ba7ae3119c612","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "data": [{"id": "aws-kr-scenario.data","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["2500","2600"],"source_ref": "synthetic-cost:aws-kr-scenario.data","source_digest": "25e864f73e969edddce785c7393b27e5f812fed803afb5f5d1f914aa50bebd0f","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "network": [{"id": "aws-kr-scenario.network","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["800","900"],"source_ref": "synthetic-cost:aws-kr-scenario.network","source_digest": "60f32986612f87c8b5f85ef9ae482d270713d86c1bbe795eac951b41ce3a2ef6","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "security": [{"id": "aws-kr-scenario.security","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["450","550"],"source_ref": "synthetic-cost:aws-kr-scenario.security","source_digest": "808909b6e54a51a97a518a41716aef2aa77e074a6fde3c20b7b207df113d6645","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "ai": [{"id": "aws-kr-scenario.ai","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["1300","1400"],"source_ref": "synthetic-cost:aws-kr-scenario.ai","source_digest": "863a6ac6e0d64e71d99df40d66783c4619a061233297e3a2f30febba5666d4c9","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "observability": [{"id": "aws-kr-scenario.observability","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["550","650"],"source_ref": "synthetic-cost:aws-kr-scenario.observability","source_digest": "3bd8112a45c23ee9513242e3b8b3fdab6116f7088df9ccaebf14d69409bffe80","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+          "operations": [{"id": "aws-kr-scenario.operations","unit": "monthly-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["2900","3000"],"source_ref": "synthetic-cost:aws-kr-scenario.operations","source_digest": "ca26d79ee9d1fec4de7e8dd8df8eb4414460b96d788f5b9d2e0f6f5300fcb24b","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}]
+        }
+      },
+      "transition": {
+        "migration": [{"id": "hybrid-aws-gcp.migration","unit": "one-time-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["3200","3400"],"source_ref": "synthetic-cost:hybrid-aws-gcp.migration","source_digest": "9359a4e962cc27d1ac2c4b0fcf5995f2ffc9f798d69a45eeed55eb066edd51e5","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+        "overlap": [{"id": "hybrid-aws-gcp.overlap","unit": "one-time-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["1600","1800"],"source_ref": "synthetic-cost:hybrid-aws-gcp.overlap","source_digest": "bfe65a11f5a06af1eafdfb3c680f28524ca491083c5114377751d1009d7968c6","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}],
+        "egress": [{"id": "hybrid-aws-gcp.egress","unit": "one-time-scenario-unit","quantity": ["1","1"],"unit_price_minor": ["1100","1300"],"source_ref": "synthetic-cost:hybrid-aws-gcp.egress","source_digest": "bfa31fc5e5b2156502c64ad6ec04e6ee088fa0840632917d3aef3526f1f2396d","observed_at": "2026-12-04T01:00:00+09:00","valid_until": "2026-12-04T02:00:00+09:00"}]
+      }
+    }
+  ]
+}
