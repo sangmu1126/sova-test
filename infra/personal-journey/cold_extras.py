@@ -256,7 +256,9 @@ def verify_cloud_extras(restore):
             count += 1
     for name in PROBES:
         versions = json.loads(rows["probe/" + name + "/versions.json"])
-        current = next(v for v in versions if "AWSCURRENT" in v["VersionStages"])
+        current = next(
+            v for v in versions if "AWSCURRENT" in v.get("VersionStages", [])
+        )
         original = json.loads(
             rows["probe/" + name + "/" + current["VersionId"] + ".json"]
         )

@@ -678,7 +678,7 @@ class Restore:
         current = [
             v
             for v in self.definition["secret_versions"]
-            if "AWSCURRENT" in v["VersionStages"]
+            if "AWSCURRENT" in v.get("VersionStages", [])
         ]
         if len(current) != 1:
             raise Refused("Single original current secret required")

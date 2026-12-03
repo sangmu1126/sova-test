@@ -320,3 +320,37 @@ def test_s3_reconciliation_refuses_multiple_unknown_writes(modules):
     runner.save = lambda: pytest.fail("ambiguous writes accepted")
     with pytest.raises(restore.Refused):
         runner.reconcile_uploaded_object()
+
+
+def test_deprecated_secret_without_stage_is_preserved(modules):
+    _, restore, _ = modules
+    runner = object.__new__(restore.Restore)
+    runner.state = {"mode": "trial", "steps": {}}
+    runner.save = lambda: None
+    runner.secret_name = "isolated-test"
+    runner.tags = []
+    runner.definition = {
+        "secret_versions": [
+            {"VersionId": "current", "VersionStages": ["AWSCURRENT"]},
+            {"VersionId": "deprecated"},
+        ]
+    }
+    payloads = {"current": "test-current-data", "deprecated": "test-earlier-data"}
+    runner.archive = SimpleNamespace(
+        read=lambda name, **_: json.dumps(
+            {"SecretString": payloads[name.removeprefix("secret/")]}
+        ).encode()
+    )
+    stored = {}
+
+    def put(**kwargs):
+        stored[kwargs["ClientRequestToken"]] = kwargs["SecretString"]
+        return {"ARN": "test-arn", "VersionId": kwargs["ClientRequestToken"]}
+
+    runner.sm = SimpleNamespace(
+        create_secret=put,
+        put_secret_value=put,
+        get_secret_value=lambda **kw: {"SecretString": stored[kw["VersionId"]]},
+    )
+    assert runner.restore_secret() == "test-arn"
+    assert stored == payloads
