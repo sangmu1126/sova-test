@@ -232,6 +232,10 @@ def reconcile(journal, observation):
     order without a valid client acknowledgement/lookup remains unresolved.
     """
     scope = journal["scope"]
+    if not isinstance(observation, dict) or not isinstance(
+        observation.get("orders"), list
+    ):
+        raise ValueError("Observation must contain an order list")
     observed_scope = observation.get("scope")
     if (not isinstance(observed_scope, dict) or type(observed_scope.get("version")) is not int
             or observed_scope != scope or type(observation.get("complete")) is not bool):
@@ -239,6 +243,25 @@ def reconcile(journal, observation):
     requests = journal["requests"]
     if len({r["request_id"] for r in requests}) != len(requests):
         raise ValueError("Duplicate request IDs")
+    observed_by_key = {(r["customer"], r["idempotency_key"]): [] for r in requests}
+    if len(observed_by_key) != len(requests):
+        raise ValueError("Duplicate business keys in the request journal")
+    keys_by_order_id = {}
+    for row in observation["orders"]:
+        if not isinstance(row, dict):
+            raise ValueError("Observation order must be an object")
+        key = (identifier(row.get("customer")), identifier(row.get("idempotency_key")))
+        if key not in observed_by_key:
+            raise ValueError(
+                "Observation contains an order outside the request journal"
+            )
+        observed_by_key[key].append(row)
+        order_id = row.get("order_id")
+        if type(order_id) is int:
+            keys_by_order_id.setdefault(order_id, set()).add(key)
+    conflicting_keys = {
+        key for keys in keys_by_order_id.values() if len(keys) > 1 for key in keys
+    }
     attempts = journal["attempts"]
     if len({a["attempt_id"] for a in attempts}) != len(attempts):
         raise ValueError("Duplicate attempt IDs")
@@ -258,8 +281,8 @@ def reconcile(journal, observation):
     initial_http_errors = transport_errors = submissions = successful_responses = pending = 0
     for request in requests:
         intent = OrderIntent(**{k: request[k] for k in OrderIntent.__dataclass_fields__})
-        matching = [r for r in observation["orders"] if
-                    (r["customer"], r["idempotency_key"]) == (intent.customer, intent.idempotency_key)]
+        business_key = (intent.customer, intent.idempotency_key)
+        matching = observed_by_key[business_key]
         local_violations, confirmations, domains = [], [], {request["clock_id"]}
         acknowledged, sent, missing_outcomes = False, False, False
         for a in by_request[intent.request_id]:
@@ -290,6 +313,8 @@ def reconcile(journal, observation):
                     confirmations.append((a["clock_id"], out["ended_ns"], out["receipt"]["order_id"]))
         if len(matching) > 1:
             local_violations.append("DUPLICATE_BUSINESS_RESULT")
+        if business_key in conflicting_keys:
+            local_violations.append("ORDER_ID_REUSED_ACROSS_BUSINESS_KEYS")
         if matching:
             row = matching[0]
             if not receipt_matches({k: row.get(k) for k in

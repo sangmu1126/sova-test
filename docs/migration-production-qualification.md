@@ -121,6 +121,26 @@
 
 독립 라이브러리를 새로 만들지 않고 기존 `tests/postgres_business.py`, `tests/handoff_drive.py`, `tests/perf/test_handoff_pause.py`, `tests/perf/test_cloud_handoff_pause.py`, 서비스 API/워커, Security 증거·보류와 OTel 연결을 먼저 조사한다. 기존 DB fixture는 HTTP 서비스나 외부 생성기를 이미 제공한다는 뜻이 아니다.
 
+### 로컬 주문 결과 대조
+
+2026-12-04 개인 오프라인 개발에서 MQ-02의 요청 원장과 대조기를 가져왔다. 원장 기준은 `7be427fc89b4cc5b9243b1a3bf6a337e0954e681`, HTTP 시험 클라이언트 기준은 `76b108d1eeb452780179f7c51f832c667ed1c979`다. 아래 명령은 임시 SQLite에 요청·시도·응답을 기록해 다시 열고, 합성 주문 결과와 대조한다.
+
+```sh
+python -m sova.qualification demo --scenario response-lost
+```
+
+| 시나리오 | 요청 결과 | 종료 코드 |
+| --- | --- | --- |
+| `confirmed` | 성공 응답과 영속 결과 일치 | 0 |
+| `missing-result` | 성공 응답을 받은 주문이 최종 관측에서 누락 | 2 |
+| `duplicate-result` | 하나의 멱등 키에 주문 결과가 두 개 | 2 |
+| `response-lost` | 주문은 남아 있지만 클라이언트 확인 대기 | 3 |
+| `lookup-recovered` | 같은 주문을 재조회해 완료 확인 | 0 |
+
+별도로 수집한 기록은 `python -m sova.qualification reconcile --journal requests.sqlite --observation orders.json`으로 대조한다. 관측은 원장의 run·tenant·프로필에 결속하며 원장에 있는 업무 키만 받는다. 서로 다른 업무 키가 같은 주문 ID를 가리키면 정합성 위반이다. 조회 후 확인된 주문도 재시작 전후의 단조 시각을 합산하지 않는다.
+
+데모는 서버나 외부 서비스 없이 실행된다. 실제 데이터 이전과 서비스 연속성 자격은 이 문서의 별도 인수 단계에서 확인한다.
+
 ## 7. 정지 구간을 줄일 때의 선택 기준
 
 - 먼저 현재 실측으로 복사·검증·권한 변경·원격 연결·경로 확정 시간을 나눈다. 가장 긴 부분을 확인하기 전에 풀러나 복제 도구를 바꾸지 않는다.

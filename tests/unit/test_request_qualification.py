@@ -319,3 +319,50 @@ def test_cli_unresolved_commit_is_nonzero_even_when_the_data_exists(journal, tmp
     report = json.loads(capsys.readouterr().out)
     assert report["data_integrity"] == "SATISFIED"
     assert report["requests"][0]["resolution"] == "UNRESOLVED_COMMIT"
+
+
+def test_order_id_reuse_between_customers_is_detected(journal):
+    success(journal)
+    second = OrderIntent("request-2", "customer-2", "key-1", "12.50")
+    journal.request(second)
+    receipt = dict(RECEIPT, customer=second.customer)
+    journal.finish(journal.begin(second.request_id), status=201, receipt=receipt)
+    report = reconcile(
+        journal.snapshot(), observation(journal, [ORDER, dict(ORDER, **receipt)])
+    )
+    assert report["data_integrity"] == "VIOLATION"
+    assert all(
+        "ORDER_ID_REUSED_ACROSS_BUSINESS_KEYS" in row["violations"]
+        for row in report["requests"]
+    )
+
+
+def test_observation_with_an_unrelated_order_is_refused(journal):
+    success(journal)
+    observed = observation(journal, [ORDER, dict(ORDER, customer="other-customer")])
+    with pytest.raises(ValueError, match="outside the request journal"):
+        reconcile(journal.snapshot(), observed)
+
+
+@pytest.mark.parametrize(
+    "scenario,code,resolution,reason",
+    [
+        ("confirmed", 0, "CONFIRMED", None),
+        ("missing-result", 2, "VIOLATION", "ACKNOWLEDGED_RESULT_MISSING"),
+        ("duplicate-result", 2, "VIOLATION", "DUPLICATE_BUSINESS_RESULT"),
+        ("response-lost", 3, "UNRESOLVED_COMMIT", None),
+        ("lookup-recovered", 0, "CONFIRMED", None),
+    ],
+)
+def test_resource_free_demo_status(scenario, code, resolution, reason, capsys):
+    assert main(["demo", "--scenario", scenario]) == code
+    report = json.loads(capsys.readouterr().out)
+    assert report["mode"] == "offline_demo"
+    assert report["qualification_issued"] is report["authorizes_execution"] is False
+    (result,) = report["requests"]
+    assert result["resolution"] == resolution
+    assert result["violations"] == ([] if reason is None else [reason])
+    if scenario in ("response-lost", "lookup-recovered"):
+        assert report["counts"]["transport_error_attempts"] == 1
+        assert report["counts"]["submission_attempts"] == 1
+        assert result["total_completion_ms"] is None

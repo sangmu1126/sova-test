@@ -9,6 +9,7 @@
 ## 먼저 볼 문서
 
 - [리소스 없이 이전 계획 리허설](docs/contract-foundation.md#로컬-리허설): 동결 계획을 로컬에서 읽어 정상 전환, 활성화 응답 유실, 복귀 요구를 확인한다.
+- [로컬 주문 결과 대조](docs/migration-production-qualification.md#로컬-주문-결과-대조): 성공 응답, 주문 누락, 중복, 응답 유실과 재조회 결과를 확인한다.
 
 - [계약·능력 기반 인계 구현 안내](docs/contract-foundation.md): 계약에서 인계 완료·failback·독립성 판정까지의 control plane, 로컬 PostgreSQL 실측 시나리오, 기능별 완료 표현.
 - [2026-11-14 개인 개발 기준](docs/adr/0001-contract-driven-foundation.md): 계약·능력 기반 통합 명세 1.1과 단계별 구현 순서. 기존 실검증 결과를 새 제품 전체 완료로 합산하지 않는다.
