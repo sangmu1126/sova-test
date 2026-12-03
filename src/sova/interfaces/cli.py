@@ -82,6 +82,15 @@ def main(argv=None):
     capture.add_argument("--as-of", help="Explicit evaluation time for archival or synthetic inputs")
     capture.add_argument("--max-age-seconds", type=int, default=300)
     capture.add_argument("--format", choices=("report", "readback"), default="report")
+    search = commands.add_parser(
+        "platform-search", help="Search bounded placement choices using a local path catalog",
+    )
+    search.add_argument("scenario")
+    search.add_argument("search")
+    search.add_argument("--expect-digest", required=True)
+    search.add_argument("--budget", type=int, default=128)
+    search.add_argument("--keep", type=int, default=12)
+    search.add_argument("--select", help="Export a forecast with one explicitly selected result")
     commands.add_parser("dependency-example", help="Print a synthetic shared-write snapshot; coverage stays unverified")
     boundary = commands.add_parser("boundary-analyze", help="Analyze an unsigned local dependency snapshot; never registers or authorizes a unit")
     boundary.add_argument("contract")
@@ -132,6 +141,20 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         now = datetime.now(timezone.utc)
+        if args.command == "platform-search":
+            from sova.application.platform_forecast import MAX_FORECAST_BYTES
+            from sova.application.platform_search import add_search_candidate, search_placements
+
+            scenario = read_document(args.scenario, limit=MAX_FORECAST_BYTES)
+            result = search_placements(
+                scenario,
+                read_document(args.search, limit=MAX_FORECAST_BYTES),
+                expect_digest=args.expect_digest, budget=args.budget, keep=args.keep,
+            )
+            if args.select:
+                result = add_search_candidate(scenario, result, args.select)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
         if args.command == "platform-capture":
             from sova.application.platform_capture import assemble_capture
             from sova.application.platform_forecast import MAX_FORECAST_BYTES

@@ -138,6 +138,15 @@ def _validate_mapping(value, keys, destinations):
         raise ContractError("Placement uses an unknown offering")
 
 
+def _validate_path(path, offers):
+    _fields(path, "from_offer to_offer support locations features")
+    if any(identifier(path[key]) not in offers for key in ("from_offer", "to_offer")):
+        raise ContractError("Dependency path uses an unknown offering")
+    FeatureSupport(path["support"])
+    _locations(path["locations"], allow_empty=False)
+    _capabilities(path["features"], FeatureSupport)
+
+
 def _cost(value):
     if not isinstance(value, dict) or value.keys() != COST_CATEGORIES:
         raise ContractError("All cost categories require a range or an explicit null")
@@ -463,15 +472,7 @@ def forecast_platform(document):
         if not isinstance(paths, dict) or not paths.keys() <= relations.keys():
             raise ContractError("Unknown dependency in placement paths")
         for path in paths.values():
-            _fields(path, "from_offer to_offer support locations features")
-            if any(
-                identifier(path[key]) not in offers
-                for key in ("from_offer", "to_offer")
-            ):
-                raise ContractError("Dependency path uses an unknown offering")
-            FeatureSupport(path["support"])
-            _locations(path["locations"], allow_empty=False)
-            _capabilities(path["features"], FeatureSupport)
+            _validate_path(path, offers)
         results.append(
             _evaluate(
                 resources,

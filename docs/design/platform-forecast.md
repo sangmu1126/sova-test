@@ -136,4 +136,19 @@ sova platform-workspace examples/platform/order-summary-forecast.json \
 
 ## 적용 범위
 
-현재 버전은 명시적으로 제공한 후보를 비교한다. 용량 합계는 정상 운영을 가정한 환경 단위 예산이다. 실제 노드 배치, 클라우드 쿼터, HA 여유분, 이전 중 양쪽 동시 수용량은 별도 인수에서 확인한다. 모든 영역의 자동 배치 탐색, 클라우드 가격 조회, 실제 용량·지연·가용성 측정, provider 자격 발급은 후속 단계다. 배치 예측 뒤 계획의 상태를 확인하려면 [이전 리허설](../contract-foundation.md#로컬-리허설), 요청 결과의 누락·중복을 확인하려면 [로컬 주문 대조](../migration-production-qualification.md#로컬-주문-결과-대조)를 사용한다.
+용량 합계는 정상 운영을 가정한 환경 단위 예산이다. 실제 노드 배치, 클라우드 쿼터, HA 여유분, 이전 중 양쪽 동시 수용량은 별도 인수에서 확인한다. 클라우드 가격 조회, 실제 용량·지연·가용성 측정, provider 자격 발급은 후속 단계다. 배치 예측 뒤 계획의 상태를 확인하려면 [이전 리허설](../contract-foundation.md#로컬-리허설), 요청 결과의 누락·중복을 확인하려면 [로컬 주문 대조](../migration-production-qualification.md#로컬-주문-결과-대조)를 사용한다.
+
+### 가능한 배치 조합 찾기
+
+```sh
+sova platform-search examples/platform/order-summary-forecast.json \
+  examples/platform/order-summary-search.json \
+  --expect-digest aef34938f358dd2b5ecae5cadce9cd5281e87f8a3e568ecef379e04196e1ae75 \
+  --budget 160
+```
+
+함께 배치할 구성 요소를 그룹으로 선언하고 그룹마다 허용하는 배치를 명시한다. 각 구성 요소는 하나의 그룹에 속한다. 경로 가정은 연결 ID와 양쪽 제공 기능 ID가 정확히 맞는 항목에서만 가져온다. 해당 항목이 없으면 같은 환경에서도 연결을 미확인으로 둔다.
+
+예제는 AWS·GCP·Azure·온프렘 VM/RKE2를 섞은 150개 조합을 평가한다. 4개는 입력 가정이 충족되고, 121개는 추가 정보가 필요하며, 25개는 필수 조건을 위반한다. 이 숫자는 합성 입력의 결과다. 탐색 상한에 걸리면 `SEARCH_INCOMPLETE`를 유지하고 평가 건수와 전체 조합 수를 함께 보여 준다. 비용은 입력되지 않은 상태이며 자동 순위를 매기지 않는다.
+
+예시 결과 중 한 후보를 검토한 뒤 같은 명령에 `--select 후보-ID`를 주면 선택 결과를 배치 파일로 출력한다. 이미 같은 배치와 경로를 가진 후보는 `existing_candidate_id`로 표시하며 그 후보의 비용 입력과 시나리오 해시를 보존한다. 새로운 후보를 추가하면 해시가 바뀌므로 이전 관측 기록은 새 배치 검토에 그대로 사용하지 않는다. 같은 콘솔 흐름에서 보려면 출력 파일을 `platform-workspace`에 전달한다.
