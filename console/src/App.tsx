@@ -29,6 +29,7 @@ import { WorkloadMap } from "./components/WorkloadMap";
 import { DependencyControls } from "./features/demo/DependencyControls";
 import { SecurityControls } from "./features/security/SecurityControls";
 import { MigrationPanel } from "./features/migration/MigrationPanel";
+import { PlacementWorkspace } from "./features/planning/PlacementWorkspace";
 import { SecurityScenario } from "./features/security/SecurityScenario";
 import { useObservation } from "./hooks/useObservation";
 import {
@@ -111,6 +112,11 @@ function Stat({
 
 export default function App() {
   const [migrationOpen, setMigrationOpen] = useState(false);
+  const [planningOpen, setPlanningOpen] = useState(
+    () =>
+      new URLSearchParams(window.location.search).get("workspace") ===
+      "planning",
+  );
   const [mode, setMode] = useState<Mode>("security");
   const [selected, setSelected] = useState<string[]>([]);
   const [detail, setDetail] = useState<string | null>(null);
@@ -121,7 +127,10 @@ export default function App() {
   const [actionError, setActionError] = useState("");
   const [accepted, setAccepted] = useState("");
   const timeline = useRef<HTMLElement>(null);
-  const observation = useObservation(mode, pending || migrationOpen);
+  const observation = useObservation(
+    mode,
+    pending || migrationOpen || planningOpen,
+  );
   const { dependency, security, connection, error, receivedAt, refresh } =
     observation;
   const connected = connection === "connected";
@@ -136,7 +145,7 @@ export default function App() {
     setConfirmation(null);
     setActionError("");
     setAccepted("");
-  }, [mode, migrationOpen, dependency?.application.id]);
+  }, [mode, migrationOpen, planningOpen, dependency?.application.id]);
   useEffect(() => {
     if (dependency) setFaultTarget(dependency.application.fault_default);
   }, [dependency?.application.id]);
@@ -388,6 +397,19 @@ export default function App() {
         <p className="nav-caption">WORKSPACE</p>
         <nav aria-label="주요 메뉴">
           <button
+            className={planningOpen ? "active" : ""}
+            aria-current={planningOpen ? "page" : undefined}
+            onClick={() => {
+              setPlanningOpen(true);
+              setMigrationOpen(false);
+              window.scrollTo({ top: 0 });
+            }}
+          >
+            <Layers3 size={18} />
+            배치 계획
+            <span className="nav-dot" />
+          </button>
+          <button
             className={migrationOpen ? "active" : ""}
             disabled={security?.interfaces?.migration === false}
             title={
@@ -396,6 +418,7 @@ export default function App() {
                 : undefined
             }
             onClick={() => {
+              setPlanningOpen(false);
               setMigrationOpen(true);
               window.scrollTo({ top: 0 });
             }}
@@ -405,8 +428,13 @@ export default function App() {
             <span className="nav-dot" />
           </button>
           <button
-            className={!migrationOpen && mode === "dependency" ? "active" : ""}
+            className={
+              !planningOpen && !migrationOpen && mode === "dependency"
+                ? "active"
+                : ""
+            }
             onClick={() => {
+              setPlanningOpen(false);
               setMigrationOpen(false);
               setMode(
                 security?.interfaces?.dependency === false
@@ -425,8 +453,13 @@ export default function App() {
             <span className="nav-dot" />
           </button>
           <button
-            className={!migrationOpen && mode === "security" ? "active" : ""}
+            className={
+              !planningOpen && !migrationOpen && mode === "security"
+                ? "active"
+                : ""
+            }
             onClick={() => {
+              setPlanningOpen(false);
               setMigrationOpen(false);
               setMode("security");
               window.scrollTo({ top: 0 });
@@ -438,9 +471,11 @@ export default function App() {
           </button>
           <button
             onClick={() =>
-              (migrationOpen
-                ? document.querySelector(".migration-history")
-                : timeline.current
+              (planningOpen
+                ? document.getElementById("placement-timeline")
+                : migrationOpen
+                  ? document.querySelector(".migration-history")
+                  : timeline.current
               )?.scrollIntoView({
                 behavior: "smooth",
                 block: "start",
@@ -461,7 +496,8 @@ export default function App() {
         </div>
         <div className="sidebar-bottom">
           <span className="tiny-dot" />
-          로컬 데모 연결<small>PYTHON CONTROL PLANE</small>
+          {planningOpen ? "로컬 파일 검토" : "로컬 데모 연결"}
+          {!planningOpen && <small>PYTHON CONTROL PLANE</small>}
         </div>
       </aside>
       <div className="main-shell">
@@ -469,33 +505,42 @@ export default function App() {
           <div className="breadcrumb">
             Workspace<span>/</span>
             <b>
-              {migrationOpen
-                ? "환경 이전"
-                : mode === "dependency"
-                  ? "워크로드 지도"
-                  : "보안·대응"}
+              {planningOpen
+                ? "배치 계획"
+                : migrationOpen
+                  ? "환경 이전"
+                  : mode === "dependency"
+                    ? "워크로드 지도"
+                    : "보안·대응"}
             </b>
           </div>
           <div className="topbar-right">
             <span className="environment-tag">
-              <Terminal size={12} /> LOCAL DEMO
+              <Terminal size={12} />{" "}
+              {planningOpen ? "오프라인 검토" : "LOCAL DEMO"}
             </span>
-            <span className="avatar" title="로컬 운영자">
-              OP
-            </span>
-            <button
-              className="icon-button"
-              aria-label="로그아웃"
-              title="로그아웃"
-              disabled={signingOut}
-              onClick={() => void logout()}
-            >
-              <LogOut size={16} />
-            </button>
+            {!planningOpen && (
+              <>
+                <span className="avatar" title="로컬 운영자">
+                  OP
+                </span>
+                <button
+                  className="icon-button"
+                  aria-label="로그아웃"
+                  title="로그아웃"
+                  disabled={signingOut}
+                  onClick={() => void logout()}
+                >
+                  <LogOut size={16} />
+                </button>
+              </>
+            )}
           </div>
         </header>
         <main>
-          {migrationOpen ? (
+          {planningOpen ? (
+            <PlacementWorkspace />
+          ) : migrationOpen ? (
             <MigrationPanel />
           ) : (
             <>

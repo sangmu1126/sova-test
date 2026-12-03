@@ -1,0 +1,294 @@
+export const MAX_WORKSPACE_BYTES = 4 * 1024 * 1024;
+
+export const scenarios = {
+  success: "정상 전환",
+  "activation-unknown": "목적지 활성화 응답 유실",
+  "post-activation-breach": "전환 후 업무 검증 실패",
+} as const;
+
+export type Scenario = keyof typeof scenarios;
+type Status = "ASSUMPTIONS_MET" | "NEEDS_EVIDENCE" | "INCOMPATIBLE";
+type Fact = { subject: string; code: string };
+type Resource = {
+  id: string;
+  offer_id: string;
+  backend: string;
+  environment: string;
+  source_environment: string;
+};
+type Dependency = {
+  id: string;
+  from: string;
+  to: string;
+  support: string;
+  cross_environment: boolean;
+};
+type Candidate = {
+  id: string;
+  status: Status;
+  cost: { total_minor: [number, number] | null };
+  resources: Resource[];
+  dependencies: Dependency[];
+  incompatible: Fact[];
+  unknown: Fact[];
+  areas: Record<string, string>;
+};
+type Step = { id: string; kind: string; requires: string[] };
+type TraceStep = {
+  operation_id: string;
+  kind: string;
+  before: string;
+  after: string;
+  epoch: number;
+};
+type ScenarioResult = {
+  simulated_state: string;
+  recorded_owner_environment: string;
+  activation_possible: boolean;
+  recovery_candidates: string[];
+  trace: TraceStep[];
+};
+type RehearsalSelection =
+  | { candidate_id: string; status: "BLOCKED"; reasons: string[] }
+  | {
+      candidate_id: string;
+      status: "AVAILABLE";
+      scope: {
+        environments: { source: string; target: string };
+      };
+      draft_digest: string;
+      steps: Step[];
+      scenarios: Record<Scenario, ScenarioResult>;
+    };
+type Review = {
+  candidate_id: string;
+  status: string;
+  issues: {
+    subject: string;
+    field: string;
+    status: string;
+    required: boolean;
+  }[];
+};
+export type Workspace = {
+  forecast: {
+    application: string;
+    scenario_digest: string;
+    currency: string;
+    horizon_months: number;
+    cost_basis: string;
+    candidates: Candidate[];
+    verification_requirements: { id: string; title: string }[];
+  };
+  review: Review | null;
+  rehearsals: RehearsalSelection[];
+};
+
+type Item = Record<string, unknown>;
+const record = (value: unknown): value is Item =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+const text = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0 && value.length <= 1024;
+const hex = (value: unknown) =>
+  typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+const count = (value: unknown) =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+const texts = (value: unknown) => Array.isArray(value) && value.every(text);
+const fields = (value: unknown, keys: string[]): value is Item =>
+  record(value) && keys.every((key) => text(value[key]));
+const localOnly = (value: Item) =>
+  value.live_verified === false && value.authorizes_execution === false;
+
+function validCandidate(value: unknown) {
+  if (
+    !fields(value, ["id", "status"]) ||
+    !["ASSUMPTIONS_MET", "INCOMPATIBLE", "NEEDS_EVIDENCE"].includes(
+      String(value.status),
+    ) ||
+    !record(value.cost) ||
+    !record(value.areas) ||
+    !Object.values(value.areas).every(text) ||
+    !Array.isArray(value.resources) ||
+    !value.resources.every((row) =>
+      fields(row, [
+        "id",
+        "offer_id",
+        "backend",
+        "environment",
+        "source_environment",
+      ]),
+    ) ||
+    !Array.isArray(value.dependencies) ||
+    !value.dependencies.every(
+      (row) =>
+        fields(row, ["id", "from", "to", "support"]) &&
+        typeof row.cross_environment === "boolean",
+    ) ||
+    ![value.unknown, value.incompatible].every(
+      (rows) =>
+        Array.isArray(rows) &&
+        rows.every((row) => fields(row, ["subject", "code"])),
+    )
+  )
+    return false;
+  const total = value.cost.total_minor;
+  return (
+    total === null ||
+    (Array.isArray(total) && total.length === 2 && total.every(count))
+  );
+}
+
+function validReview(
+  value: unknown,
+  scenarioDigest: string,
+  candidates: Candidate[],
+) {
+  return (
+    value === null ||
+    (fields(value, ["candidate_id", "status"]) &&
+      localOnly(value) &&
+      hex(value.readback_digest) &&
+      value.scenario_digest === scenarioDigest &&
+      candidates.some((candidate) => candidate.id === value.candidate_id) &&
+      Array.isArray(value.issues) &&
+      value.issues.every(
+        (row) =>
+          fields(row, ["subject", "field", "status"]) &&
+          typeof row.required === "boolean",
+      ))
+  );
+}
+
+function validRehearsal(
+  value: unknown,
+  candidate: Candidate,
+  scenarioDigest: string,
+  review: Item | null,
+) {
+  if (!record(value) || value.candidate_id !== candidate.id) return false;
+  if (value.status === "BLOCKED")
+    return (
+      texts(value.reasons) &&
+      Array.isArray(value.reasons) &&
+      value.reasons.length > 0
+    );
+  if (
+    value.status !== "AVAILABLE" ||
+    candidate.status !== "ASSUMPTIONS_MET" ||
+    (review &&
+      review.candidate_id === candidate.id &&
+      review.status !== "MATCH_WITHIN_INPUT") ||
+    !hex(value.draft_digest) ||
+    !record(value.scope) ||
+    value.scope.candidate_id !== candidate.id ||
+    value.scope.scenario_digest !== scenarioDigest ||
+    !fields(value.scope.environments, ["source", "target"]) ||
+    !record(value.scope.placement) ||
+    !Array.isArray(value.steps) ||
+    !value.steps.length ||
+    !value.steps.every(
+      (step) => fields(step, ["id", "kind"]) && texts(step.requires),
+    ) ||
+    !record(value.scenarios)
+  )
+    return false;
+
+  const { scope, draft_digest: draft, steps, scenarios: runs } = value;
+  const { placement, environments } = scope as {
+    placement: Item;
+    environments: Item;
+  };
+  if (
+    Object.keys(placement).length !== candidate.resources.length ||
+    environments.source === environments.target ||
+    !candidate.resources.every(
+      (row) =>
+        placement[row.id] === row.offer_id &&
+        row.environment === environments.target &&
+        row.source_environment === environments.source,
+    )
+  )
+    return false;
+  const expectedReadback =
+    review?.candidate_id === candidate.id ? review.readback_digest : null;
+  if (scope.readback_digest !== expectedReadback) return false;
+
+  return Object.keys(scenarios).every((scenario) => {
+    const run = runs[scenario];
+    if (!fields(run, ["simulated_state", "recorded_owner_environment"]))
+      return false;
+    const trace = run.trace;
+    return (
+      run.scenario === scenario &&
+      localOnly(run) &&
+      run.draft_digest === draft &&
+      typeof run.activation_possible === "boolean" &&
+      texts(run.recovery_candidates) &&
+      Array.isArray(trace) &&
+      trace.length > 0 &&
+      trace.length <= steps.length &&
+      trace.every(
+        (row, index) =>
+          fields(row, ["operation_id", "kind", "before", "after"]) &&
+          row.operation_id === steps[index].id &&
+          row.kind === steps[index].kind &&
+          count(row.epoch) &&
+          row.before ===
+            (index === 0 ? "SOURCE_ACTIVE" : trace[index - 1].after),
+      ) &&
+      trace.at(-1)?.after === run.simulated_state
+    );
+  });
+}
+
+export function parseWorkspace(value: unknown): Workspace {
+  const invalid = () =>
+    new Error("로컬 배치 검토 파일의 범위 또는 형식이 맞지 않습니다.");
+  if (
+    !record(value) ||
+    value.schema_version !== 1 ||
+    value.mode !== "offline_placement_workspace" ||
+    !localOnly(value) ||
+    !fields(value.forecast, [
+      "application",
+      "currency",
+      "cost_basis",
+      "scenario_digest",
+    ]) ||
+    !localOnly(value.forecast) ||
+    !hex(value.forecast.scenario_digest) ||
+    !count(value.forecast.horizon_months) ||
+    !Array.isArray(value.forecast.candidates) ||
+    value.forecast.candidates.length === 0 ||
+    value.forecast.candidates.length > 16 ||
+    !value.forecast.candidates.every(validCandidate) ||
+    !Array.isArray(value.forecast.verification_requirements) ||
+    !value.forecast.verification_requirements.every((row) =>
+      fields(row, ["id", "title"]),
+    ) ||
+    !Array.isArray(value.rehearsals) ||
+    value.rehearsals.length !== value.forecast.candidates.length
+  )
+    throw invalid();
+  const candidates = value.forecast.candidates as Candidate[];
+  const scenarioDigest = String(value.forecast.scenario_digest);
+  if (
+    new Set(candidates.map(({ id }) => id)).size !== candidates.length ||
+    !validReview(value.review, scenarioDigest, candidates)
+  )
+    throw invalid();
+  const review = value.review as Item | null;
+  if (
+    !candidates.every((candidate) => {
+      const matching = (value.rehearsals as unknown[]).filter(
+        (row) => record(row) && row.candidate_id === candidate.id,
+      );
+      return (
+        matching.length === 1 &&
+        validRehearsal(matching[0], candidate, scenarioDigest, review)
+      );
+    })
+  )
+    throw invalid();
+  return value as unknown as Workspace;
+}
