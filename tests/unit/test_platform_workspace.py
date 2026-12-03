@@ -128,3 +128,21 @@ def test_failed_workload_observations_exclude_priced_candidates_without_hiding_q
     quotation["workload_digest"] = "0" * 64
     with pytest.raises(ContractError, match="Quoted and observed workloads differ"):
         build_workspace(scenario, **arguments)
+
+
+def test_transition_capacity_blocks_only_the_bound_candidate_and_is_bound_to_rehearsal():
+    scenario = json.loads(SCENARIO.read_text())
+    assumptions = json.loads((EXAMPLES / "order-summary-transition-capacity.json").read_text())
+    quotation = json.loads((EXAMPLES / "order-summary-quotations.json").read_text())
+    now = datetime.fromisoformat("2026-12-04T01:03:00+09:00")
+    workspace = build_workspace(scenario, capacity=assumptions, quotation=quotation, observed_now=now)
+    drafts = {row["candidate_id"]: row for row in workspace["rehearsals"]}
+    assert drafts["onprem-rke2"]["reasons"] == ["TRANSITION_CAPACITY_CAPACITY_SHORTFALL"]
+    assert drafts["azure-managed"]["status"] == "AVAILABLE"
+    assert workspace["pricing"]["withheld_candidates"] == ["onprem-rke2"]
+    assumptions["forward_overhead"]["rke2-kr-scenario"]["storage_gib"] = 100
+    workspace = build_workspace(scenario, capacity=assumptions, quotation=quotation, observed_now=now)
+    draft = next(row for row in workspace["rehearsals"] if row["candidate_id"] == "onprem-rke2")
+    assert draft["status"] == "AVAILABLE"
+    assert draft["scope"]["capacity_assumptions_digest"] == workspace["capacity"]["assumptions_digest"]
+    assert workspace["pricing"]["withheld_candidates"] == []

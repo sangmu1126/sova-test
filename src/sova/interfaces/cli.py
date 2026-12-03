@@ -24,7 +24,7 @@ from sova.adapters.kubernetes.posture import posture_projection
 def _workspace_attachments(args, limit):
     return {
         name: read_document(path, limit=limit)
-        for name in ("observation", "quotation", "intake")
+        for name in ("observation", "quotation", "intake", "capacity")
         if (path := getattr(args, name))
     }
 
@@ -83,6 +83,7 @@ def main(argv=None):
     workspace.add_argument("--observation")
     workspace.add_argument("--quotation")
     workspace.add_argument("--intake")
+    workspace.add_argument("--capacity")
     workspace.add_argument("--as-of", help="Explicit evaluation time for archival or synthetic evidence")
     capture = commands.add_parser(
         "platform-capture", help="Bind local environment exports and assemble a readback",
@@ -97,6 +98,7 @@ def main(argv=None):
     capture.add_argument("--observation", help="Attach an HTTP observation comparison to workspace output")
     capture.add_argument("--quotation", help="Attach priced estimates to workspace output")
     capture.add_argument("--intake", help="Attach scoped acceptance requirements to workspace output")
+    capture.add_argument("--capacity", help="Attach source and target overlap capacity assumptions")
     search = commands.add_parser(
         "platform-search", help="Search bounded placement choices using a local path catalog",
     )
@@ -268,7 +270,7 @@ def main(argv=None):
 
             if len(args.fragments) > 16:
                 raise ContractError("Too many capture fragments")
-            if (args.observation or args.quotation or args.intake) and args.format != "workspace":
+            if (args.observation or args.quotation or args.intake or args.capacity) and args.format != "workspace":
                 raise ContractError("Attached evidence requires workspace output")
             scenario = read_document(args.scenario, limit=MAX_FORECAST_BYTES)
             observed_now = datetime.fromisoformat(args.as_of) if args.as_of else now

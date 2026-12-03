@@ -70,7 +70,10 @@ export function PlacementPricing({
         {candidate.id} · {costText(candidate.cost.total_minor)}
       </p>
       {withheld && (
-        <p>첨부한 관측 또는 대조 결과에 따라 비용 순위에서 제외했습니다.</p>
+        <p>
+          첨부한 관측·대조·용량 추정의 조건을 충족하지 않아 비용 순위에서
+          제외했습니다.
+        </p>
       )}
       <dl className="planning-areas">
         {Object.entries(candidate.cost.components_minor).map(

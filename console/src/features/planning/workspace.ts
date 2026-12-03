@@ -1,4 +1,6 @@
 import { validIntake } from "./intake";
+import { validCapacity } from "./capacity";
+import type { TransitionCapacity } from "./capacity";
 import type { Intake } from "./intake";
 
 export const MAX_WORKSPACE_BYTES = 4 * 1024 * 1024;
@@ -166,6 +168,7 @@ export type Workspace = {
   observability?: ObservationComparison | null;
   pricing?: PricingComparison | null;
   intake?: Intake | null;
+  capacity?: TransitionCapacity | null;
   rehearsals: RehearsalSelection[];
 };
 
@@ -388,6 +391,7 @@ function validPricing(
   candidates: Candidate[],
   observation: Item | null,
   review: Item | null,
+  capacity: TransitionCapacity | null,
 ) {
   if (value === undefined || value === null) return true;
   if (
@@ -446,9 +450,14 @@ function validPricing(
       const failedReviewedCapture =
         review?.candidate_id === row.id &&
         review?.status !== "MATCH_WITHIN_INPUT";
-      (failedObservation || failedReviewedCapture ? withheld : eligible).add(
-        String(row.id),
-      );
+      const failedCapacity =
+        capacity &&
+        capacity.candidate_id === row.id &&
+        capacity.status !== "WITHIN_ESTIMATED_BUDGET";
+      (failedObservation || failedReviewedCapture || failedCapacity
+        ? withheld
+        : eligible
+      ).add(String(row.id));
     }
   }
   const ranking = value.cost_comparison;
@@ -597,8 +606,18 @@ function validRehearsal(
   scenarioDigest: string,
   review: Item | null,
   observability: Item | null,
+  capacity: TransitionCapacity | null,
 ) {
   if (!record(value) || value.candidate_id !== candidate.id) return false;
+  const matchingCapacity =
+    capacity?.candidate_id === candidate.id ? capacity : null;
+  if (matchingCapacity && matchingCapacity.status !== "WITHIN_ESTIMATED_BUDGET")
+    return (
+      value.status === "BLOCKED" &&
+      Array.isArray(value.reasons) &&
+      texts(value.reasons) &&
+      value.reasons.includes("TRANSITION_CAPACITY_" + matchingCapacity.status)
+    );
   if (value.status === "BLOCKED")
     return (
       texts(value.reasons) &&
@@ -649,6 +668,10 @@ function validRehearsal(
       ? observability.observation_digest
       : undefined;
   if (scope.observation_digest !== expectedObservation) return false;
+  if (
+    scope.capacity_assumptions_digest !== matchingCapacity?.assumptions_digest
+  )
+    return false;
 
   return (
     Object.keys(scenarios).every((scenario) =>
@@ -706,6 +729,9 @@ export function parseWorkspace(value: unknown): Workspace {
     throw invalid();
   const observability = (value.observability ?? null) as Item | null;
   if (!validIntake(value.intake, value.forecast, candidates)) throw invalid();
+  if (!validCapacity(value.capacity, scenarioDigest, candidates))
+    throw invalid();
+  const capacity = (value.capacity ?? null) as TransitionCapacity | null;
   if (
     !validPricing(
       value.pricing,
@@ -713,6 +739,7 @@ export function parseWorkspace(value: unknown): Workspace {
       candidates,
       observability,
       review,
+      capacity,
     )
   )
     throw invalid();
@@ -729,6 +756,7 @@ export function parseWorkspace(value: unknown): Workspace {
           scenarioDigest,
           review,
           observability,
+          capacity,
         )
       );
     })

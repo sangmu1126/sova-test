@@ -3,6 +3,7 @@
 from hashlib import sha256
 
 from sova.application.plan_rehearsal import SCENARIOS, rehearse_outcome, rehearse_plan
+from sova.application.platform_capacity import compare_transition_capacity
 from sova.application.platform_forecast import forecast_platform
 from sova.application.platform_forecast_review import review_forecast
 from sova.application.platform_intake import build_placement_intake
@@ -126,7 +127,7 @@ def _rehearse_return(forward_scope, forward, members):
     return {"scope": scope, "draft_digest": revision.digest, "steps": steps, "scenarios": runs}
 
 
-def _rehearsal(placement, forecast, source, comparison, observability):
+def _rehearsal(placement, forecast, source, comparison, observability, capacity):
     candidate = placement["id"]
     members = placement["resources"]
     target = {member["environment"] for member in members}
@@ -137,6 +138,8 @@ def _rehearsal(placement, forecast, source, comparison, observability):
         blockers.append("READBACK_REVIEW_UNRESOLVED")
     if observability and observability["status"] != "NO_OBSERVED_REGRESSION":
         blockers.append(observability["status"])
+    if capacity and capacity["status"] != "WITHIN_ESTIMATED_BUDGET":
+        blockers.append("TRANSITION_CAPACITY_" + capacity["status"])
     if all(row["offer_id"] == row["source_offer_id"] for row in members):
         blockers.append("BASELINE_HAS_NO_HANDOFF")
     if len(source) != 1 or len(target) != 1 or source == target:
@@ -163,6 +166,8 @@ def _rehearsal(placement, forecast, source, comparison, observability):
     }
     if observability:
         scope["observation_digest"] = observability["observation_digest"]
+    if capacity:
+        scope["capacity_assumptions_digest"] = capacity["assumptions_digest"]
     revision, scope_digest, steps = _draft(scope)
     runs = {
         scenario: _local_result(rehearse_plan(revision, scenario=scenario))
@@ -187,7 +192,7 @@ def _rehearsal(placement, forecast, source, comparison, observability):
 
 
 def build_workspace(
-    scenario, *, readback=None, observation=None, quotation=None, intake=None, observed_now=None,
+    scenario, *, readback=None, observation=None, quotation=None, intake=None, capacity=None, observed_now=None,
 ):
     forecast = forecast_platform(scenario)
     source = {
@@ -220,11 +225,15 @@ def build_workspace(
         )
     if pricing and observability and pricing["workload_digest"] != observability["workload_digest"]:
         raise ContractError("Quoted and observed workloads differ")
+    transition_capacity = None if capacity is None else compare_transition_capacity(
+        scenario, capacity, expect_digest=forecast["scenario_digest"],
+    )
     if pricing:
         blocked = {
             evidence["candidate_id"]
             for evidence, accepted in (
                 (comparison, "MATCH_WITHIN_INPUT"), (observability, "NO_OBSERVED_REGRESSION"),
+                (transition_capacity, "WITHIN_ESTIMATED_BUDGET"),
             )
             if evidence and evidence["status"] != accepted
         }
@@ -240,11 +249,13 @@ def build_workspace(
         "observability": observability,
         "pricing": pricing,
         "intake": handoff_intake,
+        "capacity": transition_capacity,
         "rehearsals": [
             _rehearsal(
                 placement, forecast, source,
                 comparison if comparison and comparison["candidate_id"] == placement["id"] else None,
                 observability if observability and observability["candidate_id"] == placement["id"] else None,
+                transition_capacity if transition_capacity and transition_capacity["candidate_id"] == placement["id"] else None,
             )
             for placement in forecast["candidates"]
         ],
