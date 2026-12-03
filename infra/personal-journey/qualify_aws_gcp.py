@@ -99,6 +99,7 @@ def run(directory, direction, profile, cleanup_only=False, preflight_only=False,
                 report["peer_instances"] = {"aws": instance, "gcp": gcp_status["instance_id"]}
                 config = TrialConfig(directory, report["run_id"], scope="aws-gcp")
                 report["workload_bundle"] = config.source_digest
+                save(path, report)
                 aws_port, = reserve(1)
                 if aws_port in {config.iap_port, *config.ports.values()}:
                     raise RuntimeError("Loopback tunnel ports overlap")
@@ -116,12 +117,15 @@ def run(directory, direction, profile, cleanup_only=False, preflight_only=False,
         (directory / "private-failure.txt").write_text(str(error) + "\n")
         raise
     finally:
-        if report["provisioning_started"]:
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
-            signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            report["cleanup_verified"] = reconcile(make_aws, gcp, report)
-        report["completed_at"] = datetime.now(UTC).isoformat()
-        save(path, report)
+        try:
+            save(path, report)
+        finally:
+            if report["provisioning_started"]:
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                report["cleanup_verified"] = reconcile(make_aws, gcp, report)
+            report["completed_at"] = datetime.now(UTC).isoformat()
+            save(path, report)
     if report["provisioning_started"] and not report.get("cleanup_verified"):
         raise RuntimeError("Cloud inventory reconciliation is incomplete")
     return report
