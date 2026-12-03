@@ -296,3 +296,27 @@
 .planning-node-detail p {
   margin: 0.2rem 0;
 }
+
+.planning-observation {
+  min-width: 0;
+}
+
+.planning-observation-table {
+  overflow-x: auto;
+}
+
+.planning-observation-table table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+
+.planning-observation-table :is(th, td) {
+  padding: 0.55rem;
+  border-bottom: 1px solid #e4eaf3;
+  min-width: 7rem;
+}
+
+.planning-observation-table thead {
+  background: #f3f6fb;
+}

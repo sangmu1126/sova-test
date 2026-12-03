@@ -1,6 +1,7 @@
 """Bind the operator's offline rehearsal to its exact placement and review."""
 
 import json
+from datetime import datetime
 from pathlib import Path
 
 from sova.application.platform_workspace import build_workspace
@@ -86,3 +87,25 @@ def test_failback_stops_before_reopening_original_writer_if_new_order_is_missing
         "ACKNOWLEDGED_RESULT_MISSING",
     ]
     assert all(not result["authorizes_execution"] for result in recovery["scenarios"].values())
+
+
+def test_observation_regression_blocks_only_its_candidate_and_clean_input_binds_draft():
+    scenario = json.loads(SCENARIO.read_text())
+    observation = json.loads((EXAMPLES / "order-summary-observations.json").read_text())
+    now = datetime.fromisoformat("2026-12-04T01:03:00+09:00")
+
+    def get_drafts(workspace):
+        return {row["candidate_id"]: row for row in workspace["rehearsals"]}
+
+    original = get_drafts(build_workspace(scenario))
+    blocked = build_workspace(scenario, observation=observation, observed_now=now)
+    assert get_drafts(blocked)["onprem-rke2"]["reasons"] == ["OBSERVED_REGRESSION"]
+    assert get_drafts(blocked)["gcp-managed"] == original["gcp-managed"]
+
+    observation["policy"]["max_added_p95_ms"] = 70
+    observation["policy"]["max_error_increase_bps"] = 5000
+    reviewed = build_workspace(scenario, observation=observation, observed_now=now)
+    assert reviewed["observability"]["status"] == "NO_OBSERVED_REGRESSION"
+    draft = get_drafts(reviewed)["onprem-rke2"]
+    assert draft["scope"]["observation_digest"] == reviewed["observability"]["observation_digest"]
+    assert draft["draft_digest"] != original["onprem-rke2"]["draft_digest"]

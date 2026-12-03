@@ -5,6 +5,7 @@ from hashlib import sha256
 from sova.application.plan_rehearsal import SCENARIOS, rehearse_outcome, rehearse_plan
 from sova.application.platform_forecast import forecast_platform
 from sova.application.platform_forecast_review import review_forecast
+from sova.application.platform_observability import compare_placement_observations
 from sova.domain.contracts import ContractError, canonical_json
 from sova.domain.handoff_authority import EffectOutcome
 from sova.domain.plan_compiler import FAILBACK_STRATEGY, POST, TEMPLATES, PlanRevision
@@ -123,7 +124,7 @@ def _rehearse_return(forward_scope, forward, members):
     return {"scope": scope, "draft_digest": revision.digest, "steps": steps, "scenarios": runs}
 
 
-def _rehearsal(placement, forecast, source, comparison):
+def _rehearsal(placement, forecast, source, comparison, observability):
     candidate = placement["id"]
     members = placement["resources"]
     target = {member["environment"] for member in members}
@@ -132,6 +133,8 @@ def _rehearsal(placement, forecast, source, comparison):
         blockers.append("PLACEMENT_REQUIREMENTS_UNRESOLVED")
     if comparison and comparison["status"] != "MATCH_WITHIN_INPUT":
         blockers.append("READBACK_REVIEW_UNRESOLVED")
+    if observability and observability["status"] != "NO_OBSERVED_REGRESSION":
+        blockers.append(observability["status"])
     if all(row["offer_id"] == row["source_offer_id"] for row in members):
         blockers.append("BASELINE_HAS_NO_HANDOFF")
     if len(source) != 1 or len(target) != 1 or source == target:
@@ -156,6 +159,8 @@ def _rehearsal(placement, forecast, source, comparison):
         "environments": {"source": next(iter(source)), "target": next(iter(target))},
         "placement": {row["id"]: row["offer_id"] for row in members},
     }
+    if observability:
+        scope["observation_digest"] = observability["observation_digest"]
     revision, scope_digest, steps = _draft(scope)
     runs = {
         scenario: _local_result(rehearse_plan(revision, scenario=scenario))
@@ -179,7 +184,7 @@ def _rehearsal(placement, forecast, source, comparison):
     }
 
 
-def build_workspace(scenario, *, readback=None):
+def build_workspace(scenario, *, readback=None, observation=None, observed_now=None):
     forecast = forecast_platform(scenario)
     source = {
         row["source_environment"]
@@ -197,15 +202,24 @@ def build_workspace(scenario, *, readback=None):
             candidate_id=readback.get("candidate_id"),
             expect_digest=forecast["scenario_digest"],
         )
+    observability = None
+    if observation is not None:
+        if observed_now is None:
+            raise ContractError("An observation evaluation time is required")
+        observability = compare_placement_observations(
+            scenario, observation, expect_digest=forecast["scenario_digest"], now=observed_now,
+        )
     return {
         "schema_version": 1,
         "mode": "offline_placement_workspace",
         "forecast": forecast,
         "review": comparison,
+        "observability": observability,
         "rehearsals": [
             _rehearsal(
                 placement, forecast, source,
                 comparison if comparison and comparison["candidate_id"] == placement["id"] else None,
+                observability if observability and observability["candidate_id"] == placement["id"] else None,
             )
             for placement in forecast["candidates"]
         ],

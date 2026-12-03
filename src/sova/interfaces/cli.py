@@ -72,6 +72,8 @@ def main(argv=None):
     )
     workspace.add_argument("scenario")
     workspace.add_argument("--readback")
+    workspace.add_argument("--observation")
+    workspace.add_argument("--as-of", help="Explicit evaluation time for archival or synthetic observations")
     capture = commands.add_parser(
         "platform-capture", help="Bind local environment exports and assemble a readback",
     )
@@ -82,6 +84,7 @@ def main(argv=None):
     capture.add_argument("--as-of", help="Explicit evaluation time for archival or synthetic inputs")
     capture.add_argument("--max-age-seconds", type=int, default=300)
     capture.add_argument("--format", choices=("report", "readback", "workspace"), default="report")
+    capture.add_argument("--observation", help="Attach an HTTP observation comparison to workspace output")
     search = commands.add_parser(
         "platform-search", help="Search bounded placement choices using a local path catalog",
     )
@@ -180,12 +183,15 @@ def main(argv=None):
 
             if len(args.fragments) > 16:
                 raise ContractError("Too many capture fragments")
+            if args.observation and args.format != "workspace":
+                raise ContractError("An observation requires workspace output")
             scenario = read_document(args.scenario, limit=MAX_FORECAST_BYTES)
+            observed_now = datetime.fromisoformat(args.as_of) if args.as_of else now
             result = assemble_capture(
                 scenario,
                 [read_document(path, limit=MAX_FORECAST_BYTES) for path in args.fragments],
                 candidate_id=args.candidate, expect_digest=args.expect_digest,
-                reviewed_at=datetime.fromisoformat(args.as_of) if args.as_of else now,
+                reviewed_at=observed_now,
                 max_age_seconds=args.max_age_seconds,
             )
             if args.format == "readback":
@@ -193,7 +199,14 @@ def main(argv=None):
             elif args.format == "workspace":
                 from sova.application.platform_workspace import build_workspace
 
-                workspace = build_workspace(scenario, readback=result["readback"])
+                observation = (
+                    read_document(args.observation, limit=MAX_FORECAST_BYTES)
+                    if args.observation else None
+                )
+                workspace = build_workspace(
+                    scenario, readback=result["readback"], observation=observation,
+                    observed_now=observed_now,
+                )
                 workspace["capture"] = {
                     "candidate_id": args.candidate,
                     "readback_digest": result["review"]["readback_digest"],
@@ -214,7 +227,13 @@ def main(argv=None):
             readback = (
                 read_document(args.readback, limit=MAX_FORECAST_BYTES) if args.readback else None
             )
-            print(json.dumps(build_workspace(scenario, readback=readback),
+            observation = (
+                read_document(args.observation, limit=MAX_FORECAST_BYTES) if args.observation else None
+            )
+            observed_now = datetime.fromisoformat(args.as_of) if args.as_of else now
+            print(json.dumps(build_workspace(
+                scenario, readback=readback, observation=observation, observed_now=observed_now,
+            ),
                              ensure_ascii=False, separators=(",", ":")))
             return 0
         if args.command in ("platform-forecast", "platform-review"):

@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import { ArrowRight, FileUp } from "lucide-react";
 import { PlacementMap } from "./PlacementMap";
+import { PlacementObservation } from "./PlacementObservation";
 import {
   MAX_WORKSPACE_BYTES,
   parseWorkspace,
@@ -41,6 +42,8 @@ const labels: Record<string, string> = {
     "현재 리허설은 단일 출발 환경에서 단일 목적지로의 인계를 지원합니다.",
   ONE_MOVING_DATABASE_REQUIRED:
     "현재 리허설에는 이전 대상 DB 한 개가 필요합니다.",
+  OBSERVED_REGRESSION: "목적지 업무 표본이 지연 또는 오류 기준을 초과했습니다.",
+  OBSERVATION_INCOMPLETE: "같은 업무의 출발지·목적지 표본을 확인해야 합니다.",
   stage_target: "목적지 준비",
   verify_return_target: "원래 환경 신원과 쓰기 봉쇄 확인",
   start_sync: "전환 후 신규 쓰기 역방향 동기화",
@@ -365,6 +368,10 @@ export function PlacementWorkspace() {
     data?.review?.candidate_id === candidateId ? data.review : null;
   const capture =
     data?.capture?.candidate_id === candidateId ? data.capture : null;
+  const observability =
+    data?.observability?.candidate_id === candidateId
+      ? data.observability
+      : null;
   return (
     <section className="placement-workspace">
       <div className="page-heading">
@@ -531,6 +538,7 @@ export function PlacementWorkspace() {
               <code>{data.forecast.scenario_digest}</code>
             </details>
           </section>
+          {observability && <PlacementObservation comparison={observability} />}
           {draft?.status === "AVAILABLE" && (
             <Rehearsal key={`${generation}:${candidateId}`} draft={draft} />
           )}

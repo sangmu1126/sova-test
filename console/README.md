@@ -38,6 +38,8 @@ sova platform-workspace examples/platform/order-summary-forecast.json \
 
 별도 환경의 캡처 파일을 다룰 때는 [수집 명령](../docs/design/platform-forecast.md#환경별-관측-파일을-모으기)에 `--format workspace`를 붙여 한 파일로 내보낼 수 있다. 같은 후보의 파일 대조에서 수집 환경, 시각, 해시와 빠진 환경을 확인한다.
 
+`platform-workspace`에 `--observation examples/platform/order-summary-observations.json --as-of 2026-12-04T01:03:00+09:00`을 더하면 주문 예제의 출발지·목적지 표본도 함께 표시한다. 해당 후보에서 업무 경로 지연·오류 기준이 위반되거나 표본이 부족하면 리허설을 보류한다. 관측을 첨부한 후보에만 적용하며, 기준 이내의 관측도 운영 자격을 발급하지 않는다.
+
 ## 빌드·시험
 
 ```sh

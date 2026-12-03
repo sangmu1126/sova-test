@@ -65,7 +65,8 @@ def test_cli_carries_fragment_provenance_into_exact_workspace_review(capture, ca
     assert main([
         "platform-capture", str(SCENARIO), str(FRAGMENTS[0]),
         "--candidate", "hybrid-azure-onprem", "--expect-digest", fragments[0]["scenario_digest"],
-        "--as-of", AS_OF, "--format", "workspace",
+        "--as-of", AS_OF, "--format", "workspace", "--observation",
+        str(DIRECTORY / "order-summary-observations.json"),
     ]) == 0
     workspace = json.loads(capsys.readouterr().out)
     provenance = workspace["capture"]
@@ -73,6 +74,8 @@ def test_cli_carries_fragment_provenance_into_exact_workspace_review(capture, ca
     assert provenance["candidate_id"] == workspace["review"]["candidate_id"]
     assert provenance["missing_environments"] == ["rke2-kr-scenario"]
     assert provenance["captures"][0]["environment"] == "azure-kr-scenario"
+    assert workspace["observability"]["candidate_id"] == "onprem-rke2"
+    assert workspace["observability"]["status"] == "OBSERVED_REGRESSION"
     assert workspace["authorizes_execution"] is False
 
 

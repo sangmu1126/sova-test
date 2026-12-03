@@ -103,6 +103,24 @@ type Capture = {
     path_count: number;
   }[];
 };
+type ObservationSample = {
+  scope: { environment_id: string; resource_id: string };
+  observed_requests: number;
+  observed_failures: number;
+  observed_p95_ms: number | null;
+};
+export type ObservationComparison = {
+  candidate_id: string;
+  observation_digest: string;
+  resource: string;
+  status: string;
+  routes: {
+    route: string;
+    status: string;
+    source: ObservationSample;
+    target: ObservationSample;
+  }[];
+};
 export type Workspace = {
   forecast: {
     application: string;
@@ -115,6 +133,7 @@ export type Workspace = {
   };
   review: Review | null;
   capture?: Capture;
+  observability?: ObservationComparison | null;
   rehearsals: RehearsalSelection[];
 };
 
@@ -260,6 +279,74 @@ function validCapture(
   );
 }
 
+const observationStatuses = new Set([
+  "NO_OBSERVED_REGRESSION",
+  "OBSERVED_REGRESSION",
+  "OBSERVATION_INCOMPLETE",
+]);
+
+function validSample(value: unknown, environment: string, resource: string) {
+  if (
+    !record(value) ||
+    !record(value.scope) ||
+    value.scope.environment_id !== environment ||
+    value.scope.resource_id !== resource ||
+    !count(value.observed_requests) ||
+    !count(value.observed_failures) ||
+    value.observed_failures > value.observed_requests
+  )
+    return false;
+  return value.observed_requests === 0
+    ? value.observed_p95_ms === null
+    : typeof value.observed_p95_ms === "number" &&
+        Number.isFinite(value.observed_p95_ms) &&
+        value.observed_p95_ms >= 0;
+}
+
+function validObservation(
+  value: unknown,
+  scenarioDigest: string,
+  candidates: Candidate[],
+) {
+  if (value === undefined || value === null) return true;
+  if (
+    !fields(value, ["candidate_id", "resource", "status"]) ||
+    !localOnly(value) ||
+    !observationStatuses.has(String(value.status)) ||
+    value.scenario_digest !== scenarioDigest ||
+    !hex(value.observation_digest) ||
+    !Array.isArray(value.routes) ||
+    !value.routes.length ||
+    value.routes.length > 64
+  )
+    return false;
+  const candidate = candidates.find((row) => row.id === value.candidate_id);
+  const resource = candidate?.resources.find(
+    (row) => row.id === value.resource,
+  );
+  if (!resource || resource.environment === resource.source_environment)
+    return false;
+  const statuses = new Set<string>();
+  const paths = new Set<string>();
+  for (const route of value.routes) {
+    if (
+      !fields(route, ["route", "status"]) ||
+      !observationStatuses.has(String(route.status)) ||
+      !validSample(route.source, resource.source_environment, resource.id) ||
+      !validSample(route.target, resource.environment, resource.id)
+    )
+      return false;
+    statuses.add(String(route.status));
+    paths.add(String(route.route));
+  }
+  const expected = statuses.has("OBSERVED_REGRESSION")
+    ? "OBSERVED_REGRESSION"
+    : statuses.has("OBSERVATION_INCOMPLETE")
+      ? "OBSERVATION_INCOMPLETE"
+      : "NO_OBSERVED_REGRESSION";
+  return paths.size === value.routes.length && value.status === expected;
+}
+
 function validSteps(steps: unknown): steps is Step[] {
   return (
     Array.isArray(steps) &&
@@ -333,6 +420,7 @@ function validReturn(
     scope.candidate_id !== candidate.id ||
     scope.scenario_digest !== source.scenario_digest ||
     scope.readback_digest !== source.readback_digest ||
+    scope.observation_digest !== source.observation_digest ||
     predecessor.forward_epoch !== forwardEpoch ||
     predecessor.forward_compiled_digest !== forwardDigest ||
     environments.source !== forward.recorded_owner_environment ||
@@ -388,6 +476,7 @@ function validRehearsal(
   candidate: Candidate,
   scenarioDigest: string,
   review: Item | null,
+  observability: Item | null,
 ) {
   if (!record(value) || value.candidate_id !== candidate.id) return false;
   if (value.status === "BLOCKED")
@@ -402,6 +491,9 @@ function validRehearsal(
     (review &&
       review.candidate_id === candidate.id &&
       review.status !== "MATCH_WITHIN_INPUT") ||
+    (observability &&
+      observability.candidate_id === candidate.id &&
+      observability.status !== "NO_OBSERVED_REGRESSION") ||
     !hex(value.draft_digest) ||
     !record(value.scope) ||
     value.scope.candidate_id !== candidate.id ||
@@ -432,6 +524,11 @@ function validRehearsal(
   const expectedReadback =
     review?.candidate_id === candidate.id ? review.readback_digest : null;
   if (scope.readback_digest !== expectedReadback) return false;
+  const expectedObservation =
+    observability?.candidate_id === candidate.id
+      ? observability.observation_digest
+      : undefined;
+  if (scope.observation_digest !== expectedObservation) return false;
 
   return (
     Object.keys(scenarios).every((scenario) =>
@@ -485,6 +582,9 @@ export function parseWorkspace(value: unknown): Workspace {
     throw invalid();
   const review = value.review as Item | null;
   if (!validCapture(value.capture, review, candidates)) throw invalid();
+  if (!validObservation(value.observability, scenarioDigest, candidates))
+    throw invalid();
+  const observability = (value.observability ?? null) as Item | null;
   if (
     !candidates.every((candidate) => {
       const matching = (value.rehearsals as unknown[]).filter(
@@ -492,7 +592,13 @@ export function parseWorkspace(value: unknown): Workspace {
       );
       return (
         matching.length === 1 &&
-        validRehearsal(matching[0], candidate, scenarioDigest, review)
+        validRehearsal(
+          matching[0],
+          candidate,
+          scenarioDigest,
+          review,
+          observability,
+        )
       );
     })
   )
