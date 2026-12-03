@@ -165,3 +165,16 @@ sova platform-intake examples/platform/order-summary-forecast.json \
 이동할 구성 요소를 단위로 나누고 각 단위에 출발·목적지 등록 범위와 코드·설정·정책·환경 해시를 연결한다. 한 단위는 한 방향을 가진다. 이동 대상 누락·중복, 같은 등록 범위 재사용, 기한이 지난 초안은 거부한다. 필요한 쓰기 경로가 단위 경계를 넘으면 별도 조정 항목으로 남긴다.
 
 단위별로 기존 여섯 영역의 24개 검증, 통과가 필요한 단계와 검증기 계약을 출력한다. 각 항목은 인증된 근거가 필요한 상태다. 실제 등록과 서명 검증은 기존 수용 경로에서 별도로 수행한다. 배치 가정이나 리허설의 완료를 실환경 인수 성공으로 사용하지 않는다.
+
+### 기존 Kubernetes 환경의 준비 상태 대조
+
+```sh
+sova platform-k8s-readiness examples/platform/k8s-readiness-binding.json \
+  examples/platform/k8s-readiness-snapshot.json --as-of 2026-12-04T01:03:00+09:00
+```
+
+대상 클러스터·네임스페이스·서비스·배포의 UID를 지정하고, 서비스 selector와 조회 전후 resourceVersion을 비교한다. 배포마다 최신 세대가 원하는 수만큼 준비됐는지 확인한다. 서비스에 속한 EndpointSlice에서 종료 중인 엔드포인트를 제외하고, 준비 상태가 명시된 엔드포인트를 센다. Service가 미준비 주소를 게시하도록 설정돼 있으면 별도로 표시한다.
+
+이 명령은 합성 예제와 운영자가 별도로 수집한 파일 모두를 처리한다. 결과에는 수집 시각과 입력 해시, 배포별 상태와 엔드포인트 수가 표시된다. 수집 파일의 출처 검증과 실제 HTTP·업무 요청 확인은 독립적으로 수행한다. 여러 API의 조회를 하나의 원자적 스냅샷으로 보장하지 않으며, 서비스 버전 비교는 조회 중 서비스 변경만 탐지한다.
+
+[Kubernetes EndpointSlice 공식 문서](https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/)

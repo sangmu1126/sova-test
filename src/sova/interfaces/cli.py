@@ -127,6 +127,13 @@ def main(argv=None):
     intake.add_argument("binding")
     intake.add_argument("--expect-digest", required=True)
     intake.add_argument("--as-of", help="Explicit evaluation time for archival or synthetic inputs")
+    kube_readiness = commands.add_parser(
+        "platform-k8s-readiness", help="Inspect a bounded Kubernetes controller snapshot without cluster access",
+    )
+    kube_readiness.add_argument("binding")
+    kube_readiness.add_argument("snapshot")
+    kube_readiness.add_argument("--as-of", help="Explicit evaluation time for archival or synthetic inputs")
+    kube_readiness.add_argument("--max-age-seconds", type=int, default=300)
     commands.add_parser("dependency-example", help="Print a synthetic shared-write snapshot; coverage stays unverified")
     boundary = commands.add_parser("boundary-analyze", help="Analyze an unsigned local dependency snapshot; never registers or authorizes a unit")
     boundary.add_argument("contract")
@@ -177,6 +184,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         now = datetime.now(timezone.utc)
+        if args.command == "platform-k8s-readiness":
+            from sova.adapters.kubernetes.readiness_snapshot import MAX_SNAPSHOT_BYTES, inspect_readiness
+
+            result = inspect_readiness(
+                read_document(args.binding, limit=MAX_SNAPSHOT_BYTES),
+                read_document(args.snapshot, limit=MAX_SNAPSHOT_BYTES),
+                now=datetime.fromisoformat(args.as_of) if args.as_of else now,
+                max_age_seconds=args.max_age_seconds,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
         if args.command == "platform-intake":
             from sova.application.platform_forecast import MAX_FORECAST_BYTES
             from sova.application.platform_intake import build_placement_intake

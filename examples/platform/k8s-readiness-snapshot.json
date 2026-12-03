@@ -1,0 +1,100 @@
+{
+  "version": 1,
+  "cluster_uid": "synthetic-cluster",
+  "namespace": "orders-demo",
+  "namespace_uid": "synthetic-namespace",
+  "observed_at": "2026-12-04T01:02:00+09:00",
+  "service": {
+    "kind": "Service",
+    "metadata": {
+      "name": "orders-entry",
+      "uid": "synthetic-service",
+      "namespace": "orders-demo",
+      "resourceVersion": "12"
+    },
+    "spec": {
+      "selector": {
+        "app.kubernetes.io/name": "orders",
+        "site": "target"
+      }
+    }
+  },
+  "service_revision_after": "12",
+  "deployments": [
+    {
+      "kind": "Deployment",
+      "metadata": {
+        "name": "orders",
+        "uid": "synthetic-app",
+        "namespace": "orders-demo",
+        "generation": 2
+      },
+      "spec": {
+        "replicas": 1
+      },
+      "status": {
+        "observedGeneration": 2,
+        "replicas": 1,
+        "updatedReplicas": 1,
+        "readyReplicas": 1,
+        "availableReplicas": 1
+      }
+    },
+    {
+      "kind": "Deployment",
+      "metadata": {
+        "name": "orders-db",
+        "uid": "synthetic-db",
+        "namespace": "orders-demo",
+        "generation": 2
+      },
+      "spec": {
+        "replicas": 1
+      },
+      "status": {
+        "observedGeneration": 2,
+        "replicas": 1,
+        "updatedReplicas": 1,
+        "readyReplicas": 1,
+        "availableReplicas": 1
+      }
+    }
+  ],
+  "endpoint_slices": [
+    {
+      "kind": "EndpointSlice",
+      "metadata": {
+        "name": "orders-entry-demo",
+        "uid": "synthetic-slice",
+        "namespace": "orders-demo",
+        "labels": {
+          "kubernetes.io/service-name": "orders-entry"
+        },
+        "ownerReferences": [
+          {
+            "kind": "Service",
+            "name": "orders-entry",
+            "uid": "synthetic-service"
+          }
+        ]
+      },
+      "endpoints": [
+        {
+          "conditions": {
+            "ready": true,
+            "terminating": false
+          }
+        },
+        {
+          "conditions": {
+            "ready": true,
+            "terminating": true
+          }
+        },
+        {
+          "conditions": {}
+        }
+      ]
+    }
+  ]
+}

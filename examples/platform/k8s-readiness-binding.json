@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "cluster_uid": "synthetic-cluster",
+  "namespace": "orders-demo",
+  "namespace_uid": "synthetic-namespace",
+  "service": {
+    "name": "orders-entry",
+    "uid": "synthetic-service",
+    "selector": {
+      "app.kubernetes.io/name": "orders",
+      "site": "target"
+    }
+  },
+  "deployments": {
+    "orders": "synthetic-app",
+    "orders-db": "synthetic-db"
+  }
+}
