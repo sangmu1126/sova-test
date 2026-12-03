@@ -32,7 +32,7 @@ REVERSE = ("verify_return_target", "start_sync", "pause_admission", "fence_sourc
 class Apps:
     def __init__(self, config, target_image):
         self.config = config
-        self.digests = {"source": config.source_digest, "target": target_image.split("@", 1)[1]}
+        self.digests = {"source": config.source_digest, "target": target_image}
         self.context = ssl.create_default_context(cafile=str(config.ca_path))
         self.context.minimum_version = ssl.TLSVersion.TLSv1_2
 
@@ -206,8 +206,10 @@ def observe_http(report, action, *args, **kwargs):
     return receipt
 
 
-def perform(config, bound_target, report):
-    apps = Apps(config, bound_target["images"]["app"])
+def perform(config, target_digest, report, *, providers=("gcp", "rke2"), strict_http=False):
+    apps = Apps(config, target_digest)
+    origin, destination = providers
+    original_key, new_key = f"{origin}-before", f"{destination}-after"
     for side in ("source", "target"):
         deadline = time.monotonic() + 45
         while True:
@@ -234,20 +236,34 @@ def perform(config, bound_target, report):
             expected_start = config.names["src"]
             if entry.get() != expected_start or world.can_write("target", "app") or world.can_write("target", "other"):
                 raise RuntimeError("Expected source routing with fenced target before handoff")
-            original = observe_http(report, "source_http_write", entry, config, "gcp-before", side="source")
+            def request(action, *args, **kwargs):
+                receipt = observe_http(report, action, *args, **kwargs)
+                if strict_http and receipt is None:
+                    raise RuntimeError(f"Required HTTP business check failed: {action}")
+                return receipt
+
+            original = request("source_http_write", entry, config, original_key, side="source")
             if original is not None:
-                replay = observe_http(report, "source_http_replay", entry, config, "gcp-before", side="source")
+                replay = request("source_http_replay", entry, config, original_key, side="source")
                 if original != replay:
                     report["http_checks"]["source_http_replay"] = False
-            original_id = database_order(config, "source", "gcp-before", create=original is None)
-            report["checks"]["source_without_token_denied"] = entry.request("GET", "/orders?customer=personal-canary&idempotency_key=gcp-before")[0] == 401
+            original_id = database_order(config, "source", original_key, create=original is None)
+            report["checks"]["source_without_token_denied"] = entry.request("GET", f"/orders?customer=personal-canary&idempotency_key={original_key}")[0] == 401
+
+            pause_started = {}
+            report["observed_write_gate_window_ms"] = {}
 
             def step(factory, name, direction):
                 at = time.monotonic()
+                if name == "pause_admission":
+                    pause_started[direction] = at
                 adapter = factory()
                 apply(adapter, name)
                 if readback(factory(), name) != EffectStatus.APPLIED:
                     raise RuntimeError(f"Independent {direction} {name} readback is missing")
+                if name == "commit_route":
+                    report["observed_write_gate_window_ms"][direction] = round(
+                        (time.monotonic() - pause_started[direction]) * 1000, 3)
                 report["steps"].append({"direction": direction, "action": name, "readback": "APPLIED",
                                         "elapsed_ms": round((time.monotonic() - at) * 1000, 3)})
 
@@ -258,9 +274,9 @@ def perform(config, bound_target, report):
                                                        and not world.can_write("source", "app") and not world.can_write("source", "other"))
             if not all(report["checks"].values()):
                 raise RuntimeError("Forward acceptance checks failed")
-            if entry.get() != config.names["tgt"] or database_order(config, "target", "gcp-before") != original_id:
+            if entry.get() != config.names["tgt"] or database_order(config, "target", original_key) != original_id:
                 raise RuntimeError("Target route or transferred order differs")
-            looked_up = observe_http(report, "precutover_order_found_on_target", entry, config, "gcp-before", side="target", lookup=True)
+            looked_up = request("precutover_order_found_on_target", entry, config, original_key, side="target", lookup=True)
             if looked_up and looked_up["order_id"] != original_id:
                 report["http_checks"]["precutover_order_found_on_target"] = False
             # An idempotent ON CONFLICT replay can consume a sequence value.
@@ -270,22 +286,22 @@ def perform(config, bound_target, report):
                 increment = target.execute("SELECT seqincrement FROM pg_sequence WHERE seqrelid='order_number_seq'::regclass").fetchone()[0]
             next_order = last + increment if called else last
             report["target_next_order_before_write"] = next_order
-            created = observe_http(report, "new_order_written_through_rke2_app", entry, config, "rke2-after", side="target")
-            created_id = database_order(config, "target", "rke2-after", create=created is None)
+            created = request(f"new_order_written_through_{destination}_app", entry, config, new_key, side="target")
+            created_id = database_order(config, "target", new_key, create=created is None)
             if created_id != next_order or created_id <= original_id:
-                raise RuntimeError("Sequence did not preserve the next business ID on RKE2")
-            report["checks"]["new_order_written_by_registered_rke2_writer"] = True
+                raise RuntimeError("Sequence did not preserve the next business ID on the destination")
+            report["checks"][f"new_order_written_by_registered_{destination}_writer"] = True
             for action in REVERSE:
                 step(world.reverse_adapter, action, "failback")
             report["checks"]["reverse_data_and_sequences_equal"] = world.content("source") == world.content("target")
             report["checks"]["source_is_only_writer_after_failback"] = (world.can_write("source", "app") and not world.can_write("source", "other")
                                                                      and not world.can_write("target", "app") and not world.can_write("target", "other"))
-            report["checks"]["rke2_order_preserved_on_gcp"] = database_order(config, "source", "rke2-after") == created_id
+            report["checks"][f"{destination}_order_preserved_on_{origin}"] = database_order(config, "source", new_key) == created_id
             if not all(report["checks"].values()):
                 raise RuntimeError("Acceptance checks failed")
-            report["orders"] = {"before": original_id, "new_on_rke2": created_id}
+            report["orders"] = {"before": original_id, f"new_on_{destination}": created_id}
             report["database_route_passed"] = True
-            returned = observe_http(report, "rke2_order_found_through_gcp_app_after_failback", entry, config, "rke2-after", side="source", lookup=True)
+            returned = request(f"{destination}_order_found_through_{origin}_app_after_failback", entry, config, new_key, side="source", lookup=True)
             if returned and returned["order_id"] != created_id:
                 report["http_checks"]["rke2_order_found_through_gcp_app_after_failback"] = False
             if not all(report["http_checks"].values()):
@@ -358,7 +374,7 @@ def main():
             report["source_instance_id"] = status["instance_id"]
             report["source_workload_bundle"] = config.source_digest
             with gce(config, status):
-                perform(config, target, report)
+                perform(config, target["images"]["app"].split("@", 1)[1], report)
         report["owned_rke2_namespace_deleted"] = target["namespace_deleted"]
         report["passed"] = True
     except Exception as error:

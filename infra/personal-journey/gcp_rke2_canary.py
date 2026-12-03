@@ -190,10 +190,10 @@ def daemon(argv, log, ports):
             stop_process(proc)
 
 
-def certificates(directory):
+def certificates(directory, scope):
     now = datetime.now(UTC)
     ca_key = ec.generate_private_key(ec.SECP256R1())
-    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Sova personal GCP trial")])
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f"Sova personal {scope} trial")])
     ca = (x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name).public_key(ca_key.public_key())
           .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(minutes=5))
           .not_valid_after(now + timedelta(hours=2)).add_extension(x509.BasicConstraints(ca=True, path_length=0), True)
@@ -204,7 +204,7 @@ def certificates(directory):
     result = {}
     for side in ("source", "target"):
         for service in ("app", "db"):
-            host = f"{service}.{side}.gcp-rke2.sova.invalid"
+            host = f"{service}.{side}.{scope}.sova.invalid"
             key = ec.generate_private_key(ec.SECP256R1())
             subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host)])
             cert = (x509.CertificateBuilder().subject_name(subject).issuer_name(ca_name).public_key(key.public_key())
@@ -218,16 +218,16 @@ def certificates(directory):
 
 
 class TrialConfig:
-    def __init__(self, directory, run_id):
+    def __init__(self, directory, run_id, *, scope="gcp-rke2"):
         self.run_id, self.directory = run_id, directory
-        self.name = f"sova-rke2-{run_id}"
-        self.application = f"gcp-orders-{run_id}"
+        self.name = f"sova-rke2-{run_id}" if scope == "gcp-rke2" else f"sova-{scope}-{run_id}"
+        self.application = f"gcp-orders-{run_id}" if scope == "gcp-rke2" else f"{scope}-orders-{run_id}"
         self.token = secrets.token_urlsafe(40)
         self.admin = {side: secrets.token_urlsafe(40) for side in ("source", "target")}
         self.roles = {f"orders_app_{run_id}": secrets.token_urlsafe(32), f"orders_batch_{run_id}": secrets.token_urlsafe(32)}
         self.app, self.batch = self.roles
         self.names = {k: f"gq_{k}_{run_id}" for k in ("src", "tgt")}
-        self.ca_path, self.ca_pem, self.certs = certificates(directory)
+        self.ca_path, self.ca_pem, self.certs = certificates(directory, scope)
         ports = reserve(5)
         self.iap_port = ports[0]
         self.ports = dict(zip((('source', 'db'), ('source', 'app'), ('target', 'db'), ('target', 'app')), ports[1:]))
@@ -264,10 +264,10 @@ class TrialConfig:
                 }).encode()}
 
 
-def upload_script(config):
-    _, cert, private_key = config.certs["source", "db"]
+def upload_script(config, side="source"):
+    _, cert, private_key = config.certs[side, "db"]
     service = b"""[Unit]
-Description=Scoped Sova GCP qualification app
+Description=Scoped Sova qualification app
 After=postgresql.service
 [Service]
 User=sova-app
@@ -297,7 +297,7 @@ WantedBy=multi-user.target
 
     for name, contents in config.sources.items():
         put("/opt/sova/" + name, contents)
-    for name, contents in config.app_files("source", config.source_digest).items():
+    for name, contents in config.app_files(side, config.source_digest).items():
         put("/run/sova/" + name, contents, "sova-app", "0640")
     put("/etc/sova-pg/server.pem", cert, "postgres", "0640")
     put("/etc/sova-pg/server-key.pem", private_key, "postgres", "0640")
@@ -312,13 +312,12 @@ log_min_error_statement = panic
 """)
     put("/etc/systemd/system/sova-trial-app.service", service)
     script.extend(("systemctl restart postgresql@17-main", "runuser -u postgres -- psql -Xq -v ON_ERROR_STOP=1 <<'SOVA_SQL'",
-                   f"ALTER ROLE postgres PASSWORD '{config.admin['source']}';", "SOVA_SQL",
+                   f"ALTER ROLE postgres PASSWORD '{config.admin[side]}';", "SOVA_SQL",
                    "systemctl daemon-reload", "systemctl start sova-trial-app"))
     return ("\n".join(script) + "\n").encode()
 
 
-def source_host_key(config, status):
-    source = Source(config.directory.parent, config.run_id)
+def source_host_key(source, status):
     deadline = time.monotonic() + 360
     while time.monotonic() < deadline:
         instance = source.describe(source.resources[0])
@@ -327,52 +326,62 @@ def source_host_key(config, status):
             raise RuntimeError("GCE instance was replaced")
         output = execute(["gcloud", "compute", "instances", "get-serial-port-output", source.name,
                           f"--project={PROJECT}", f"--zone={ZONE}", "--port=1", "--quiet"], timeout=25).decode()
-        if f"SOVA_GCP_PACKAGE_FAILED {config.run_id}" in output:
+        if f"SOVA_GCP_PACKAGE_FAILED {source.run_id}" in output:
             raise RuntimeError("GCE Debian package installation failed")
-        key = re.search(rf"SOVA_GCP_HOSTKEY {config.run_id} (ssh-ed25519 [A-Za-z0-9+/=]+)\s", output)
-        if key and f"SOVA_GCP_PACKAGE_READY {config.run_id}" in output:
+        key = re.search(rf"SOVA_GCP_HOSTKEY {source.run_id} (ssh-ed25519 [A-Za-z0-9+/=]+)\s", output)
+        if key and f"SOVA_GCP_PACKAGE_READY {source.run_id}" in output:
             return key[1]
         time.sleep(3)
     raise RuntimeError("GCE did not attest the SSH host key and finish its bootstrap")
 
 
-@contextmanager
-def gce(config, status):
-    key = source_host_key(config, status)
-    known = config.directory / "gce-known-hosts"
-    known.write_text(f"[127.0.0.1]:{config.iap_port} {key}\n")
-    target = f"{CLIENT_USER}@127.0.0.1"
-    base = ["ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+def vm_ssh(config, provider, port, user, private_key, host_key):
+    known = config.directory / f"{provider}-known-hosts"
+    known.write_text(f"[127.0.0.1]:{port} {host_key}\n")
+    return ["ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
             "-o", "GlobalKnownHostsFile=/dev/null", "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes",
-            "-o", f"UserKnownHostsFile={known}", "-i", str(config.directory.parent / "source-ssh"),
-            "-p", str(config.iap_port)]
-    iap = ["gcloud", "compute", "start-iap-tunnel", config.name, "22", f"--project={PROJECT}",
-           f"--zone={ZONE}", f"--local-host-port=127.0.0.1:{config.iap_port}", "--quiet"]
-    with daemon(iap, config.directory / "iap.log", (config.iap_port,)):
-        execute([*base, target, "sudo -n bash -s"], data=upload_script(config), timeout=120)
-        ports = [config.ports["source", kind] for kind in ("db", "app")]
-        forward = [f"127.0.0.1:{port}:127.0.0.1:{remote}" for port, remote in zip(ports, (DB_PORT, APP_PORT))]
-        with daemon([*base, "-N", "-L", forward[0], "-L", forward[1], target], config.directory / "gce-ssh.log", ports):
-            try:
+            "-o", f"UserKnownHostsFile={known}", "-i", str(private_key), "-p", str(port)], f"{user}@127.0.0.1"
+
+
+@contextmanager
+def vm_workload(config, side, provider, base, target):
+    execute([*base, target, "sudo -n bash -s"], data=upload_script(config, side), timeout=120)
+    paths = ["/opt/sova/" + name for name in config.sources]
+    sums = execute([*base, target, shlex.join(("sha256sum", *paths))]).decode().splitlines()
+    observed = [line.split(maxsplit=1) for line in sums]
+    expected = [[sha256(config.sources[name]).hexdigest(), path] for name, path in zip(config.sources, paths)]
+    if observed != expected:
+        raise RuntimeError("Deployed VM canary code differs from the run bundle")
+    ports = [config.ports[side, kind] for kind in ("db", "app")]
+    forward = [f"127.0.0.1:{port}:127.0.0.1:{remote}" for port, remote in zip(ports, (DB_PORT, APP_PORT))]
+    with daemon([*base, "-N", "-L", forward[0], "-L", forward[1], target], config.directory / f"{provider}-ssh.log", ports):
+        yield
+
+
+@contextmanager
+def gce(config, status, *, side="source", source=None):
+    source = source or Source(config.directory.parent, config.run_id)
+    port = config.iap_port
+    base, target = vm_ssh(config, "gce", port, CLIENT_USER, source.directory / "source-ssh",
+                          source_host_key(source, status))
+    iap = ["gcloud", "compute", "start-iap-tunnel", source.name, "22", f"--project={PROJECT}",
+           f"--zone={ZONE}", f"--local-host-port=127.0.0.1:{port}", "--quiet"]
+    with daemon(iap, config.directory / "iap.log", (port,)):
+        try:
+            with vm_workload(config, side, "gce", base, target):
                 yield
-            except Exception:
-                command = "cd /opt/sova && exec sudo -n -u sova-app /usr/bin/python3 -"
+        except Exception:
+            for kind, command, data in (
+                ("gce-app", "cd /opt/sova && exec sudo -n -u sova-app /usr/bin/python3 -", SOURCE_APP_PROBE.encode()),
+                ("gce-db", "sudo -n tail -40 /var/log/postgresql/postgresql-17-main.log", None),
+                ("gce-journal", "sudo -n journalctl -u sova-trial-app.service -n 40 --no-pager", None),
+            ):
                 try:
-                    output = execute([*base, target, command], data=SOURCE_APP_PROBE.encode(), timeout=20)
-                    (config.directory / "source-app-private.log").write_bytes(output)
+                    output = execute([*base, target, command], data=data, timeout=20)
+                    (config.directory / (kind + "-private.log")).write_bytes(output)
                 except (RuntimeError, subprocess.TimeoutExpired):
                     pass
-                try:
-                    details = execute([*base, target, "sudo -n tail -40 /var/log/postgresql/postgresql-17-main.log"], timeout=20)
-                    (config.directory / "source-db-private.log").write_bytes(details)
-                except (RuntimeError, subprocess.TimeoutExpired):
-                    pass
-                try:
-                    app_log = execute([*base, target, "sudo -n journalctl -u sova-trial-app.service -n 40 --no-pager"], timeout=20)
-                    (config.directory / "source-journal-private.log").write_bytes(app_log)
-                except (RuntimeError, subprocess.TimeoutExpired):
-                    pass
-                raise
+            raise
 
 
 def deployment_resources(config, app_image, db_image):

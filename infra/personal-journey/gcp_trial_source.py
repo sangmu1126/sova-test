@@ -56,12 +56,13 @@ def save(path, document):
 
 
 class Source:
-    def __init__(self, directory, run_id):
+    def __init__(self, directory, run_id, *, direct=False):
         if not re.fullmatch(r"[0-9a-f]{12}", run_id):
             raise ValueError("Expected exact qualification run ID")
         self.directory, self.run_id = directory, run_id
-        self.name = f"sova-rke2-{run_id}"
-        self.description = DESCRIPTION + run_id
+        self.name = f"sova-aws-gcp-{run_id}" if direct else f"sova-rke2-{run_id}"
+        self.description = f"Disposable Sova AWS and GCP qualification {run_id}" if direct else DESCRIPTION + run_id
+        self.direct = direct
         self.resources = (
             ("instances", self.name, f"--zone={ZONE}"),
             ("disks", self.name, f"--zone={ZONE}"),
@@ -96,6 +97,8 @@ class Source:
         enabled = {row["config"]["name"] for row in cloud("services", "list", "--enabled")}
         if "compute.googleapis.com" not in enabled:
             raise RuntimeError("Compute API is unavailable")
+        if self.direct and IAP_API not in enabled:
+            raise RuntimeError("Existing IAP API access is required for a direct cloud trial")
         if any(self.describe(resource) is not None for resource in self.resources):
             raise RuntimeError("Qualification resource names must be new")
         self.report("PROVISIONING", iap_api_previously_enabled=IAP_API in enabled)
