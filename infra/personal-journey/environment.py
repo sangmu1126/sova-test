@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from environment_lifecycle import Lifecycle, Refused, load_config, plan
+from environment_lifecycle import Lifecycle, Refused, load_config, plan, read_private
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT = ROOT / ".local-notes/environment/config.json"
@@ -30,6 +30,14 @@ def main(argv=None):
             if Path(sys.executable).absolute() != Path(config["python"]).absolute():
                 os.execv(config["python"], [config["python"], str(Path(__file__).resolve()), *sys.argv[1:]])
             sys.path[:0] = [str(ROOT / "src"), config["security_source"]]
+            cold_path = ROOT / ".local-notes/environment/cold-state.json"
+            cold = read_private(cold_path) if cold_path.exists() else None
+            if cold and cold.get("state") == "AWS_DELETED" and args.operation in ("up", "status"):
+                command = [config["python"], str(Path(__file__).with_name("cold_controller.py")),
+                           "up" if args.operation == "up" else "status", "--archive", cold["archive"]]
+                if args.operation == "up":
+                    command += ["--hours", str(args.hours)]
+                return subprocess.run(command, check=False).returncode
             if args.operation == "up":
                 producer = subprocess.run(["git", "-C", config["security_source"], "rev-parse", "HEAD"], capture_output=True, timeout=5)
                 changed = subprocess.run(["git", "-C", config["security_source"], "status", "--porcelain"], capture_output=True, timeout=5)

@@ -1,0 +1,5 @@
+#!/bin/sh
+# The plan is harmless; writes require proven, exact private archive bindings.
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+exec "${SOVA_ENV_PYTHON:-python3}" "$root/infra/personal-journey/cold_controller.py" "$@"
