@@ -1039,10 +1039,16 @@ class Restore:
         )
         return subnet, sg
 
-    def launch(self):
+    def launch(self, *, application_only=False):
+        if application_only and self.state["mode"] != "recovery":
+            raise Refused("Application-only scope is reserved for primary recovery")
         with exclusive(ROOT / ".local-notes/environment/state"):
             if self.state["phase"] == "READY":
                 raise Refused("Restore already completed")
+            if self.state.get("application_only", application_only) != application_only:
+                raise Refused("An existing restoration cannot change scope")
+            self.state["application_only"] = application_only
+            self.save()
             self.archive.verify()
             ami = self.restore_disk()
             self.restore_objects()
@@ -1093,9 +1099,10 @@ class Restore:
                     InstanceIds=[instance_id],
                     WaiterConfig={"Delay": 5, "MaxAttempts": 60},
                 )
-            from cold_extras import verify_cloud_extras
+            if not application_only:
+                from cold_extras import verify_cloud_extras
 
-            verify_cloud_extras(self)
+                verify_cloud_extras(self)
             self.state.update(
                 phase="READY",
                 ready_at=datetime.now(UTC).isoformat(),

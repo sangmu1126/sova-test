@@ -92,6 +92,7 @@ def main():
             "verify",
             "trial",
             "cleanup-trial",
+            "cleanup-recovery",
             "delete",
             "restore",
             "up",
@@ -101,6 +102,7 @@ def main():
     )
     p.add_argument("--archive", type=Path, default=DEFAULT)
     p.add_argument("--hours", type=int, default=2)
+    p.add_argument("--application-only", action="store_true")
     p.add_argument(
         "--retain-legacy-groups",
         action="store_true",
@@ -109,6 +111,8 @@ def main():
     a = p.parse_args()
     if a.retain_legacy_groups and a.operation != "delete":
         raise ValueError("Retention decision is only valid with delete")
+    if a.application_only and a.operation not in ("restore", "up"):
+        raise ValueError("Application-only scope is only valid with restore or up")
     if a.operation == "up" and not 1 <= a.hours <= 8:
         raise ValueError("One to eight hours required before any cloud restoration")
     config = json.loads((ROOT / ".local-notes/environment/config.json").read_text())
@@ -198,7 +202,7 @@ def main():
         from cold_restore import Restore
 
         Restore(a.archive, "trial").launch()
-    elif a.operation in ("cleanup-trial", "delete"):
+    elif a.operation in ("cleanup-trial", "cleanup-recovery", "delete"):
         if a.operation == "delete":
             from personal_source import ORIGINAL_INSTANCE
 
@@ -217,9 +221,9 @@ def main():
                     )
         from cold_cleanup import Cleanup
 
-        cleanup = Cleanup(
-            a.archive, "trial" if a.operation == "cleanup-trial" else "original"
-        )
+        cleanup = Cleanup(a.archive, {
+            "cleanup-trial": "trial", "cleanup-recovery": "recovery", "delete": "original",
+        }[a.operation])
         cleanup.run(retain_legacy_groups=a.retain_legacy_groups)
         if a.operation == "delete":
             from environment_lifecycle import atomic_json
@@ -243,8 +247,10 @@ def main():
         from cold_restore import Restore
 
         restore = Restore(a.archive, "recovery")
+        if restore.state.get("application_only", a.application_only) != a.application_only:
+            raise ValueError("Recovery is already bound to another scope")
         if restore.state["phase"] != "READY":
-            restore.launch()
+            restore.launch(application_only=a.application_only)
         activate_restored_source(restore)
         if a.operation == "up":
             return subprocess.run(

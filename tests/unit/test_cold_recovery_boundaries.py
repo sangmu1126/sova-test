@@ -138,6 +138,30 @@ def test_application_renewal_targets_recovery_secret_explicitly(modules):
     assert "sova/qualification/b0be270e62/source" not in command
 
 
+def test_recovery_cleanup_requires_exact_names_and_run_tags(modules, monkeypatch):
+    _, _, cleanup = modules
+    runner = object.__new__(cleanup.Cleanup)
+    runner.archive = SimpleNamespace(root=Path("/private/sova"), state={"archive_id": "a" * 32})
+    runner.state = {}
+    runner.save = lambda: None
+    key = "b" * 32
+    repository = cleanup.REPO + "-r-" + key[:12]
+    bucket = repository + "-" + cleanup.ACCOUNT
+    secret = "sova/qualification/" + cleanup.RUN + "/recovery-" + key[:12]
+    journal = {"id": key, "archive_id": "a" * 32, "mode": "recovery",
+               "resources": {"repository": repository, "bucket": bucket, "secret_name": secret}}
+    monkeypatch.setattr(cleanup, "read_private", lambda _: journal)
+    assert runner.recovery_scope() == (key, repository, bucket, secret)
+    tags = [{"Key": "ColdRestore", "Value": key}, {"Key": "RunId", "Value": cleanup.RUN},
+            {"Key": "Project", "Value": "sova-user-journey"}]
+    runner.require_recovery_tags(tags, key)
+    with pytest.raises(cleanup.Refused, match="ownership"):
+        runner.require_recovery_tags(tags[:-1], key)
+    journal["resources"]["bucket"] = "foreign"
+    with pytest.raises(cleanup.Refused, match="asset names"):
+        runner.recovery_scope()
+
+
 def test_restore_unknown_effect_is_not_replayed(modules):
     _, restore, _ = modules
     runner = object.__new__(restore.Restore)

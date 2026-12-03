@@ -7,7 +7,9 @@ No Object Lock bypass is used. Changed inventories stop original deletion.
 from datetime import UTC, datetime
 import hashlib
 import json
+import re
 import subprocess
+import time
 from pathlib import Path
 
 from botocore.exceptions import ClientError
@@ -41,11 +43,17 @@ class Cleanup:
     def __init__(self, root, mode):
         self.archive = Archive(root)
         self.archive.initialize()
-        if mode not in ("trial", "original"):
+        if mode not in ("trial", "original", "recovery"):
             raise Refused("Exact cleanup scope required")
         self.mode = mode
         directory = private_directory(self.archive.root / "cleanup")
         self.path = directory / (mode + ".json")
+        if mode == "recovery":
+            restore = read_private(self.archive.root / "recovery/journal.json")
+            restore_id = restore.get("id")
+            if not isinstance(restore_id, str) or not re.fullmatch(r"[0-9a-f]{32}", restore_id):
+                raise Refused("Invalid recovery cleanup identity")
+            self.path = directory / f"recovery-{restore_id}.json"
         self.state = (
             read_private(self.path)
             if self.path.exists()
@@ -172,9 +180,24 @@ class Cleanup:
                 ):
                     raise Refused("Unarchived resources exist in original VPC")
         else:
-            trial = read_private(self.archive.root / "trial/journal.json")
+            trial = read_private(self.archive.root / self.mode / "journal.json")
             if tags(current.get("Tags", [])).get("ColdRestore") != trial["id"]:
                 raise Refused("Trial VPC scope changed")
+            if self.mode == "recovery":
+                for service, key in (
+                    (self.ec2.describe_route_tables, "RouteTables"),
+                    (self.ec2.describe_subnets, "Subnets"),
+                    (self.ec2.describe_security_groups, "SecurityGroups"),
+                    (self.ec2.describe_internet_gateways, "InternetGateways"),
+                ):
+                    field = "attachment.vpc-id" if key == "InternetGateways" else "vpc-id"
+                    resources = service(Filters=[{"Name": field, "Values": [vpc]}])[key]
+                    for row in resources:
+                        if row.get("GroupName") == "default" or any(
+                            a.get("Main") for a in row.get("Associations", [])
+                        ):
+                            continue
+                        self.require_recovery_tags(row.get("Tags", []), trial["id"])
         if self.ec2.describe_network_interfaces(
             Filters=[{"Name": "vpc-id", "Values": [vpc]}]
         )["NetworkInterfaces"]:
@@ -214,6 +237,184 @@ class Cleanup:
         self.ec2.get_waiter("instance_terminated").wait(
             InstanceIds=[instance], WaiterConfig={"Delay": 5, "MaxAttempts": 120}
         )
+
+    @staticmethod
+    def require_recovery_tags(values, restore_id):
+        observed = tags(values)
+        if (observed.get("RunId"), observed.get("ColdRestore"), observed.get("Project")) != (
+            RUN, restore_id, "sova-user-journey",
+        ):
+            raise Refused("Recovery resource ownership changed")
+
+    @staticmethod
+    def lookup_maybe(read, absent_codes, **arguments):
+        try:
+            return read(**arguments)
+        except ClientError as error:
+            if error.response["Error"]["Code"] in absent_codes:
+                return None
+            raise
+
+    def recovery_scope(self):
+        restore = read_private(self.archive.root / "recovery/journal.json")
+        restore_id = restore.get("id")
+        if (
+            restore.get("mode") != "recovery"
+            or restore["archive_id"] != self.archive.state["archive_id"]
+            or not isinstance(restore_id, str)
+            or not re.fullmatch(r"[0-9a-f]{32}", restore_id)
+        ):
+            raise Refused("Recovery journal identity changed")
+        name = REPO + "-r-" + restore_id[:12]
+        bucket = name + "-" + ACCOUNT
+        secret = "sova/qualification/" + RUN + "/recovery-" + restore_id[:12]
+        if restore["resources"] != {"repository": name, "bucket": bucket, "secret_name": secret}:
+            raise Refused("Recovery journal asset names differ")
+        if self.state.get("restore_id", restore_id) != restore_id:
+            raise Refused("Existing cleanup receipt belongs to another recovery")
+        self.state["restore_id"] = restore_id
+        self.save()
+        return restore_id, name, bucket, secret
+
+    def recovery_inventory(self, restore_id, name, bucket, secret):
+        scoped = [{"Name": "tag:ColdRestore", "Values": [restore_id]}]
+        sets = {}
+        rows = self.ec2.describe_instances(Filters=scoped)["Reservations"]
+        sets["instances"] = [
+            item for row in rows for item in row["Instances"] if item["State"]["Name"] != "terminated"
+        ]
+        sets["volumes"] = self.ec2.describe_volumes(Filters=scoped)["Volumes"]
+        sets["images"] = self.ec2.describe_images(Owners=[ACCOUNT], Filters=scoped)["Images"]
+        sets["snapshots"] = self.ec2.describe_snapshots(OwnerIds=[ACCOUNT], Filters=scoped)["Snapshots"]
+        sets["vpcs"] = self.ec2.describe_vpcs(Filters=scoped)["Vpcs"]
+        sets["groups"] = self.ec2.describe_security_groups(Filters=scoped)["SecurityGroups"]
+        for resources in sets.values():
+            for row in resources:
+                self.require_recovery_tags(row.get("Tags", []), restore_id)
+        if len(sets["instances"]) > 1 or any(row.get("ClientToken") != restore_id for row in sets["instances"]):
+            raise Refused("Could not prove an exact recovery instance")
+        sets["buckets"] = []
+        for candidate, step in ((bucket, "bucket"), (bucket + "-audit", "extra_audit_bucket")):
+            result = self.lookup_maybe(
+                self.s3.get_bucket_tagging, ("NoSuchBucket", "404", "NoSuchTagSet"),
+                Bucket=candidate, ExpectedBucketOwner=ACCOUNT,
+            )
+            if result is not None:
+                self.require_recovery_tags(result["TagSet"], restore_id)
+                sets["buckets"].append(candidate)
+            elif self.untagged_recovery_bucket(candidate, step, restore_id):
+                sets["buckets"].append(candidate)
+        sets["repository"] = []
+        result = self.lookup_maybe(self.ecr.describe_repositories, ("RepositoryNotFoundException",), repositoryNames=[name])
+        if result is not None:
+            row = result["repositories"][0]
+            expected = f"arn:aws:ecr:{self.s.region_name}:{ACCOUNT}:repository/{name}"
+            if row["repositoryArn"] != expected:
+                raise Refused("Unexpected recovery repository identity")
+            self.require_recovery_tags(self.ecr.list_tags_for_resource(resourceArn=expected)["tags"], restore_id)
+            sets["repository"].append(name)
+        sets["secrets"] = []
+        for alias in (secret, *(secret + "/" + probe for probe in PROBES)):
+            row = self.lookup_maybe(self.sm.describe_secret, ("ResourceNotFoundException",), SecretId=alias)
+            if row is not None and not row.get("DeletedDate"):
+                self.require_recovery_tags(row["Tags"], restore_id)
+                sets["secrets"].append(row["ARN"])
+        sets["role"] = []
+        response = self.lookup_maybe(self.iam.get_role, ("NoSuchEntity",), RoleName=name)
+        if response is not None:
+            self.require_recovery_tags(response["Role"]["Tags"], restore_id)
+            profiles = self.iam.list_instance_profiles_for_role(RoleName=name)["InstanceProfiles"]
+            for profile in profiles:
+                if profile["InstanceProfileName"] != name:
+                    raise Refused("Recovery role is attached to a foreign profile")
+                observed = self.iam.get_instance_profile(InstanceProfileName=name)["InstanceProfile"]
+                self.require_recovery_tags(observed["Tags"], restore_id)
+            sets["role"].append(name)
+        sets["profiles"] = []
+        response = self.lookup_maybe(self.iam.get_instance_profile, ("NoSuchEntity",), InstanceProfileName=name)
+        if response is not None:
+            profile = response["InstanceProfile"]
+            self.require_recovery_tags(profile["Tags"], restore_id)
+            if any(role["RoleName"] != name for role in profile["Roles"]):
+                raise Refused("Recovery profile contains a foreign role")
+            sets["profiles"].append(profile)
+        return sets
+
+    def untagged_recovery_bucket(self, bucket, step, restore_id):
+        scope = {"Bucket": bucket, "ExpectedBucketOwner": ACCOUNT}
+        if self.lookup_maybe(self.s3.head_bucket, ("NoSuchBucket", "404"), **scope) is None:
+            return False
+        restore = read_private(self.archive.root / "recovery/journal.json")
+        if restore.get("id") != restore_id or restore["steps"].get(step, {}).get("state") != "IN_FLIGHT":
+            raise Refused("Bucket lacks a recovery ownership record")
+        versions = self.s3.list_object_versions(**scope, MaxKeys=1)
+        uploads = self.s3.list_multipart_uploads(**scope, MaxUploads=1)
+        objects = self.s3.list_objects_v2(**scope, MaxKeys=1)
+        if versions.get("Versions") or versions.get("DeleteMarkers") or uploads.get("Uploads") or objects.get("Contents"):
+            raise Refused("Untagged recovery bucket is not empty")
+        return True
+
+    def recovery(self):
+        scope = self.recovery_scope()
+        assets = self.recovery_inventory(*scope)
+        for row in assets["instances"]:
+            instance = row["InstanceId"]
+            self.effect("instance/" + instance, lambda: self.terminate(instance))
+        assets = self.recovery_inventory(*scope)
+        for row in assets["volumes"]:
+            if row["State"] != "available":
+                raise Refused("Recovery volume still attached")
+            volume = row["VolumeId"]
+            self.effect("volume/" + volume, lambda: self.ec2.delete_volume(VolumeId=volume))
+        for row in assets["images"]:
+            image = row["ImageId"]
+            self.effect("image/" + image, lambda: self.ec2.deregister_image(ImageId=image))
+            for _ in range(40):
+                if not self.ec2.describe_images(
+                    Owners=[ACCOUNT], Filters=[{"Name": "image-id", "Values": [image]}],
+                )["Images"]:
+                    break
+                time.sleep(3)
+            else:
+                raise Refused("Recovery AMI disappearance not confirmed")
+        for row in assets["snapshots"]:
+            snapshot = row["SnapshotId"]
+            self.effect("snapshot/" + snapshot, lambda: self.ec2.delete_snapshot(SnapshotId=snapshot))
+        for row in assets["vpcs"]:
+            vpc = row["VpcId"]
+            self.effect("vpc/" + vpc, lambda: self.network(vpc))
+        for bucket in assets["buckets"]:
+            for page in self.s3.get_paginator("list_multipart_uploads").paginate(
+                Bucket=bucket, ExpectedBucketOwner=ACCOUNT,
+            ):
+                for item in page.get("Uploads", []):
+                    self.s3.abort_multipart_upload(
+                        Bucket=bucket, Key=item["Key"], UploadId=item["UploadId"], ExpectedBucketOwner=ACCOUNT,
+                    )
+            self.effect("bucket/" + bucket, lambda: self.bucket(bucket))
+        for name in assets["repository"]:
+            self.effect("repository/" + name, lambda: self.ecr.delete_repository(repositoryName=name, force=True))
+        for arn in assets["secrets"]:
+            self.effect("secret/" + arn, lambda: self.secret(arn))
+        for name in assets["role"]:
+            self.effect("role/" + name, lambda: self.role(name))
+        if not assets["role"]:
+            for profile in assets["profiles"]:
+                name = profile["InstanceProfileName"]
+                if profile["Roles"]:
+                    raise Refused("Recovery profile must be empty before disposal")
+                self.effect("profile/" + name, lambda: self.iam.delete_instance_profile(InstanceProfileName=name))
+
+        for _ in range(12):
+            remaining = self.recovery_inventory(*scope)
+            self.state["remaining"] = {key: len(value) for key, value in remaining.items()}
+            self.save()
+            if not any(remaining.values()):
+                self.state["completed"] = True
+                self.save()
+                return
+            time.sleep(5)
+        raise Refused("Recovery resources remain after bounded inventory recheck")
 
     def trial(self):
         trial = read_private(self.archive.root / "trial/journal.json")
@@ -673,6 +874,8 @@ class Cleanup:
                 self.retain_legacy_groups()
             elif self.mode == "trial":
                 self.trial()
+            elif self.mode == "recovery":
+                self.recovery()
             else:
                 self.original()
         print(
@@ -695,7 +898,7 @@ if __name__ == "__main__":
 
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--archive", required=True)
-    p.add_argument("--mode", choices=["trial", "original"], required=True)
+    p.add_argument("--mode", choices=["trial", "original", "recovery"], required=True)
     a = p.parse_args()
     try:
         Cleanup(a.archive, a.mode).run()
