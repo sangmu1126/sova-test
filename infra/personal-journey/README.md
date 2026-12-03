@@ -16,6 +16,19 @@ AMI는 [AWS의 공용 SSM 파라미터](https://docs.aws.amazon.com/AWSEC2/lates
 
 기존 데이터를 유지하는 단일 명령은 [개인 환경 재개·중지 자동화](../../docs/personal-environment-lifecycle.md)를 따른다. `bin/sova-env up --hours 2`와 `bin/sova-env down`은 제품 이전·승인과 분리된 운영자 유지보수이며, 클라우드 저장소 삭제를 실행하지 않는다.
 
+### GCE → 개인 RKE2 전환·복귀 시험
+
+기존 개인 Lima RKE2의 등록된 노드와 캐시된 주문 앱·PostgreSQL 이미지를 사용한다. 시험 전용 네임스페이스와 GCE VM에서 같은 주문 앱을 실행하고, 로컬 고정 진입점은 실제 인증서 검증을 거쳐 선택된 앱으로 요청을 전달한다. 격리한 시험 데이터에서 PostgreSQL 복사·쓰기 소유권 전환·복귀를 확인한다. 복제 방식은 짧은 쓰기 정지가 있는 전체 복사이며, 지속 서비스 자격을 부여하지 않는다.
+
+두 터미널에서 각각 한 줄씩 실행한다. 두 프로세스에 `SOVA_GCP_TRIAL_PROJECT`로 승인한 개인 프로젝트 ID를 제공하고 같은 비공개 출력 디렉터리를 사용한다. `qualify_gcp_rke2.py`는 `src`, `tests`와 설치된 프로젝트 의존성이 보이는 Python 환경에서 실행한다.
+
+```sh
+python3 infra/personal-journey/gcp_trial_source.py --wait-for-rke2 --artifacts "$SOVA_TRIAL_ARTIFACTS"
+python3 infra/personal-journey/qualify_gcp_rke2.py --artifacts "$SOVA_TRIAL_ARTIFACTS"
+```
+
+첫 프로세스는 RKE2 앱·DB TLS 확인 뒤 GCE를 생성하고, 둘째 프로세스의 종료 신호 또는 시험 기한에 맞춰 이번 실행에 속한 VM·디스크·방화벽·서브넷·VPC를 삭제한다. IAP API가 꺼져 있으면 개인 프로젝트에서 활성화한다. VM SSH는 IAP에서만 받고, 앱·DB는 전용 SSH 터널을 통해 연결한다. `cleanup.json`에서 삭제 후 재조회 결과를 확인할 수 있다. 확인이 중단됐으면 같은 출력 디렉터리로 `gcp_trial_source.py --cleanup`을 실행해 소유 범위를 다시 검증한다.
+
 현재 보존·과금 상태와 전체 재기동의 미검증 항목은 [2026-11-29 점검 기록](../../docs/development/personal-resource-hibernation-2026-11-29.md)을 따른다. Terraform 검증 통과는 앱·인증서·연결·암호화 볼륨까지의 일괄 복구 통과가 아니다.
 
 - 한 대의 `t4g.small`에 앞으로 최대 8시간 이내의 절대 정지 시각을 둔다. 타이머는 재부팅 시 수명을 연장하지 않는다. 이는 컴퓨트 시간 제한이며 청구액 상한이 아니다. 정지 상태와 타이머 동작은 별도 관측한다.
