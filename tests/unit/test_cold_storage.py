@@ -58,7 +58,10 @@ def test_export_corrupt_aws_block_is_rejected(module, monkeypatch, change):
             "VolumeSize": 1,
             "Blocks": [{"BlockIndex": 0, "BlockToken": "private"}],
         },
-        get_snapshot_block=lambda **_: response,
+        get_snapshot_block=lambda **_: {
+            **response,
+            "BlockData": io.BytesIO(b"abcdefgh"),
+        },
     )
     with pytest.raises(module.Refused):
         module.export_snapshot(ebs, "snap-bound", io.BytesIO(), 1)
@@ -145,3 +148,68 @@ def test_export_handles_short_stream_reads_without_accepting_truncation(
     out = io.BytesIO()
     module.export_snapshot(ebs, "snap-bound", out, 1)
     assert out.getvalue() == data + bytes(8 * 2047)
+
+
+def test_disk_checkpoint_resume_skips_committed_ranges(module, monkeypatch):
+    from contextlib import contextmanager
+
+    monkeypatch.setattr(module, "BLOCK", 8)
+    requested = []
+    blocks = [{"BlockIndex": i, "BlockToken": "private"} for i in (0, 257, 1700)]
+
+    def get(**kw):
+        i = kw["BlockIndex"]
+        requested.append(i)
+        data = bytes([i % 250 + 1]) * 8
+        return {
+            "BlockData": io.BytesIO(data),
+            "DataLength": 8,
+            "ChecksumAlgorithm": "SHA256",
+            "Checksum": base64.b64encode(hashlib.sha256(data).digest()).decode(),
+        }
+
+    ebs = SimpleNamespace(
+        list_snapshot_blocks=lambda **_: {
+            "BlockSize": 8,
+            "VolumeSize": 1,
+            "Blocks": blocks,
+        },
+        get_snapshot_block=get,
+    )
+
+    class MemoryArchive:
+        def __init__(self):
+            self.state = {"entries": {}}
+            self.data = {}
+            self.fail = True
+
+        def store(self, name, producer):
+            if name == "disk-segment/00000512" and self.fail:
+                self.fail = False
+                raise RuntimeError("one interrupted segment")
+            out = io.BytesIO()
+            producer(out)
+            data = out.getvalue()
+            self.data[name] = data
+            entry = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            self.state["entries"][name] = entry
+            return entry
+
+        @contextmanager
+        def stream(self, name):
+            yield io.BytesIO(self.data[name])
+
+    archive = MemoryArchive()
+    with pytest.raises(RuntimeError):
+        module.checkpoint_disk(archive, ebs, "snap-bound", 1)
+    assert requested == [0, 257]
+    module.checkpoint_disk(archive, ebs, "snap-bound", 1)
+    assert requested == [0, 257, 1700]
+    expected = bytearray(2048 * 8)
+    for i in (0, 257, 1700):
+        expected[i * 8 : (i + 1) * 8] = bytes([i % 250 + 1]) * 8
+    assert archive.data["source-root.raw"] == expected
+    assert (
+        archive.state["entries"]["source-root.raw"]["sha256"]
+        == hashlib.sha256(expected).hexdigest()
+    )

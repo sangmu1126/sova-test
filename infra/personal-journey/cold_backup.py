@@ -14,7 +14,7 @@ import boto3
 from botocore.config import Config
 import requests
 
-from cold_storage import Archive, export_snapshot
+from cold_storage import Archive, checkpoint_disk
 from environment_lifecycle import (
     ACCOUNT,
     INSTANCE,
@@ -79,6 +79,12 @@ def versions(s3, bucket=BUCKET):
             for row in page.get(kind, [])
         )
     return sorted(rows, key=lambda x: (x["Key"], x["VersionId"], x["type"]))
+
+
+def image_identity(rows):
+    return sorted(
+        (row["imageDigest"], tuple(sorted(row.get("imageTags", [])))) for row in rows
+    )
 
 
 def backup(root):
@@ -204,12 +210,17 @@ def backup(root):
         if snapshot["VolumeId"] != volume["VolumeId"]:
             raise Refused("Snapshot source volume differs")
         if "source-root.raw" not in archive.state["entries"]:
-            archive.store(
-                "source-root.raw",
-                lambda stream: export_snapshot(
-                    client(s, "ebs"), snapshot["SnapshotId"], stream, volume["Size"]
+            transfer = s.client(
+                "ebs",
+                config=Config(
+                    connect_timeout=10,
+                    read_timeout=20,
+                    max_pool_connections=16,
+                    retries={"total_max_attempts": 2},
                 ),
             )
+            checkpoint_disk(archive, transfer, snapshot["SnapshotId"], volume["Size"])
+
         print(
             json.dumps(
                 {
@@ -379,11 +390,8 @@ def backup(root):
         if (
             json.dumps(versions(s3), default=str, sort_keys=True)
             != json.dumps(objects, default=str, sort_keys=True)
-            or {
-                x["imageDigest"]
-                for x in ecr.describe_images(repositoryName=REPO)["imageDetails"]
-            }
-            != {x["imageDigest"] for x in images}
+            or image_identity(ecr.describe_images(repositoryName=REPO)["imageDetails"])
+            != image_identity(images)
             or sm.describe_secret(SecretId=SECRET)["VersionIdsToStages"]
             != secret["VersionIdsToStages"]
             or ec2.describe_instances(InstanceIds=[INSTANCE])["Reservations"][0][
@@ -432,7 +440,7 @@ if __name__ == "__main__":
                         (Path(t.filename).name, t.lineno, t.name)
                         for t in traceback.extract_tb(error.__traceback__)
                     ],
-                    "aws_error_code": getattr(error, "response", {})
+                    "aws_error_code": (getattr(error, "response", None) or {})
                     .get("Error", {})
                     .get("Code"),
                 }

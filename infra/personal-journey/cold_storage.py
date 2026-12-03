@@ -13,6 +13,7 @@ import os
 import stat
 import subprocess
 import tempfile
+import time
 
 from environment_lifecycle import (
     Refused,
@@ -204,9 +205,14 @@ class Archive:
         self.save()
 
 
-def export_snapshot(ebs, snapshot, stream, size_gib):
+def export_snapshot(
+    ebs, snapshot, stream, size_gib, *, start=0, stop=None, block_pages=None
+):
     """Standard raw disk, zero-filled holes, verified AWS block checksums."""
-    cursor, zero = 0, bytes(BLOCK)
+    stop = size_gib * 2048 if stop is None else stop
+    if not 0 <= start < stop <= size_gib * 2048:
+        raise Refused("Invalid raw disk range")
+    cursor, zero = start, bytes(BLOCK)
 
     def pages():
         token = None
@@ -219,51 +225,57 @@ def export_snapshot(ebs, snapshot, stream, size_gib):
             if not token:
                 break
 
-    for page in pages():
+    for page in pages() if block_pages is None else block_pages:
         if page["BlockSize"] != BLOCK or page["VolumeSize"] != size_gib:
             raise Refused("Unexpected snapshot geometry")
 
         def fetch(block):
-            result = ebs.get_snapshot_block(
-                SnapshotId=snapshot,
-                BlockIndex=block["BlockIndex"],
-                BlockToken=block["BlockToken"],
-            )
-            body = result["BlockData"]
-            try:
-                chunks = bytearray()
-                while len(chunks) < BLOCK:
-                    part = body.read(BLOCK - len(chunks))
-                    if not part:
-                        break
-                    chunks.extend(part)
-                extra = body.read(1)
-                data = bytes(chunks)
-            finally:
-                body.close()
-            checksum = base64.b64encode(hashlib.sha256(data).digest()).decode()
-            if (
-                len(data) != BLOCK
-                or extra
-                or result["DataLength"] != BLOCK
-                or result["ChecksumAlgorithm"] != "SHA256"
-                or checksum != result["Checksum"]
-            ):
-                raise Refused(
-                    "Snapshot block checksum mismatch index="
-                    + str(block["BlockIndex"])
-                    + " bytes="
-                    + str(len(data))
-                    + " declared="
-                    + str(result["DataLength"])
-                    + " algorithm="
-                    + str(result["ChecksumAlgorithm"])
-                    + " checksum_equal="
-                    + str(checksum == result["Checksum"])
-                )
-            return block["BlockIndex"], data
+            # Snapshot content is immutable. Only reads with a newly validated
+            # checksum may be retried; no partial body is ever committed.
+            for attempt in range(3):
+                try:
+                    result = ebs.get_snapshot_block(
+                        SnapshotId=snapshot,
+                        BlockIndex=block["BlockIndex"],
+                        BlockToken=block["BlockToken"],
+                    )
+                    body = result["BlockData"]
+                    try:
+                        chunks = bytearray()
+                        while len(chunks) < BLOCK:
+                            part = body.read(BLOCK - len(chunks))
+                            if not part:
+                                break
+                            chunks.extend(part)
+                        extra = body.read(1)
+                        data = bytes(chunks)
+                    finally:
+                        body.close()
+                    checksum = base64.b64encode(hashlib.sha256(data).digest()).decode()
+                    if (
+                        len(data) != BLOCK
+                        or extra
+                        or result["DataLength"] != BLOCK
+                        or result["ChecksumAlgorithm"] != "SHA256"
+                        or checksum != result["Checksum"]
+                    ):
+                        raise Refused(
+                            "Snapshot block checksum mismatch index="
+                            + str(block["BlockIndex"])
+                            + " bytes="
+                            + str(len(data))
+                            + " checksum_equal="
+                            + str(checksum == result["Checksum"])
+                        )
+                    return block["BlockIndex"], data
+                except Exception:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.2 * (attempt + 1))
 
         blocks = page["Blocks"]
+        if start or stop != size_gib * 2048:
+            blocks = [b for b in blocks if start <= b["BlockIndex"] < stop]
         indices = [b["BlockIndex"] for b in blocks]
         if indices != sorted(set(indices)) or any(
             type(i) is not int or not cursor <= i < size_gib * 2048 for i in indices
@@ -279,9 +291,69 @@ def export_snapshot(ebs, snapshot, stream, size_gib):
                         cursor += 1
                     stream.write(data)
                     cursor += 1
-    while cursor < size_gib * 2048:
+    while cursor < stop:
         stream.write(zero)
         cursor += 1
+
+
+def checkpoint_disk(archive, ebs, snapshot, size_gib):
+    """Encrypted 128MiB checkpoints; only an unfinished segment is reread."""
+    pages, token = [], None
+    while True:
+        page = ebs.list_snapshot_blocks(
+            SnapshotId=snapshot,
+            MaxResults=10000,
+            **({"NextToken": token} if token else {}),
+        )
+        pages.append(page)
+        token = page.get("NextToken")
+        if not token:
+            break
+    segments = []
+    blocks_per_segment = 256
+    for start in range(0, size_gib * 2048, blocks_per_segment):
+        stop = min(start + blocks_per_segment, size_gib * 2048)
+        name = "disk-segment/" + str(start).zfill(8)
+        segments.append(name)
+        if name not in archive.state["entries"]:
+            archive.store(
+                name,
+                lambda stream, start=start, stop=stop: export_snapshot(
+                    ebs,
+                    snapshot,
+                    stream,
+                    size_gib,
+                    start=start,
+                    stop=stop,
+                    block_pages=pages,
+                ),
+            )
+            print(
+                json.dumps(
+                    {
+                        "phase": "encrypted_disk_checkpoint",
+                        "completed": len(segments),
+                        "total": (size_gib * 2048 + 255) // 256,
+                    }
+                ),
+                flush=True,
+            )
+        if archive.state["entries"][name]["bytes"] != (stop - start) * BLOCK:
+            raise Refused("Disk segment geometry mismatch")
+
+    def assemble(output):
+        for name in segments:
+            h, size = hashlib.sha256(), 0
+            with archive.stream(name) as stream:
+                while data := stream.read(1024 * 1024):
+                    output.write(data)
+                    h.update(data)
+                    size += len(data)
+            entry = archive.state["entries"][name]
+            if size != entry["bytes"] or h.hexdigest() != entry["sha256"]:
+                raise Refused("Encrypted disk checkpoint differs")
+
+    return archive.store("source-root.raw", assemble)
 
 
 def import_snapshot(ebs, snapshot, stream, size_gib):
