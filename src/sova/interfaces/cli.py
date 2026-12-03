@@ -136,6 +136,13 @@ def main(argv=None):
     replication.add_argument("--expect-digest", required=True)
     replication.add_argument("--service-contract", help="Apply the fixed application's write-pause limit")
     replication.add_argument("--tenant", help="Expected tenant of the service contract")
+    images = commands.add_parser(
+        "platform-image-fit", help="Match digest-pinned OCI image descriptors against a placement's runtime requirements",
+    )
+    images.add_argument("scenario")
+    images.add_argument("binding")
+    images.add_argument("index")
+    images.add_argument("--expect-digest", required=True)
     intake = commands.add_parser(
         "platform-intake", help="Prepare six-area evidence requirements for bound workload units",
     )
@@ -220,6 +227,23 @@ def main(argv=None):
                 read_document(args.binding, limit=MAX_FORECAST_BYTES),
                 expect_digest=args.expect_digest,
                 now=datetime.fromisoformat(args.as_of) if args.as_of else now,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "platform-image-fit":
+            from sova.application.platform_artifact_fit import MAX_INDEX_BYTES, assess_image_fit
+            from sova.application.platform_forecast import MAX_FORECAST_BYTES
+
+            index_path = Path(args.index)
+            if index_path.is_symlink() or not index_path.is_file():
+                raise ContractError("A regular local image index file is required")
+            with index_path.open("rb") as index:
+                raw_index = index.read(MAX_INDEX_BYTES + 1)
+            result = assess_image_fit(
+                read_document(args.scenario, limit=MAX_FORECAST_BYTES),
+                read_document(args.binding, limit=MAX_FORECAST_BYTES),
+                raw_index,
+                expect_digest=args.expect_digest,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0

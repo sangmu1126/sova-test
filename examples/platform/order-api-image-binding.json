@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "scenario_digest": "aef34938f358dd2b5ecae5cadce9cd5281e87f8a3e568ecef379e04196e1ae75",
+  "candidate_id": "onprem-rke2",
+  "resource_id": "api",
+  "target_offer_id": "rke2-api",
+  "index_digest": "sha256:cf81c9538a38387fd9edd8dbb8409ad4bf1d989c4fc18fdca32b7faff16128df",
+  "platforms": ["linux/amd64", "linux/arm64/v8"]
+}

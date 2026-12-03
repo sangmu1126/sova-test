@@ -208,3 +208,17 @@ sova platform-k8s-readiness examples/platform/k8s-readiness-binding.json \
 이 명령은 합성 예제와 운영자가 별도로 수집한 파일 모두를 처리한다. 결과에는 수집 시각과 입력 해시, 배포별 상태와 엔드포인트 수가 표시된다. 수집 파일의 출처 검증과 실제 HTTP·업무 요청 확인은 독립적으로 수행한다. 여러 API의 조회를 하나의 원자적 스냅샷으로 보장하지 않으며, 서비스 버전 비교는 조회 중 서비스 변경만 탐지한다.
 
 [Kubernetes EndpointSlice 공식 문서](https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/)
+
+### 목적지 런타임과 이미지 플랫폼 대조
+
+```sh
+sova platform-image-fit examples/platform/order-summary-forecast.json \
+  examples/platform/order-api-image-binding.json examples/platform/order-api-oci-index.json \
+  --expect-digest aef34938f358dd2b5ecae5cadce9cd5281e87f8a3e568ecef379e04196e1ae75
+```
+
+시나리오의 후보, 구성 요소, 대상 제공 기능에 이미지 인덱스를 연결한다. 원본 바이트의 SHA-256이 선언한 digest와 같아야 한다. 필요한 OS·CPU·변형을 명시하며, 같은 플랫폼으로 둘 이상의 설명자가 있거나 운영체제 기능 요구를 확인할 수 없으면 검토를 보류한다. 중첩 인덱스와 해석되지 않은 설명자는 네트워크에서 가져오지 않고 미검토로 표시한다.
+
+합성 예제에서 주문 API는 `linux/amd64`와 `linux/arm64/v8`를 요구한다. 각 항목에서 확인하는 것은 인덱스 설명자의 존재와 연결된 digest다. 실제 배포 전에는 레이어와 설정, 서명·SBOM·이미지 정책, 각 아키텍처에서의 기동 및 업무 요청을 검증한다.
+
+[OCI Image Index 공식 명세](https://github.com/opencontainers/image-spec/blob/main/image-index.md)
