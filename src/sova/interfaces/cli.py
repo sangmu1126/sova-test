@@ -134,6 +134,8 @@ def main(argv=None):
     replication.add_argument("scenario")
     replication.add_argument("assumptions")
     replication.add_argument("--expect-digest", required=True)
+    replication.add_argument("--service-contract", help="Apply the fixed application's write-pause limit")
+    replication.add_argument("--tenant", help="Expected tenant of the service contract")
     intake = commands.add_parser(
         "platform-intake", help="Prepare six-area evidence requirements for bound workload units",
     )
@@ -224,11 +226,15 @@ def main(argv=None):
         if args.command == "platform-replication-budget":
             from sova.application.platform_forecast import MAX_FORECAST_BYTES
             from sova.application.platform_replication_budget import compare_replication_budget
+            from sova.domain.service_contracts import MAX_CONTRACT_BYTES
 
             result = compare_replication_budget(
                 read_document(args.scenario, limit=MAX_FORECAST_BYTES),
                 read_document(args.assumptions, limit=MAX_FORECAST_BYTES),
                 expect_digest=args.expect_digest,
+                contract_document=read_document(args.service_contract, limit=MAX_CONTRACT_BYTES)
+                if args.service_contract else None,
+                expected_tenant=args.tenant,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0

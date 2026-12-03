@@ -4,6 +4,7 @@ from hashlib import sha256
 
 from sova.application.platform_forecast import MAX_FORECAST_BYTES, _fields, forecast_platform
 from sova.domain.contracts import ContractError, canonical_json, identifier
+from sova.domain.service_contracts import ServiceContract
 
 
 INPUTS = (
@@ -42,7 +43,7 @@ def _compare(metric, amount, budget):
     return {"metric": metric, "estimate": amount, "budget": budget, "status": "WITHIN_BUDGET"}
 
 
-def _direction(inputs):
+def _direction(inputs, *, service_limit):
     _values(inputs)
     missing = [key for key in INPUTS if inputs[key] is None]
     if missing:
@@ -62,8 +63,11 @@ def _direction(inputs):
     within_range = max(copy_ms, pause_ms) <= MAX_MS and lag <= MAX_BYTES
     if not within_range:
         return {"status": "OUTSIDE_MODEL_RANGE", "missing": [], "checks": []}
+    write_budget = inputs["write_pause_ms_budget"]
+    if service_limit is not None:
+        write_budget = min(write_budget, service_limit)
     checks = [
-        _compare("write_pause_ms", pause_ms, inputs["write_pause_ms_budget"]),
+        _compare("write_pause_ms", pause_ms, write_budget),
         _compare("retained_change_bytes", max(lag, allowance), inputs["retained_change_bytes_budget"]),
     ]
     if not steady_progress:
@@ -91,7 +95,9 @@ def _direction(inputs):
     }
 
 
-def compare_replication_budget(document, assumptions, *, expect_digest):
+def compare_replication_budget(
+    document, assumptions, *, expect_digest, contract_document=None, expected_tenant=None,
+):
     forecast = forecast_platform(document)
     _fields(assumptions, "version scenario_digest candidate_id database_id basis forward recovery")
     if type(assumptions["version"]) is not int or assumptions["version"] != 1:
@@ -106,7 +112,24 @@ def compare_replication_budget(document, assumptions, *, expect_digest):
     edge = next((row for row in topology if row["id"] == database_id and row["kind"] == "database"), None)
     if edge is None or edge["offer_id"] == edge["source_offer_id"]:
         raise ContractError("Replication budget requires a database moving to a different offering")
-    directions = {name: _direction(assumptions[name]) for name in ("forward", "recovery")}
+    if (contract_document is None) != (expected_tenant is None):
+        raise ContractError("A service contract and expected tenant must be provided together")
+    contract_scope = None
+    service_limit = None
+    if contract_document is not None:
+        contract = ServiceContract.from_document(contract_document)
+        scope = contract.inspect(expected_tenant=expected_tenant)
+        if scope["service_id"] != forecast["application"]:
+            raise ContractError("Service contract and forecast refer to different applications")
+        service_limit = contract.document["spec"]["availability"]["max_write_admission_pause_ms"]
+        contract_scope = {
+            "tenant_id": scope["tenant_id"], "service_id": scope["service_id"],
+            "revision": scope["revision"], "contract_digest": scope["contract_digest"],
+            "max_write_admission_pause_ms": service_limit,
+        }
+    directions = {
+        name: _direction(assumptions[name], service_limit=service_limit) for name in ("forward", "recovery")
+    }
     states = {row["status"] for row in directions.values()}
     status = next(
         member for member in ("CDC_CANNOT_KEEP_UP", "ABOVE_BUDGET", "OUTSIDE_MODEL_RANGE", "NEEDS_ESTIMATE", "WITHIN_ESTIMATES")
@@ -120,6 +143,7 @@ def compare_replication_budget(document, assumptions, *, expect_digest):
         "database_id": database_id,
         "placement_status": candidate["status"],
         "basis": basis,
+        "service_contract": contract_scope,
         "source": {"environment": edge["source_environment"], "offer": edge["source_offer_id"]},
         "target": {"environment": edge["environment"], "offer": edge["offer_id"]},
         "assumptions_digest": sha256(canonical_json(assumptions, limit=MAX_FORECAST_BYTES).encode()).hexdigest(),

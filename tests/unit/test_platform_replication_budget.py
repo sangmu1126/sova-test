@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from sova.application.platform_replication_budget import compare_replication_budget
+from sova.application.service_contracts import example_service_contract
 from sova.domain.contracts import ContractError
 from sova.interfaces.cli import main
 
@@ -85,3 +86,22 @@ def test_rejects_wrong_placement_hash_unchanged_db_and_boolean_rates(inputs):
     assumptions["forward"]["snapshot_bytes_per_second_min"] = True
     with pytest.raises(ContractError, match="budget value"):
         compare(document, assumptions)
+
+
+def test_local_estimates_cannot_override_a_bound_service_write_pause_limit(inputs):
+    document, assumptions = inputs
+    contract = example_service_contract().document
+    arguments = {"expect_digest": assumptions["scenario_digest"], "contract_document": contract}
+    with pytest.raises(ContractError, match="provided together"):
+        compare_replication_budget(document, assumptions, **arguments)
+    arguments["expected_tenant"] = "org-example"
+    with pytest.raises(ContractError, match="different applications"):
+        compare_replication_budget(document, assumptions, **arguments)
+    contract["metadata"]["id"] = document["application"]
+    with pytest.raises(ContractError, match="tenant scope mismatch"):
+        compare_replication_budget(document, assumptions, **dict(arguments, expected_tenant="another-org"))
+
+    result = compare_replication_budget(document, assumptions, **arguments)
+    pause = next(row for row in result["directions"]["forward"]["checks"] if row["metric"] == "write_pause_ms")
+    assert pause == {"metric": "write_pause_ms", "estimate": 13_200, "budget": 5_000, "status": "ABOVE_BUDGET"}
+    assert result["service_contract"]["max_write_admission_pause_ms"] == 5_000
