@@ -72,6 +72,16 @@ def main(argv=None):
     )
     workspace.add_argument("scenario")
     workspace.add_argument("--readback")
+    capture = commands.add_parser(
+        "platform-capture", help="Bind local environment exports and assemble a readback",
+    )
+    capture.add_argument("scenario")
+    capture.add_argument("fragments", nargs="+")
+    capture.add_argument("--candidate", required=True)
+    capture.add_argument("--expect-digest", required=True)
+    capture.add_argument("--as-of", help="Explicit evaluation time for archival or synthetic inputs")
+    capture.add_argument("--max-age-seconds", type=int, default=300)
+    capture.add_argument("--format", choices=("report", "readback"), default="report")
     commands.add_parser("dependency-example", help="Print a synthetic shared-write snapshot; coverage stays unverified")
     boundary = commands.add_parser("boundary-analyze", help="Analyze an unsigned local dependency snapshot; never registers or authorizes a unit")
     boundary.add_argument("contract")
@@ -122,6 +132,22 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         now = datetime.now(timezone.utc)
+        if args.command == "platform-capture":
+            from sova.application.platform_capture import assemble_capture
+            from sova.application.platform_forecast import MAX_FORECAST_BYTES
+
+            if len(args.fragments) > 16:
+                raise ContractError("Too many capture fragments")
+            result = assemble_capture(
+                read_document(args.scenario, limit=MAX_FORECAST_BYTES),
+                [read_document(path, limit=MAX_FORECAST_BYTES) for path in args.fragments],
+                candidate_id=args.candidate, expect_digest=args.expect_digest,
+                reviewed_at=datetime.fromisoformat(args.as_of) if args.as_of else now,
+                max_age_seconds=args.max_age_seconds,
+            )
+            result = result["readback"] if args.format == "readback" else result
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
         if args.command == "platform-workspace":
             from sova.application.platform_forecast import MAX_FORECAST_BYTES
             from sova.application.platform_workspace import build_workspace

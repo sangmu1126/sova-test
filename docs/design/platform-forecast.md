@@ -85,6 +85,22 @@ sova platform-review examples/platform/order-summary-forecast.json \
 
 Azure·온프렘 혼합 배치는 같은 명령에서 대조 파일을 `examples/platform/azure-onprem-readback.json`으로, 후보 ID를 `hybrid-azure-onprem`으로 바꾼다. 온프렘 DB 백업 위치 누락과 Azure API→온프렘 DB 경로의 과거 UID를 함께 표시한다. 객체·AI·작업자 DB의 연결 근거도 미확정으로 유지한다.
 
+#### 환경별 관측 파일을 모으기
+
+혼합 배치의 별도 수집물이 있다면 환경별 파일을 다음처럼 묶는다. 예시의 `--as-of`는 보존된 합성 입력을 같은 시각으로 재현하기 위한 옵션이다. 기본값은 평가 시점이며, 허용하는 관측 경과 시간은 기본 300초다.
+
+```sh
+sova platform-capture examples/platform/order-summary-forecast.json \
+  examples/platform/hybrid-capture-azure.json examples/platform/hybrid-capture-rke2.json \
+  --candidate hybrid-azure-onprem \
+  --expect-digest aef34938f358dd2b5ecae5cadce9cd5281e87f8a3e568ecef379e04196e1ae75 \
+  --as-of 2026-12-04T01:02:00+09:00
+```
+
+각 파일은 같은 시나리오 해시와 후보에 묶고 환경은 한 번만 받아들인다. 자원은 자신의 환경에, 방향이 있는 경로는 출발 환경에 기록한다. 미래·기한 초과·다른 후보 파일과 잘못된 환경의 기록은 거부한다. 미수집 환경과 개별 파일의 해시·관측 시각을 결과에 남기며, 합친 관측의 시각은 가장 오래된 파일을 따른다. 하나가 빠지면 누락은 유지된다.
+
+`--format readback`은 합친 관측만 출력한다. 이 파일을 `platform-workspace --readback`이나 `platform-review`의 입력으로 사용한다. 파일을 합치는 동안 클라우드 연결이나 수집자 인증을 수행하지 않는다.
+
 | 상태 | 필요한 조치 |
 | --- | --- |
 | `POLICY_BLOCKED` | 필수 기능·데이터 위치·연결 조건 위반을 해결 |

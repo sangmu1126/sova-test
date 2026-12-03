@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "environment": "rke2-kr-scenario",
+  "candidate_id": "hybrid-azure-onprem",
+  "scenario_digest": "aef34938f358dd2b5ecae5cadce9cd5281e87f8a3e568ecef379e04196e1ae75",
+  "observed_at": "2026-12-04T01:00:00+09:00",
+  "resources": [
+    {"id": "ai","uid": "synthetic-hybrid-ai-1","environment": "rke2-kr-scenario","provider": "on_prem","kind": "ai","backend": "onprem-local-inference","locations": {"processing": ["KR"],"retention": ["KR"]},"features": {"text-summary": "supported","retention-boundary": "supported"}},
+    {"id": "database","uid": "synthetic-hybrid-database-1","environment": "rke2-kr-scenario","provider": "on_prem","kind": "database","backend": "rke2-postgresql","locations": {"primary": ["KR"]},"features": {"single-writer": "supported","restore-drill": "supported","audit-readback": "supported"}},
+    {"id": "objects","uid": "synthetic-hybrid-objects-1","environment": "rke2-kr-scenario","provider": "on_prem","kind": "storage","backend": "rke2-s3-compatible","locations": {"primary": ["KR"],"backup": ["KR"]},"features": {"object-policy-denial": "supported","object-versions": "supported"}}
+  ],
+  "paths": []
+}

@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "environment": "azure-kr-scenario",
+  "candidate_id": "hybrid-azure-onprem",
+  "scenario_digest": "aef34938f358dd2b5ecae5cadce9cd5281e87f8a3e568ecef379e04196e1ae75",
+  "observed_at": "2026-12-04T01:00:18+09:00",
+  "resources": [
+    {"id": "api","uid": "synthetic-hybrid-api-1","environment": "azure-kr-scenario","provider": "azure","kind": "service","backend": "azure-container-apps","locations": {"runtime": ["KR"]},"features": {"oci-runtime": "supported","request-idempotency": "supported"}},
+    {"id": "edge","uid": "synthetic-hybrid-edge-1","environment": "azure-kr-scenario","provider": "azure","kind": "edge","backend": "azure-application-gateway","locations": {"runtime": ["KR"]},"features": {"tls-routing": "supported"}},
+    {"id": "identity","uid": "synthetic-hybrid-identity-1","environment": "azure-kr-scenario","provider": "azure","kind": "identity","backend": "microsoft-entra-oidc","locations": {"primary": ["KR"],"logs": ["KR"]},"features": {"federation": "supported","principal-boundary": "supported"}},
+    {"id": "sandbox","uid": "synthetic-hybrid-sandbox-1","environment": "azure-kr-scenario","provider": "azure","kind": "service","backend": "harbor-runner-on-azure","locations": {"runtime": ["KR"],"artifacts": ["KR"]},"features": {"isolated-patch-run": "supported","restricted-egress": "supported"}},
+    {"id": "secrets","uid": "synthetic-hybrid-secrets-1","environment": "azure-kr-scenario","provider": "azure","kind": "secret","backend": "azure-key-vault","locations": {"keys": ["KR"],"backup": ["KR"]},"features": {"secret-rotation": "supported","key-protection": "supported"}},
+    {"id": "telemetry","uid": "synthetic-hybrid-telemetry-1","environment": "azure-kr-scenario","provider": "azure","kind": "observability","backend": "otel-gateway-with-azure-monitor","locations": {"logs": ["KR"],"retention": ["KR"]},"features": {"otel-ingestion": "supported","log-redaction": "supported"}},
+    {"id": "worker","uid": "synthetic-hybrid-worker-1","environment": "azure-kr-scenario","provider": "azure","kind": "worker","backend": "azure-container-apps-worker","locations": {"runtime": ["KR"]},"features": {"drain-inflight": "supported"}}
+  ],
+  "paths": [
+    {"id": "edge-api","from_uid": "synthetic-hybrid-edge-1","to_uid": "synthetic-hybrid-api-1","support": "supported","locations": ["KR"],"features": {"authenticated-tls": "supported"}},
+    {"id": "api-db","from_uid": "synthetic-hybrid-api-1","to_uid": "synthetic-hybrid-database-old","support": "unknown","locations": null,"features": {"authenticated-tls": "unknown"}},
+    {"id": "worker-db","from_uid": "synthetic-hybrid-worker-1","to_uid": "synthetic-hybrid-database-1","support": "unknown","locations": null,"features": {"authenticated-tls": "unknown"}},
+    {"id": "api-objects","from_uid": "synthetic-hybrid-api-1","to_uid": "synthetic-hybrid-objects-1","support": "unknown","locations": null,"features": {"authenticated-tls": "unknown"}},
+    {"id": "api-identity","from_uid": "synthetic-hybrid-api-1","to_uid": "synthetic-hybrid-identity-1","support": "supported","locations": ["KR"],"features": {"authenticated-tls": "supported"}},
+    {"id": "api-secret","from_uid": "synthetic-hybrid-api-1","to_uid": "synthetic-hybrid-secrets-1","support": "supported","locations": ["KR"],"features": {"authenticated-tls": "supported"}},
+    {"id": "api-ai","from_uid": "synthetic-hybrid-api-1","to_uid": "synthetic-hybrid-ai-1","support": "unknown","locations": null,"features": {"authenticated-tls": "unknown"}},
+    {"id": "api-otel","from_uid": "synthetic-hybrid-api-1","to_uid": "synthetic-hybrid-telemetry-1","support": "supported","locations": ["KR"],"features": {"authenticated-tls": "supported"}},
+    {"id": "sandbox-otel","from_uid": "synthetic-hybrid-sandbox-1","to_uid": "synthetic-hybrid-telemetry-1","support": "supported","locations": ["KR"],"features": {"authenticated-tls": "supported"}},
+    {"id": "worker-ai-optional","from_uid": "synthetic-hybrid-worker-1","to_uid": "synthetic-hybrid-ai-1","support": "unknown","locations": null,"features": {"authenticated-tls": "unknown"}}
+  ]
+}
