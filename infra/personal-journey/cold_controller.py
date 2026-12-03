@@ -95,6 +95,8 @@ def main():
     p.add_argument("--archive", type=Path, default=DEFAULT)
     p.add_argument("--hours", type=int, default=2)
     a = p.parse_args()
+    if a.operation == "up" and not 1 <= a.hours <= 8:
+        raise ValueError("One to eight hours required before any cloud restoration")
     config = json.loads((ROOT / ".local-notes/environment/config.json").read_text())
     if Path(sys.executable).absolute() != Path(config["python"]).absolute():
         os.execv(

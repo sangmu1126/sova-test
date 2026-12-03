@@ -213,3 +213,27 @@ def test_disk_checkpoint_resume_skips_committed_ranges(module, monkeypatch):
         archive.state["entries"]["source-root.raw"]["sha256"]
         == hashlib.sha256(expected).hexdigest()
     )
+
+
+def test_newly_completed_snapshot_read_visibility_is_bounded_and_retried(
+    module, monkeypatch
+):
+    from botocore.exceptions import ClientError
+
+    monkeypatch.setattr(module, "BLOCK", 8)
+    monkeypatch.setattr(module.time, "sleep", lambda _: None)
+    calls = []
+
+    def page(**kw):
+        calls.append(kw)
+        if len(calls) == 1:
+            raise ClientError(
+                {"Error": {"Code": "ResourceNotFoundException"}}, "ListSnapshotBlocks"
+            )
+        return {"BlockSize": 8, "VolumeSize": 1, "Blocks": []}
+
+    result = io.BytesIO()
+    module.export_snapshot(
+        SimpleNamespace(list_snapshot_blocks=page), "snap-bound", result, 1
+    )
+    assert len(calls) == 2 and result.getvalue() == bytes(8 * 2048)

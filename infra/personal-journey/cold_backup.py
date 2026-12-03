@@ -400,9 +400,11 @@ def backup(root):
             != "stopped"
         ):
             raise Refused("Source changed during backup; never delete it")
-        archive.store_json(
-            "archive-index", {k: v for k, v in archive.state.items() if k != "complete"}
-        )
+        if "archive-index" not in archive.state["entries"]:
+            archive.store_json(
+                "archive-index",
+                {k: v for k, v in archive.state.items() if k != "complete"},
+            )
         archive.verify()
         archive.state.update(
             complete=True,

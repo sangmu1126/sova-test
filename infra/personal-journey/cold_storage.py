@@ -14,6 +14,7 @@ import stat
 import subprocess
 import tempfile
 import time
+import uuid
 
 from environment_lifecycle import (
     Refused,
@@ -53,6 +54,14 @@ class Archive:
     def run(self, *args, timeout=600):
         p = subprocess.run(self.command(*args), capture_output=True, timeout=timeout)
         if p.returncode:
+            # Restic diagnostics name encrypted packs/paths, never payloads.
+            # Keep them private; do not expose them through the public CLI.
+            log = self.root / ("restic-error-" + uuid.uuid4().hex + ".log")
+            fd = os.open(
+                log, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+            )
+            with os.fdopen(fd, "wb") as f:
+                f.write(p.stderr)
             raise Refused("Restic command failed; original assets must remain")
         return p.stdout
 

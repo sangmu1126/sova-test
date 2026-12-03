@@ -45,6 +45,11 @@ class Restore:
         self.archive.initialize()
         if not self.archive.state.get("complete"):
             raise Refused("Completed verified archive required")
+        if mode == "recovery" and not self.archive.state.get("cloud_deleted"):
+            raise Refused(
+                "Original AWS cleanup must complete before original-name recovery"
+            )
+
         self.root = private_directory(self.archive.root / mode)
         self.path = self.root / "journal.json"
         if self.path.exists():
