@@ -111,11 +111,14 @@ function Stat({
 }
 
 export default function App() {
+  const offlinePreview =
+    document.documentElement.dataset.sovaPreview === "offline";
   const [migrationOpen, setMigrationOpen] = useState(false);
   const [planningOpen, setPlanningOpen] = useState(
     () =>
+      offlinePreview ||
       new URLSearchParams(window.location.search).get("workspace") ===
-      "planning",
+        "planning",
   );
   const [mode, setMode] = useState<Mode>("security");
   const [selected, setSelected] = useState<string[]>([]);
@@ -378,7 +381,7 @@ export default function App() {
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <a className="brand" href="/">
+        <a className="brand" href={offlinePreview ? "#root" : "/"}>
           <span className="brand-mark">
             <Layers3 size={23} strokeWidth={2.5} />
           </span>
@@ -390,7 +393,9 @@ export default function App() {
           <span className="workspace-avatar">S</span>
           <div>
             <b>Local workspace</b>
-            <small>운영자 검증 환경</small>
+            <small>
+              {offlinePreview ? "로컬 배치 검토" : "운영자 검증 환경"}
+            </small>
           </div>
           <ChevronDown size={14} />
         </div>
@@ -409,66 +414,70 @@ export default function App() {
             배치 계획
             <span className="nav-dot" />
           </button>
-          <button
-            className={migrationOpen ? "active" : ""}
-            disabled={security?.interfaces?.migration === false}
-            title={
-              security?.interfaces?.migration === false
-                ? "이번 시연 회차에는 연결하지 않았습니다"
-                : undefined
-            }
-            onClick={() => {
-              setPlanningOpen(false);
-              setMigrationOpen(true);
-              window.scrollTo({ top: 0 });
-            }}
-          >
-            <ArrowRight size={18} />
-            환경 이전
-            <span className="nav-dot" />
-          </button>
-          <button
-            className={
-              !planningOpen && !migrationOpen && mode === "dependency"
-                ? "active"
-                : ""
-            }
-            onClick={() => {
-              setPlanningOpen(false);
-              setMigrationOpen(false);
-              setMode(
-                security?.interfaces?.dependency === false
-                  ? "security"
-                  : "dependency",
-              );
-              requestAnimationFrame(() =>
-                document
-                  .querySelector(".topology-card")
-                  ?.scrollIntoView({ behavior: "smooth", block: "start" }),
-              );
-            }}
-          >
-            <GitBranch size={18} />
-            워크로드 지도
-            <span className="nav-dot" />
-          </button>
-          <button
-            className={
-              !planningOpen && !migrationOpen && mode === "security"
-                ? "active"
-                : ""
-            }
-            onClick={() => {
-              setPlanningOpen(false);
-              setMigrationOpen(false);
-              setMode("security");
-              window.scrollTo({ top: 0 });
-            }}
-          >
-            <ShieldCheck size={18} />
-            보안·대응
-            <span className="nav-dot" />
-          </button>
+          {!offlinePreview && (
+            <>
+              <button
+                className={migrationOpen ? "active" : ""}
+                disabled={security?.interfaces?.migration === false}
+                title={
+                  security?.interfaces?.migration === false
+                    ? "이번 시연 회차에는 연결하지 않았습니다"
+                    : undefined
+                }
+                onClick={() => {
+                  setPlanningOpen(false);
+                  setMigrationOpen(true);
+                  window.scrollTo({ top: 0 });
+                }}
+              >
+                <ArrowRight size={18} />
+                환경 이전
+                <span className="nav-dot" />
+              </button>
+              <button
+                className={
+                  !planningOpen && !migrationOpen && mode === "dependency"
+                    ? "active"
+                    : ""
+                }
+                onClick={() => {
+                  setPlanningOpen(false);
+                  setMigrationOpen(false);
+                  setMode(
+                    security?.interfaces?.dependency === false
+                      ? "security"
+                      : "dependency",
+                  );
+                  requestAnimationFrame(() =>
+                    document
+                      .querySelector(".topology-card")
+                      ?.scrollIntoView({ behavior: "smooth", block: "start" }),
+                  );
+                }}
+              >
+                <GitBranch size={18} />
+                워크로드 지도
+                <span className="nav-dot" />
+              </button>
+              <button
+                className={
+                  !planningOpen && !migrationOpen && mode === "security"
+                    ? "active"
+                    : ""
+                }
+                onClick={() => {
+                  setPlanningOpen(false);
+                  setMigrationOpen(false);
+                  setMode("security");
+                  window.scrollTo({ top: 0 });
+                }}
+              >
+                <ShieldCheck size={18} />
+                보안·대응
+                <span className="nav-dot" />
+              </button>
+            </>
+          )}
           <button
             onClick={() =>
               (planningOpen

@@ -42,6 +42,16 @@ sova platform-workspace examples/platform/order-summary-forecast.json \
 
 `--quotation examples/platform/order-summary-quotations.json`을 추가하면 입력 견적별 비교로 전환한다. 파일에서 누락된 환경 비용은 비어 있는 상태로 남는다. 첨부한 관측이나 구성 대조를 통과하지 못한 후보는 견적 내역을 계속 표시하되 비용 순위에 포함하지 않는다. 같은 파일에 견적과 관측을 넣을 때는 선언한 업무량 해시가 같아야 한다.
 
+서버 없이 같은 화면을 열려면 빌드한 정적 파일과 검토 JSON을 한 HTML로 묶는다.
+
+```sh
+cd console
+npm run build
+npm run pack:planning -- --workspace /path/to/placement-workspace.json --output /path/to/placement-review.html
+```
+
+출력 파일을 브라우저에서 열면 대상 후보와 지도를 바로 볼 수 있다. 내장 파일을 브라우저가 다시 검사하며, HTTP 연결과 운영 메뉴는 이 파일에서 사용하지 않는다. 결과물에는 입력 자료가 그대로 포함되므로 공유 전에 자료 공개 범위를 확인한다. 기존 HTML 경로는 덮어쓰지 않는다.
+
 ## 빌드·시험
 
 ```sh

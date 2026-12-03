@@ -322,10 +322,32 @@ function Rehearsal({ draft }: { draft: AvailableDraft }) {
   );
 }
 
+function embeddedWorkspace() {
+  const input = document.getElementById("offline-placement-input");
+  if (document.documentElement.dataset.sovaPreview !== "offline")
+    return { data: null, error: "" };
+  try {
+    return {
+      data: parseWorkspace(JSON.parse(input?.textContent ?? "")),
+      error: "",
+    };
+  } catch {
+    return {
+      data: null,
+      error: "내장된 로컬 검토 파일의 범위 또는 형식이 맞지 않습니다.",
+    };
+  }
+}
+
 export function PlacementWorkspace() {
-  const [data, setData] = useState<Workspace | null>(null);
-  const [candidateId, setCandidateId] = useState("");
-  const [readError, setReadError] = useState("");
+  const [initial] = useState(embeddedWorkspace);
+  const [data, setData] = useState<Workspace | null>(initial.data);
+  const [candidateId, setCandidateId] = useState(
+    initial.data?.review?.candidate_id ??
+      initial.data?.forecast.candidates[0].id ??
+      "",
+  );
+  const [readError, setReadError] = useState(initial.error);
   const [generation, setGeneration] = useState(0);
   const upload = useRef(0);
 

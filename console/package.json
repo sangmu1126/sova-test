@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "tsc --noEmit && vite build",
+    "pack:planning": "node scripts/package-placement.mjs",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "format:check": "prettier --check src vite.config.ts tsconfig.json package.json index.html"
