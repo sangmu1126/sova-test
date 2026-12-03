@@ -143,3 +143,114 @@ def test_original_deletion_refuses_missing_backup_before_cloud_calls(modules, st
     runner.archive = SimpleNamespace(state=state)
     with pytest.raises(cleanup.Refused):
         runner.verify_original_gate()
+
+
+def test_pending_disk_reconciliation_requires_owned_unsealed_snapshot(modules):
+    _, restore, _ = modules
+    runner = object.__new__(restore.Restore)
+    runner.state = {
+        "id": "nonce",
+        "steps": {
+            "import_snapshot": {"state": "CONFIRMED", "result": "snap-" + "1" * 17},
+            "upload_disk": {"state": "IN_FLIGHT", "at": "past"},
+        },
+    }
+    runner.save = lambda: None
+    runner.ec2 = SimpleNamespace(
+        describe_snapshots=lambda **_: {
+            "Snapshots": [
+                {
+                    "State": "pending",
+                    "Encrypted": True,
+                    "VolumeSize": 16,
+                    "Tags": [{"Key": "ColdRestore", "Value": "nonce"}],
+                }
+            ]
+        }
+    )
+    runner.reconcile_pending_disk_upload()
+    assert "upload_disk" not in runner.state["steps"]
+    assert runner.state["reconciliations"][0]["previous"]["state"] == "IN_FLIGHT"
+
+
+@pytest.mark.parametrize("state,owner", [("completed", "nonce"), ("pending", "other")])
+def test_completed_or_foreign_snapshot_cannot_be_rewritten(modules, state, owner):
+    _, restore, _ = modules
+    runner = object.__new__(restore.Restore)
+    runner.state = {
+        "id": "nonce",
+        "steps": {
+            "import_snapshot": {"state": "CONFIRMED", "result": "snap-" + "1" * 17},
+            "upload_disk": {"state": "IN_FLIGHT"},
+        },
+    }
+    runner.save = lambda: pytest.fail("untrusted reconciliation saved")
+    runner.ec2 = SimpleNamespace(
+        describe_snapshots=lambda **_: {
+            "Snapshots": [
+                {
+                    "State": state,
+                    "Encrypted": True,
+                    "VolumeSize": 16,
+                    "Tags": [{"Key": "ColdRestore", "Value": owner}],
+                }
+            ]
+        }
+    )
+    with pytest.raises(restore.Refused):
+        runner.reconcile_pending_disk_upload()
+    assert runner.state["steps"]["upload_disk"]["state"] == "IN_FLIGHT"
+
+
+def test_bounded_block_reader_validates_scope_and_pipe_checksum(modules, monkeypatch):
+    import struct
+
+    _, restore, _ = modules
+    runner = object.__new__(restore.Restore)
+    data = b"a" * 524288
+    header = json.dumps(
+        [{"index": 7, "sha256": hashlib.sha256(data).hexdigest()}]
+    ).encode()
+    message = struct.pack(">I", len(header)) + header + data
+    monkeypatch.setattr(
+        restore.subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(returncode=0, stdout=message),
+    )
+    assert runner.read_blocks_bounded(
+        "snap-" + "1" * 17, [{"BlockIndex": 7, "BlockToken": "private"}]
+    ) == [(7, data)]
+    with pytest.raises(restore.Refused):
+        runner.read_blocks_bounded(
+            "snap-" + "1" * 17, [{"BlockIndex": 8, "BlockToken": "private"}]
+        )
+
+
+def test_completed_disk_verification_reconciles_only_reading(modules):
+    _, restore, _ = modules
+    runner = object.__new__(restore.Restore)
+    runner.state = {
+        "id": "nonce",
+        "steps": {
+            "import_snapshot": {"state": "CONFIRMED", "result": "snap-" + "1" * 17},
+            "upload_disk": {"state": "CONFIRMED"},
+            "verify_disk": {"state": "IN_FLIGHT"},
+        },
+    }
+    runner.save = lambda: None
+    runner.ec2 = SimpleNamespace(
+        describe_snapshots=lambda **_: {
+            "Snapshots": [
+                {
+                    "State": "completed",
+                    "Encrypted": True,
+                    "VolumeSize": 16,
+                    "Tags": [{"Key": "ColdRestore", "Value": "nonce"}],
+                }
+            ]
+        }
+    )
+    runner.reconcile_disk_verification()
+    assert runner.state["steps"]["upload_disk"]["state"] == "CONFIRMED"
+    assert "verify_disk" not in runner.state["steps"]
+    assert runner.state["reconciliations"][0]["read_only_repeated"] is True

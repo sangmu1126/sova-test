@@ -118,6 +118,142 @@ class Restore:
     def tag_spec(self, kind):
         return [{"ResourceType": kind, "Tags": self.tags}]
 
+    def read_blocks_bounded(self, snapshot, blocks):
+        import struct
+
+        body = json.dumps({"snapshot": snapshot, "blocks": blocks}).encode()
+        program = ROOT / "infra/personal-journey/cold_block_reader.py"
+        for attempt in range(3):
+            try:
+                result = subprocess.run(
+                    [sys.executable, str(program)],
+                    input=body,
+                    capture_output=True,
+                    timeout=45,
+                )
+                if result.returncode == 0 and len(result.stdout) >= 4:
+                    length = struct.unpack(">I", result.stdout[:4])[0]
+                    if (
+                        length > 65536
+                        or len(result.stdout) != 4 + length + len(blocks) * 524288
+                    ):
+                        raise Refused("Invalid bounded block response")
+                    headers = json.loads(result.stdout[4 : 4 + length])
+                    if [r["index"] for r in headers] != [
+                        b["BlockIndex"] for b in blocks
+                    ]:
+                        raise Refused("Block response scope changed")
+                    rows = []
+                    for n, header in enumerate(headers):
+                        data = result.stdout[
+                            4 + length + n * 524288 : 4 + length + (n + 1) * 524288
+                        ]
+                        if hashlib.sha256(data).hexdigest() != header["sha256"]:
+                            raise Refused("Block pipe checksum differs")
+                        rows.append((header["index"], data))
+                    return rows
+            except subprocess.TimeoutExpired:
+                pass
+            if attempt == 2:
+                raise Refused("Bounded immutable block read failed")
+            time.sleep(1)
+
+    def reconcile_disk_verification(self):
+        old = self.state["steps"].get("verify_disk")
+        if (
+            not old
+            or old["state"] != "IN_FLIGHT"
+            or self.state["steps"].get("upload_disk", {}).get("state") != "CONFIRMED"
+        ):
+            raise Refused("No read-only verification interruption to reconcile")
+        row = self.ec2.describe_snapshots(
+            SnapshotIds=[self.result("import_snapshot")], OwnerIds=[ACCOUNT]
+        )["Snapshots"][0]
+        if (
+            row["State"] != "completed"
+            or not row["Encrypted"]
+            or row["VolumeSize"] != 16
+            or {t["Key"]: t["Value"] for t in row["Tags"]}.get("ColdRestore")
+            != self.state["id"]
+        ):
+            raise Refused("Completed owned encrypted snapshot required")
+        self.state.setdefault("reconciliations", []).append(
+            {
+                "operation": "verify_disk",
+                "previous": old,
+                "read_only_repeated": True,
+                "at": datetime.now(UTC).isoformat(),
+            }
+        )
+        del self.state["steps"]["verify_disk"]
+        self.save()
+
+    def put_blocks_bounded(self, snapshot, rows):
+        import base64
+
+        value = {
+            "snapshot": snapshot,
+            "blocks": [
+                {
+                    "index": i,
+                    "data": base64.b64encode(data).decode(),
+                    "sha256": checksum.hex(),
+                }
+                for i, data, checksum in rows
+            ],
+        }
+        body = json.dumps(value).encode()
+        program = ROOT / "infra/personal-journey/cold_block_writer.py"
+        expected = [{"index": i, "sha256": checksum.hex()} for i, _, checksum in rows]
+        for attempt in range(3):
+            try:
+                result = subprocess.run(
+                    [sys.executable, str(program)],
+                    input=body,
+                    capture_output=True,
+                    timeout=45,
+                )
+                if result.returncode == 0 and json.loads(result.stdout) == {
+                    "blocks": expected
+                }:
+                    return
+            except subprocess.TimeoutExpired:
+                pass
+            if attempt == 2:
+                raise Refused("Bounded snapshot write batch failed; original retained")
+            time.sleep(1)
+
+    def reconcile_pending_disk_upload(self):
+        old = self.state["steps"].get("upload_disk")
+        if not old or old["state"] != "IN_FLIGHT":
+            raise Refused("No interrupted disk upload to reconcile")
+        snapshot = self.result("import_snapshot")
+        row = self.ec2.describe_snapshots(SnapshotIds=[snapshot], OwnerIds=[ACCOUNT])[
+            "Snapshots"
+        ][0]
+        owned = {t["Key"]: t["Value"] for t in row.get("Tags", [])}
+        if (
+            row["State"] != "pending"
+            or not row["Encrypted"]
+            or row["VolumeSize"] != 16
+            or owned.get("ColdRestore") != self.state["id"]
+            or self.state["steps"].get("register_image")
+        ):
+            raise Refused(
+                "Only owned, unsealed, unconsumed snapshot construction is repeatable"
+            )
+        self.state.setdefault("reconciliations", []).append(
+            {
+                "operation": "upload_disk",
+                "previous": old,
+                "observation": "owned_pending_encrypted_16GiB_snapshot_no_AMI",
+                "idempotency": "same snapshot/index/full block SHA256; full disk rewritten then independently read back",
+                "at": datetime.now(UTC).isoformat(),
+            }
+        )
+        del self.state["steps"]["upload_disk"]
+        self.save()
+
     def restore_disk(self):
         snapshot = self.effect(
             "import_snapshot",
@@ -134,7 +270,13 @@ class Restore:
 
             def upload():
                 with self.archive.stream("source-root.raw") as stream:
-                    receipt = import_snapshot(self.ebs, snapshot, stream, 16)
+                    receipt = import_snapshot(
+                        self.ebs,
+                        snapshot,
+                        stream,
+                        16,
+                        batch_writer=self.put_blocks_bounded,
+                    )
                 if (
                     receipt["sha256"]
                     != self.archive.state["entries"]["source-root.raw"]["sha256"]
@@ -163,7 +305,13 @@ class Restore:
                     def write(self, data):
                         h.update(data)
 
-                export_snapshot(self.ebs, snapshot, Sink(), 16)
+                export_snapshot(
+                    self.ebs,
+                    snapshot,
+                    Sink(),
+                    16,
+                    batch_reader=self.read_blocks_bounded,
+                )
                 if (
                     h.hexdigest()
                     != self.archive.state["entries"]["source-root.raw"]["sha256"]
@@ -879,10 +1027,17 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--archive", type=Path, required=True)
     p.add_argument("--mode", choices=["trial", "recovery"], default="trial")
+    p.add_argument("--reconcile-pending-upload", action="store_true")
+    p.add_argument("--reconcile-disk-verification", action="store_true")
     a = p.parse_args()
     os.umask(0o077)
     try:
-        Restore(a.archive, a.mode).launch()
+        operation = Restore(a.archive, a.mode)
+        if a.reconcile_pending_upload:
+            operation.reconcile_pending_disk_upload()
+        if a.reconcile_disk_verification:
+            operation.reconcile_disk_verification()
+        operation.launch()
     except Exception as error:
         import traceback
 

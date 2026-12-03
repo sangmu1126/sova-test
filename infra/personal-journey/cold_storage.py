@@ -215,7 +215,15 @@ class Archive:
 
 
 def export_snapshot(
-    ebs, snapshot, stream, size_gib, *, start=0, stop=None, block_pages=None
+    ebs,
+    snapshot,
+    stream,
+    size_gib,
+    *,
+    start=0,
+    stop=None,
+    block_pages=None,
+    batch_reader=None,
 ):
     """Standard raw disk, zero-filled holes, verified AWS block checksums."""
     stop = size_gib * 2048 if stop is None else stop
@@ -308,7 +316,13 @@ def export_snapshot(
             raise Refused("Unordered or out-of-range snapshot block")
         with ThreadPoolExecutor(max_workers=8) as pool:
             for offset in range(0, len(blocks), 16):
-                for index, data in pool.map(fetch, blocks[offset : offset + 16]):
+                batch = blocks[offset : offset + 16]
+                results = (
+                    batch_reader(snapshot, batch)
+                    if batch_reader is not None
+                    else pool.map(fetch, batch)
+                )
+                for index, data in results:
                     if not cursor <= index < size_gib * 2048:
                         raise Refused("Unordered or out-of-range snapshot block")
                     while cursor < index:
@@ -390,7 +404,7 @@ def checkpoint_disk(archive, ebs, snapshot, size_gib):
     return archive.store("source-root.raw", assemble)
 
 
-def import_snapshot(ebs, snapshot, stream, size_gib):
+def import_snapshot(ebs, snapshot, stream, size_gib, *, batch_writer=None):
     """Write a complete bounded raw disk; never complete a truncated stream."""
     count, aggregate, h = 0, hashlib.sha256(), hashlib.sha256()
     zero = bytes(BLOCK)
@@ -427,9 +441,25 @@ def import_snapshot(ebs, snapshot, stream, size_gib):
                 h.update(data)
                 if data != zero:
                     rows.append((index, bytes(data), hashlib.sha256(data).digest()))
-            for checksum in pool.map(upload, rows):
+            if batch_writer is not None and rows:
+                batch_writer(snapshot, rows)
+                checksums = [row[2] for row in rows]
+            else:
+                checksums = pool.map(upload, rows)
+            for checksum in checksums:
                 aggregate.update(checksum)
                 count += 1
+            if batch_writer is not None and start % 2048 == 0:
+                print(
+                    json.dumps(
+                        {
+                            "phase": "disk_import_progress",
+                            "logical_gib": start // 2048,
+                            "volume_gib": size_gib,
+                        }
+                    ),
+                    flush=True,
+                )
     if stream.read(1):
         raise Refused("Oversized raw disk")
     return {
