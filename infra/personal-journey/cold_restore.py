@@ -819,62 +819,118 @@ class Restore:
         if actual != set(images):
             raise Refused("Restored ECR image set differs")
 
+    def reconcile_vpc_limit_with_original_network(self):
+        old = self.state["steps"].get("vpc", {})
+        if self.state["mode"] != "trial" or old.get("state") != "IN_FLIGHT":
+            raise Refused(
+                "Only a failed trial VPC intent can use this operator reconciliation"
+            )
+        if self.ec2.describe_vpcs(
+            Filters=[{"Name": "tag:ColdRestore", "Values": [self.state["id"]]}]
+        )["Vpcs"]:
+            raise Refused("Trial VPC exists; do not reinterpret an unknown creation")
+        original = self.definition["instance"]
+        current = self.ec2.describe_instances(InstanceIds=[original["InstanceId"]])[
+            "Reservations"
+        ][0]["Instances"][0]
+        vpc = self.ec2.describe_vpcs(VpcIds=[original["VpcId"]])["Vpcs"][0]
+        if (
+            current["State"]["Name"] != "stopped"
+            or current["VpcId"] != original["VpcId"]
+            or {t["Key"]: t["Value"] for t in vpc.get("Tags", [])}.get("RunId") != RUN
+        ):
+            raise Refused("Stopped original Sova source and owned VPC required")
+        subnet = self.ec2.describe_subnets(SubnetIds=[original["SubnetId"]])["Subnets"][
+            0
+        ]
+        if (
+            subnet["VpcId"] != vpc["VpcId"]
+            or subnet["AvailabilityZone"]
+            != self.definition["volume"]["AvailabilityZone"]
+        ):
+            raise Refused("Original subnet identity differs")
+        self.state.setdefault("reconciliations", []).append(
+            {
+                "operation": "vpc",
+                "previous": old,
+                "reason": "VpcLimitExceeded; no created trial VPC observed",
+                "at": datetime.now(UTC).isoformat(),
+            }
+        )
+        for name, value in (("vpc", vpc["VpcId"]), ("subnet", subnet["SubnetId"])):
+            self.state["steps"][name] = {
+                "state": "CONFIRMED",
+                "borrowed": True,
+                "result": value,
+                "at": datetime.now(UTC).isoformat(),
+            }
+        self.state["borrow_original_network"] = True
+        self.save()
+
     def network_and_role(self, secret):
-        vpc = self.effect(
-            "vpc",
-            lambda: self.ec2.create_vpc(
-                CidrBlock="10.245.0.0/24", TagSpecifications=self.tag_spec("vpc")
-            )["Vpc"]["VpcId"],
-        )
-        self.effect(
-            "dns",
-            lambda: (
-                self.ec2.modify_vpc_attribute(
-                    VpcId=vpc, EnableDnsHostnames={"Value": True}
-                )
-                and True
-            ),
-        )
-        subnet = self.effect(
-            "subnet",
-            lambda: self.ec2.create_subnet(
-                VpcId=vpc,
-                CidrBlock="10.245.0.0/27",
-                AvailabilityZone=self.definition["volume"]["AvailabilityZone"],
-                TagSpecifications=self.tag_spec("subnet"),
-            )["Subnet"]["SubnetId"],
-        )
-        igw = self.effect(
-            "igw",
-            lambda: self.ec2.create_internet_gateway(
-                TagSpecifications=self.tag_spec("internet-gateway")
-            )["InternetGateway"]["InternetGatewayId"],
-        )
-        self.effect(
-            "igw_attach",
-            lambda: (
-                self.ec2.attach_internet_gateway(InternetGatewayId=igw, VpcId=vpc)
-                and True
-            ),
-        )
-        route = self.effect(
-            "route",
-            lambda: self.ec2.create_route_table(
-                VpcId=vpc, TagSpecifications=self.tag_spec("route-table")
-            )["RouteTable"]["RouteTableId"],
-        )
-        self.effect(
-            "route_default",
-            lambda: self.ec2.create_route(
-                RouteTableId=route, DestinationCidrBlock="0.0.0.0/0", GatewayId=igw
-            )["Return"],
-        )
-        self.effect(
-            "route_association",
-            lambda: self.ec2.associate_route_table(RouteTableId=route, SubnetId=subnet)[
-                "AssociationId"
-            ],
-        )
+        if self.state.get("borrow_original_network"):
+            if self.state["mode"] != "trial":
+                raise Refused("Recovery must create its own VPC")
+            vpc, subnet = self.result("vpc"), self.result("subnet")
+            original = self.definition["instance"]
+            if (vpc, subnet) != (original["VpcId"], original["SubnetId"]):
+                raise Refused("Borrowed trial network scope changed")
+        else:
+            vpc = self.effect(
+                "vpc",
+                lambda: self.ec2.create_vpc(
+                    CidrBlock="10.245.0.0/24", TagSpecifications=self.tag_spec("vpc")
+                )["Vpc"]["VpcId"],
+            )
+            self.effect(
+                "dns",
+                lambda: (
+                    self.ec2.modify_vpc_attribute(
+                        VpcId=vpc, EnableDnsHostnames={"Value": True}
+                    )
+                    and True
+                ),
+            )
+            subnet = self.effect(
+                "subnet",
+                lambda: self.ec2.create_subnet(
+                    VpcId=vpc,
+                    CidrBlock="10.245.0.0/27",
+                    AvailabilityZone=self.definition["volume"]["AvailabilityZone"],
+                    TagSpecifications=self.tag_spec("subnet"),
+                )["Subnet"]["SubnetId"],
+            )
+            igw = self.effect(
+                "igw",
+                lambda: self.ec2.create_internet_gateway(
+                    TagSpecifications=self.tag_spec("internet-gateway")
+                )["InternetGateway"]["InternetGatewayId"],
+            )
+            self.effect(
+                "igw_attach",
+                lambda: (
+                    self.ec2.attach_internet_gateway(InternetGatewayId=igw, VpcId=vpc)
+                    and True
+                ),
+            )
+            route = self.effect(
+                "route",
+                lambda: self.ec2.create_route_table(
+                    VpcId=vpc, TagSpecifications=self.tag_spec("route-table")
+                )["RouteTable"]["RouteTableId"],
+            )
+            self.effect(
+                "route_default",
+                lambda: self.ec2.create_route(
+                    RouteTableId=route, DestinationCidrBlock="0.0.0.0/0", GatewayId=igw
+                )["Return"],
+            )
+            self.effect(
+                "route_association",
+                lambda: self.ec2.associate_route_table(
+                    RouteTableId=route, SubnetId=subnet
+                )["AssociationId"],
+            )
         sg = self.effect(
             "sg",
             lambda: self.ec2.create_security_group(
@@ -1242,6 +1298,7 @@ if __name__ == "__main__":
     p.add_argument("--reconcile-disk-verification", action="store_true")
     p.add_argument("--reconcile-uploaded-object", action="store_true")
     p.add_argument("--reconcile-absent-object", action="store_true")
+    p.add_argument("--reuse-original-network-after-vpc-limit", action="store_true")
     a = p.parse_args()
     os.umask(0o077)
     try:
@@ -1254,6 +1311,8 @@ if __name__ == "__main__":
             operation.reconcile_uploaded_object()
         if a.reconcile_absent_object:
             operation.reconcile_uploaded_object(allow_absent=True)
+        if a.reuse_original_network_after_vpc_limit:
+            operation.reconcile_vpc_limit_with_original_network()
         operation.launch()
     except Exception as error:
         import traceback

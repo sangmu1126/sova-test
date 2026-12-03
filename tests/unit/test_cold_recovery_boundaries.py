@@ -377,3 +377,53 @@ def test_old_deletion_receipt_cannot_mark_recreated_environment_deleted(
     with pytest.raises(ValueError, match="fresh archive"):
         controller.main()
     assert json.loads(state.read_text())["state"] == "RESTORED_STOPPED"
+
+
+def test_recovery_cannot_borrow_the_trial_network(modules):
+    _, restore, _ = modules
+    runner = object.__new__(restore.Restore)
+    runner.state = {"mode": "recovery", "borrow_original_network": True}
+    with pytest.raises(restore.Refused, match="own VPC"):
+        runner.network_and_role("unused")
+
+
+def test_existing_trial_vpc_prevents_quota_reinterpretation(modules):
+    _, restore, _ = modules
+    runner = object.__new__(restore.Restore)
+    runner.state = {
+        "mode": "trial",
+        "id": "nonce",
+        "steps": {"vpc": {"state": "IN_FLIGHT"}},
+    }
+    runner.ec2 = SimpleNamespace(
+        describe_vpcs=lambda **_: {"Vpcs": [{"VpcId": "existing"}]}
+    )
+    runner.save = lambda: pytest.fail("An existing VPC cannot be ignored")
+    with pytest.raises(restore.Refused):
+        runner.reconcile_vpc_limit_with_original_network()
+
+
+def test_original_network_deletion_requires_borrowed_trial_cleanup(
+    modules, monkeypatch
+):
+    _, _, cleanup = modules
+    runner = object.__new__(cleanup.Cleanup)
+    runner.archive = SimpleNamespace(
+        root=Path("/unused"),
+        state={
+            "archive_id": "archive",
+            "complete": True,
+            "earlier_resources_verified": True,
+        },
+    )
+    monkeypatch.setattr(
+        cleanup,
+        "read_private",
+        lambda path: (
+            {"archive_id": "archive", "borrow_original_network": True}
+            if path.name == "journal.json"
+            else {"archive_id": "archive", "completed": False}
+        ),
+    )
+    with pytest.raises(cleanup.Refused, match="cleaned before"):
+        runner.verify_original_gate()

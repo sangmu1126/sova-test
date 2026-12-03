@@ -264,6 +264,21 @@ class Cleanup:
             self.effect(
                 "vpc/" + vpc["VpcId"], lambda vpc=vpc: self.network(vpc["VpcId"])
             )
+        # A quota-constrained trial can borrow the original subnet, but its
+        # tagged SG is always separate. Never delete the borrowed parent VPC.
+        for group in self.ec2.describe_security_groups(Filters=filters)[
+            "SecurityGroups"
+        ]:
+            if self.ec2.describe_network_interfaces(
+                Filters=[{"Name": "group-id", "Values": [group["GroupId"]]}]
+            )["NetworkInterfaces"]:
+                raise Refused("Trial group remains attached")
+            self.effect(
+                "group/" + group["GroupId"],
+                lambda group=group: self.ec2.delete_security_group(
+                    GroupId=group["GroupId"]
+                ),
+            )
         for name in (
             trial["steps"].get("bucket", {}).get("result"),
             trial["steps"].get("extra_audit_bucket", {}).get("result"),
@@ -312,6 +327,15 @@ class Cleanup:
         ):
             raise Refused("All source and historical archives must be verified")
         trial = read_private(self.archive.root / "trial/journal.json")
+        if trial.get("borrow_original_network"):
+            receipt = read_private(self.archive.root / "cleanup/trial.json")
+            if (
+                receipt.get("archive_id") != self.archive.state["archive_id"]
+                or receipt.get("completed") is not True
+            ):
+                raise Refused(
+                    "Borrowed-network trial must be cleaned before original VPC deletion"
+                )
         if (
             trial["archive_id"] != self.archive.state["archive_id"]
             or trial.get("phase") != "READY"
