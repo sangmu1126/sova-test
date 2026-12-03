@@ -288,11 +288,15 @@ class Cleanup:
         sets["snapshots"] = self.ec2.describe_snapshots(OwnerIds=[ACCOUNT], Filters=scoped)["Snapshots"]
         sets["vpcs"] = self.ec2.describe_vpcs(Filters=scoped)["Vpcs"]
         sets["groups"] = self.ec2.describe_security_groups(Filters=scoped)["SecurityGroups"]
+        sets["gateways"] = self.ec2.describe_internet_gateways(Filters=scoped)["InternetGateways"]
         for resources in sets.values():
             for row in resources:
                 self.require_recovery_tags(row.get("Tags", []), restore_id)
         if len(sets["instances"]) > 1 or any(row.get("ClientToken") != restore_id for row in sets["instances"]):
             raise Refused("Could not prove an exact recovery instance")
+        vpcs = {row["VpcId"] for row in sets["vpcs"]}
+        if any(item["VpcId"] not in vpcs for row in sets["gateways"] for item in row["Attachments"]):
+            raise Refused("Recovery gateway is attached to a foreign VPC")
         sets["buckets"] = []
         for candidate, step in ((bucket, "bucket"), (bucket + "-audit", "extra_audit_bucket")):
             result = self.lookup_maybe(
@@ -383,6 +387,10 @@ class Cleanup:
         for row in assets["vpcs"]:
             vpc = row["VpcId"]
             self.effect("vpc/" + vpc, lambda: self.network(vpc))
+        for row in assets["gateways"]:
+            if not row["Attachments"]:
+                gateway = row["InternetGatewayId"]
+                self.effect("gateway/" + gateway, lambda: self.ec2.delete_internet_gateway(InternetGatewayId=gateway))
         for bucket in assets["buckets"]:
             for page in self.s3.get_paginator("list_multipart_uploads").paginate(
                 Bucket=bucket, ExpectedBucketOwner=ACCOUNT,
