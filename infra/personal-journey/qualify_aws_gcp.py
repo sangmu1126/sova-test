@@ -1,0 +1,134 @@
+"""Run and dispose a fresh personal EC2 and GCE pair for one migration direction."""
+
+import argparse
+from contextlib import ExitStack
+from datetime import UTC, datetime
+import json
+import os
+from pathlib import Path
+import re
+import signal
+from uuid import uuid4
+
+from aws_direct_trial import ACCOUNT, REGION as AWS_REGION, AWSPeer
+from gcp_rke2_canary import TrialConfig, gce, reserve
+from gcp_trial_source import PROJECT, ZONE, Source, cloud, save
+from qualify_gcp_rke2 import interrupted, perform
+
+DIRECTIONS = {"aws-to-gcp": ("aws", "gcp"), "gcp-to-aws": ("gcp", "aws")}
+GCE_IMAGE = "debian-13-trixie-v20261202"
+
+
+def reconcile(make_aws, gcp, report):
+    # An error in one provider must leave the other provider's cleanup active.
+    for provider, cleanup in (("aws", lambda: make_aws().cleanup()), ("gcp", gcp.cleanup)):
+        try:
+            remaining = cleanup()
+            report["cleanup"][provider] = {
+                "verified_absent": not any(remaining.values())
+            }
+        except Exception as error:
+            report["cleanup"][provider] = {"verified_absent": False, "error_type": type(error).__name__}
+    return all(item["verified_absent"] for item in report["cleanup"].values())
+
+
+def run(directory, direction, profile, cleanup_only=False, preflight_only=False):
+    os.umask(0o077)
+    path = directory / "result.json"
+    if cleanup_only:
+        report = json.loads(path.read_text())
+        if (report["direction"] != direction or report["aws_account"] != ACCOUNT
+                or report["gcp_project"] != PROJECT or report["gcp_zone"] != ZONE
+                or report["aws_region"] != AWS_REGION or report["schema_version"] != 1
+                or report["scope"] != "direct-private-order-canary" or not report["provisioning_started"]):
+            raise ValueError("Cleanup requires the exact private execution receipt")
+    else:
+        directory.mkdir(mode=0o700, exist_ok=False)
+        report = {
+            "schema_version": 1, "run_id": uuid4().hex[:12], "direction": direction,
+            "aws_account": ACCOUNT, "aws_region": AWS_REGION, "gcp_project": PROJECT, "gcp_zone": ZONE,
+            "scope": "direct-private-order-canary", "provisioning_started": False, "preflight_passed": False,
+            "started_at": datetime.now(UTC).isoformat(), "passed": False, "cleanup": {},
+            "checks": {}, "http_checks": {}, "http_refusals": {}, "steps": [],
+            "production_cutover": False, "continuous_service_qualified": False,
+        }
+        save(path, report)
+
+    gcp = Source(directory, report["run_id"], direct=True)
+
+    def make_aws():
+        return AWSPeer(directory, report["run_id"], profile)
+
+    try:
+        if not cleanup_only:
+            aws = make_aws()
+            image = aws.preflight()
+            gcp.preflight()
+            gce_image = cloud("compute", "images", "describe", GCE_IMAGE, project="debian-cloud")
+            if (gce_image.get("name") != GCE_IMAGE or gce_image.get("status") != "READY"
+                    or gce_image.get("architecture") != "X86_64"):
+                raise RuntimeError("Pinned GCE Debian x86_64 image differs")
+            if any(aws.inventory().values()):
+                raise RuntimeError("AWS scope must be empty before creation")
+            report.update({"preflight_passed": True, "aws_image": image["ImageId"], "gcp_image": GCE_IMAGE})
+            if not preflight_only:
+                report["provisioning_started"] = True
+                save(path, report)
+                gcp.provision(GCE_IMAGE)
+                gcp_status = json.loads((directory / "status.json").read_text())
+                if (gcp_status["phase"], gcp_status["project"], gcp_status["zone"], gcp_status["run_id"]) != (
+                    "INSTANCE_READY", PROJECT, ZONE, report["run_id"]
+                ):
+                    raise RuntimeError("Unexpected personal GCE instance receipt")
+                instance, endpoint = aws.provision(image)
+                report["peer_instances"] = {"aws": instance, "gcp": gcp_status["instance_id"]}
+                config = TrialConfig(directory, report["run_id"], scope="aws-gcp")
+                report["workload_bundle"] = config.source_digest
+                aws_port, = reserve(1)
+                if aws_port in {config.iap_port, *config.ports.values()}:
+                    raise RuntimeError("Loopback tunnel ports overlap")
+                providers = DIRECTIONS[direction]
+                with ExitStack() as stack:
+                    for side, provider in zip(("source", "target"), providers):
+                        if provider == "aws":
+                            stack.enter_context(aws.workload(config, side, instance, endpoint, aws_port))
+                        else:
+                            stack.enter_context(gce(config, gcp_status, side=side, source=gcp))
+                    perform(config, config.source_digest, report, providers=providers, strict_http=True)
+                report["passed"] = True
+    except Exception as error:
+        report["error_type"] = type(error).__name__
+        (directory / "private-failure.txt").write_text(str(error) + "\n")
+        raise
+    finally:
+        if report["provisioning_started"]:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            report["cleanup_verified"] = reconcile(make_aws, gcp, report)
+        report["completed_at"] = datetime.now(UTC).isoformat()
+        save(path, report)
+    if report["provisioning_started"] and not report.get("cleanup_verified"):
+        raise RuntimeError("Cloud inventory reconciliation is incomplete")
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--direction", required=True, choices=DIRECTIONS)
+    parser.add_argument("--aws-profile", required=True)
+    parser.add_argument("--artifacts", type=Path, required=True)
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--preflight-only", action="store_true")
+    actions.add_argument("--cleanup-only", action="store_true")
+    args = parser.parse_args()
+    if not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", PROJECT):
+        parser.error("Set SOVA_GCP_TRIAL_PROJECT to the approved personal project ID")
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
+    report = run(args.artifacts, args.direction, args.aws_profile, args.cleanup_only, args.preflight_only)
+    print(json.dumps({key: report.get(key) for key in ("direction", "preflight_passed", "passed", "cleanup_verified")}),
+          flush=True)
+
+
+if __name__ == "__main__":
+    main()

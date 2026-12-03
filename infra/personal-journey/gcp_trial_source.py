@@ -37,10 +37,10 @@ printf 'SOVA_GCP_PACKAGE_READY RUN_ID\n' >/dev/ttyS0
 """
 
 
-def cloud(*args, timeout=120, allow_missing=False):
+def cloud(*args, timeout=120, allow_missing=False, project=None):
     if not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", PROJECT):
         raise ValueError("Set SOVA_GCP_TRIAL_PROJECT to the approved personal project ID")
-    result = subprocess.run(["gcloud", *args, f"--project={PROJECT}", "--quiet", "--format=json"],
+    result = subprocess.run(["gcloud", *args, f"--project={project or PROJECT}", "--quiet", "--format=json"],
                             text=True, capture_output=True, timeout=timeout)
     if result.returncode:
         if allow_missing and re.search(r"was not found|could not be found|does not exist", result.stderr, re.I):
@@ -90,7 +90,7 @@ class Source:
              "project": PROJECT, "zone": ZONE, "run_id": self.run_id, "name": self.name, **details})
         print(phase, flush=True)
 
-    def provision(self, image):
+    def preflight(self):
         project = cloud("projects", "describe", PROJECT)
         if project["projectId"] != PROJECT or project["lifecycleState"] != "ACTIVE" or project.get("parent"):
             raise RuntimeError("Exact active personal GCP project required")
@@ -101,6 +101,10 @@ class Source:
             raise RuntimeError("Existing IAP API access is required for a direct cloud trial")
         if any(self.describe(resource) is not None for resource in self.resources):
             raise RuntimeError("Qualification resource names must be new")
+        return enabled
+
+    def provision(self, image):
+        enabled = self.preflight()
         self.report("PROVISIONING", iap_api_previously_enabled=IAP_API in enabled)
         if IAP_API not in enabled:
             cloud("services", "enable", IAP_API, timeout=180)
@@ -145,6 +149,7 @@ class Source:
         save(self.directory / "cleanup.json", report)
         if any(remaining.values()):
             raise RuntimeError("Some owned GCP assets remain after cleanup")
+        return remaining
 
 
 def stop(_signal, _frame):
