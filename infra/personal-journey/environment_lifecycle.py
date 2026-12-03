@@ -13,9 +13,10 @@ from pathlib import Path
 import stat
 import tempfile
 
+from personal_source import INSTANCE
+
 RUN = "b0be270e62"
 ACCOUNT = "265233844540"
-INSTANCE = "i-04946f0e0c0548c3b"
 VM = "sova-rke2-target"
 MACHINE = "a789f623bca040989f282881d9a21654"
 CLUSTER = "9de35591-57a3-4759-bd73-6340e2de0b61"

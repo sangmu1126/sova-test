@@ -18,7 +18,7 @@ import boto3
 from botocore.config import Config
 
 
-INSTANCE = "i-04946f0e0c0548c3b"
+from personal_source import INSTANCE
 RUN = "b0be270e62"
 
 

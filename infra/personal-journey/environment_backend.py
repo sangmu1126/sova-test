@@ -16,6 +16,8 @@ from environment_lifecycle import (ACCOUNT, CLUSTER, INFRA, INSTANCE, MACHINE, N
                                    NS_UID, RUN, SERVICE_UID, VM, Refused, atomic_json,
                                    digest, private_directory, read_private)
 
+from personal_source import VPC
+
 PROXY_DIGEST = "sha256:36cbd2f5e9db6d6a6a012baabf58dcf77a2aba30d31792e140951e693674b30e"
 
 
@@ -73,7 +75,7 @@ class Backend:
             raise Refused("Wrong personal AWS account")
         item = self.ec2.describe_instances(InstanceIds=[INSTANCE])["Reservations"][0]["Instances"][0]
         if ({t["Key"]: t["Value"] for t in item.get("Tags", [])}.get("RunId") != RUN
-                or item["VpcId"] != "vpc-002676b70ba0209fd"):
+                or item["VpcId"] != VPC):
             raise Refused("Owned source identity changed")
         return item
 

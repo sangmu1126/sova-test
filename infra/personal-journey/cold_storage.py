@@ -217,9 +217,25 @@ def export_snapshot(
     def pages():
         token = None
         while True:
-            page = ebs.list_snapshot_blocks(
-                SnapshotId=snapshot, **({"NextToken": token} if token else {})
-            )
+            deadline = time.monotonic() + 120
+            while True:
+                try:
+                    page = ebs.list_snapshot_blocks(
+                        SnapshotId=snapshot, **({"NextToken": token} if token else {})
+                    )
+                    break
+                except Exception as error:
+                    code = (
+                        (getattr(error, "response", None) or {})
+                        .get("Error", {})
+                        .get("Code")
+                    )
+                    if (
+                        code != "ResourceNotFoundException"
+                        or time.monotonic() >= deadline
+                    ):
+                        raise
+                    time.sleep(2)
             yield page
             token = page.get("NextToken")
             if not token:
@@ -309,6 +325,15 @@ def checkpoint_disk(archive, ebs, snapshot, size_gib):
         token = page.get("NextToken")
         if not token:
             break
+    indices = [b["BlockIndex"] for page in pages for b in page["Blocks"]]
+    if indices != sorted(set(indices)) or any(
+        type(i) is not int or not 0 <= i < size_gib * 2048 for i in indices
+    ):
+        raise Refused("Invalid complete snapshot block inventory")
+    if any(
+        page["BlockSize"] != BLOCK or page["VolumeSize"] != size_gib for page in pages
+    ):
+        raise Refused("Snapshot checkpoint geometry changed")
     segments = []
     blocks_per_segment = 256
     for start in range(0, size_gib * 2048, blocks_per_segment):

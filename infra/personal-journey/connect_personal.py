@@ -20,6 +20,8 @@ import time
 from import_target_images import CONFIG, KUBECTL, guest, identity
 
 
+from personal_source import INSTANCE
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--artifacts", type=Path, required=True)
@@ -37,7 +39,7 @@ def main():
     if caller["Account"] != "265233844540":
         raise ValueError("Wrong personal AWS account")
     instance = json.loads(subprocess.check_output(aws + ["ec2", "describe-instances", "--instance-ids",
-        "i-04946f0e0c0548c3b", "--output", "json"]))["Reservations"][0]["Instances"][0]
+        INSTANCE, "--output", "json"]))["Reservations"][0]["Instances"][0]
     if {t["Key"]: t["Value"] for t in instance["Tags"]}.get("RunId") != "b0be270e62":
         raise ValueError("Wrong source instance")
     identity()
@@ -81,7 +83,7 @@ def main():
         (args.artifacts / "connections.json").write_text(json.dumps(report, indent=2) + "\n")
 
     for kind, remote, port in (("source_db", "10.246.0.10", 5432), ("source_app", "10.246.0.20", 8080)):
-        request = {"Target": "i-04946f0e0c0548c3b", "DocumentName": "AWS-StartPortForwardingSessionToRemoteHost",
+        request = {"Target": INSTANCE, "DocumentName": "AWS-StartPortForwardingSessionToRemoteHost",
             "Reason": "Sova personal b0be270e62 " + kind,
             "Parameters": {"host": [remote], "portNumber": [str(port)], "localPortNumber": [str(ports[kind])]}}
         f = args.artifacts / (kind + "-request.json")

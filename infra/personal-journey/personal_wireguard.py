@@ -25,6 +25,8 @@ from import_target_images import VM, guest, identity
 from prepare_canary import artifact
 
 
+from personal_source import INSTANCE
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("mode", choices=("prepare", "review", "apply", "observe", "complete-proxy"))
@@ -46,7 +48,7 @@ def main():
     if caller["Account"] != "265233844540":
         raise ValueError("Never use another AWS account")
     ec2, ssm, s3 = (session.client(n, config=cfg) for n in ("ec2", "ssm", "s3"))
-    instance = ec2.describe_instances(InstanceIds=["i-04946f0e0c0548c3b"])["Reservations"][0]["Instances"][0]
+    instance = ec2.describe_instances(InstanceIds=[INSTANCE])["Reservations"][0]["Instances"][0]
     if ({x["Key"]: x["Value"] for x in instance["Tags"]}.get("RunId") != inputs["run_id"]
             or instance["State"]["Name"] != "running" or len(instance["SecurityGroups"]) != 1):
         raise ValueError("Wrong or changed dedicated source")
