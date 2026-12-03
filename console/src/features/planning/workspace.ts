@@ -16,6 +16,7 @@ type Status = "ASSUMPTIONS_MET" | "NEEDS_EVIDENCE" | "INCOMPATIBLE";
 type Fact = { subject: string; code: string };
 type Resource = {
   id: string;
+  kind: string;
   offer_id: string;
   backend: string;
   environment: string;
@@ -28,8 +29,9 @@ type Dependency = {
   to: string;
   support: string;
   cross_environment: boolean;
+  path_binding: string;
 };
-type Candidate = {
+export type Candidate = {
   id: string;
   status: Status;
   cost: { total_minor: [number, number] | null };
@@ -128,6 +130,7 @@ function validCandidate(value: unknown) {
     !value.resources.every((row) =>
       fields(row, [
         "id",
+        "kind",
         "offer_id",
         "backend",
         "environment",
@@ -138,13 +141,25 @@ function validCandidate(value: unknown) {
     !Array.isArray(value.dependencies) ||
     !value.dependencies.every(
       (row) =>
-        fields(row, ["id", "from", "to", "support"]) &&
-        typeof row.cross_environment === "boolean",
+        fields(row, ["id", "from", "to", "support", "path_binding"]) &&
+        typeof row.cross_environment === "boolean" &&
+        ["supported", "unsupported", "unknown"].includes(String(row.support)) &&
+        ["matched", "stale", "missing"].includes(String(row.path_binding)),
     ) ||
     ![value.unknown, value.incompatible].every(
       (rows) =>
         Array.isArray(rows) &&
         rows.every((row) => fields(row, ["subject", "code"])),
+    )
+  )
+    return false;
+  const resources = new Set(value.resources.map((row) => row.id));
+  const paths = new Set(value.dependencies.map((row) => row.id));
+  if (
+    resources.size !== value.resources.length ||
+    paths.size !== value.dependencies.length ||
+    !value.dependencies.every(
+      (row) => resources.has(row.from) && resources.has(row.to),
     )
   )
     return false;

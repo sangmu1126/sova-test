@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import { ArrowRight, FileUp } from "lucide-react";
+import { PlacementMap } from "./PlacementMap";
 import {
   MAX_WORKSPACE_BYTES,
   parseWorkspace,
@@ -452,6 +453,11 @@ export function PlacementWorkspace() {
                 </ul>
               </div>
             )}
+            <PlacementMap
+              key={`${generation}:${candidate.id}`}
+              identity={`${generation}:${candidate.id}`}
+              candidate={candidate}
+            />
             <div className="planning-detail-grid">
               <div>
                 <h3>구성 요소와 목적지</h3>

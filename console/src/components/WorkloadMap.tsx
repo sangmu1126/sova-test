@@ -115,12 +115,14 @@ export function WorkloadMap({
   onSelect,
   connected,
   identity,
+  view = "observed",
 }: {
   topology: Topology;
   selected: string[];
   onSelect: (id: string) => void;
   connected: boolean;
   identity: string;
+  view?: "observed" | "planned";
 }) {
   // Controlled nodes are rebuilt from observations. Preserve React Flow's
   // measured dimensions, otherwise each poll hides the nodes again.
@@ -146,6 +148,7 @@ export function WorkloadMap({
     });
   }
   const positions = useMemo(() => layout(topology), [topology]);
+  const planned = view === "planned";
   const nodes: WorkNode[] = topology.nodes.map((n) => ({
     id: n.key,
     type: "workload",
@@ -153,7 +156,7 @@ export function WorkloadMap({
     data: { ...n, selected: selected.includes(n.key) },
     selected: selected.includes(n.key),
     measured: measurements[`${identity}:${n.key}`],
-    ariaLabel: `${n.label}, ${healthLabels[n.health]}`,
+    ariaLabel: `${n.label}, ${planned ? "예상 배치" : healthLabels[n.health]}`,
   }));
   const edges: WorkEdge[] = topology.edges.map((e) => ({
     id: e.id,
@@ -164,7 +167,7 @@ export function WorkloadMap({
   }));
   return (
     <div
-      className={`workload-map ${connected ? "" : "disconnected"}`}
+      className={`workload-map ${planned ? "planned-map" : connected ? "" : "disconnected"}`}
       data-testid="workload-map"
     >
       <ReactFlow
@@ -195,28 +198,45 @@ export function WorkloadMap({
           <span>확인된 자원만 지도에 표시합니다.</span>
         </div>
       )}
-      <div className="map-legend">
-        <span>
-          <i className="green" />
-          확인
-        </span>
-        <span>
-          <i className="amber" />
-          영향
-        </span>
-        <span>
-          <i className="red" />
-          문제
-        </span>
-        <span>
-          <i className="isolated-dot" />
-          격리 확인
-        </span>
-        <span>
-          <i className="muted-dot" />
-          미확인
-        </span>
-      </div>
+      {planned ? (
+        <div className="map-legend">
+          <span>
+            <i className="blue-dot" />
+            경로 가정 충족
+          </span>
+          <span>
+            <i className="amber" />
+            경로 조건 위반
+          </span>
+          <span>
+            <i className="muted-dot" />
+            경로 미확인
+          </span>
+        </div>
+      ) : (
+        <div className="map-legend">
+          <span>
+            <i className="green" />
+            확인
+          </span>
+          <span>
+            <i className="amber" />
+            영향
+          </span>
+          <span>
+            <i className="red" />
+            문제
+          </span>
+          <span>
+            <i className="isolated-dot" />
+            격리 확인
+          </span>
+          <span>
+            <i className="muted-dot" />
+            미확인
+          </span>
+        </div>
+      )}
     </div>
   );
 }
