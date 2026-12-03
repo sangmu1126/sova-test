@@ -1,0 +1,169 @@
+{
+  "version": 1,
+  "application": "order-and-summary",
+  "currency": "USD",
+  "horizon_months": 12,
+  "cost_basis": "Synthetic ranges for a single agreed 12-month usage assumption. These figures are not provider prices.",
+  "resources": [
+    {"id": "edge","kind": "edge","allowed_locations": {"runtime": ["KR"]},"requirements": {"tls-routing": "destination"}},
+    {"id": "api","kind": "service","allowed_locations": {"runtime": ["KR"]},"requirements": {"oci-runtime": "destination","request-idempotency": "migration"}},
+    {"id": "worker","kind": "worker","allowed_locations": {"runtime": ["KR"]},"requirements": {"drain-inflight": "migration"}},
+    {"id": "database","kind": "database","allowed_locations": {"primary": ["KR"],"backup": ["KR"]},"requirements": {"single-writer": "migration","restore-drill": "migration","audit-readback": "governance"}},
+    {"id": "objects","kind": "storage","allowed_locations": {"primary": ["KR"],"backup": ["KR"]},"requirements": {"object-policy-denial": "governance","object-versions": "destination"}},
+    {"id": "identity","kind": "identity","allowed_locations": {"primary": ["KR"],"logs": ["KR"]},"requirements": {"federation": "destination","principal-boundary": "governance"}},
+    {"id": "secrets","kind": "secret","allowed_locations": {"keys": ["KR"],"backup": ["KR"]},"requirements": {"secret-rotation": "destination","key-protection": "governance"}},
+    {"id": "ai","kind": "ai","allowed_locations": {"processing": ["KR"],"retention": ["KR"]},"requirements": {"text-summary": "ai_residency","retention-boundary": "ai_residency"}},
+    {"id": "telemetry","kind": "observability","allowed_locations": {"logs": ["KR"],"retention": ["KR"]},"requirements": {"otel-ingestion": "cost_observability","log-redaction": "governance"}},
+    {"id": "sandbox","kind": "service","allowed_locations": {"runtime": ["KR"],"artifacts": ["KR"]},"requirements": {"isolated-patch-run": "sandbox","restricted-egress": "sandbox"}}
+  ],
+  "relations": [
+    {"id": "edge-api","from": "edge","to": "api","kind": "calls","required": true,"allowed_locations": ["KR"],"requirements": {"authenticated-tls": "governance"}},
+    {"id": "api-db","from": "api","to": "database","kind": "writes","required": true,"allowed_locations": ["KR"],"requirements": {"authenticated-tls": "governance"}},
+    {"id": "worker-db","from": "worker","to": "database","kind": "writes","required": true,"allowed_locations": ["KR"],"requirements": {"authenticated-tls": "governance"}},
+    {"id": "api-objects","from": "api","to": "objects","kind": "writes","required": true,"allowed_locations": ["KR"],"requirements": {"authenticated-tls": "governance"}},
+    {"id": "api-identity","from": "api","to": "identity","kind": "uses","required": true,"allowed_locations": ["KR"],"requirements": {"authenticated-tls": "governance"}},
+    {"id": "api-secret","from": "api","to": "secrets","kind": "uses","required": true,"allowed_locations": ["KR"],"requirements": {"authenticated-tls": "governance"}},
+    {"id": "api-ai","from": "api","to": "ai","kind": "calls","required": true,"allowed_locations": ["KR"],"requirements": {"authenticated-tls": "governance"}},
+    {"id": "api-otel","from": "api","to": "telemetry","kind": "calls","required": true,"allowed_locations": ["KR"],"requirements": {"authenticated-tls": "governance"}},
+    {"id": "sandbox-otel","from": "sandbox","to": "telemetry","kind": "calls","required": true,"allowed_locations": ["KR"],"requirements": {"authenticated-tls": "governance"}},
+    {"id": "worker-ai-optional","from": "worker","to": "ai","kind": "calls","required": false,"allowed_locations": ["KR"],"requirements": {"authenticated-tls": "governance"}}
+  ],
+  "offers": [
+    {"id": "aws-edge","environment": "aws-kr-scenario","provider": "aws","kind": "edge","backend": "edge-proxy","locations": {"runtime": ["KR"]},"features": {"tls-routing": "supported"}},
+    {"id": "aws-api","environment": "aws-kr-scenario","provider": "aws","kind": "service","backend": "ecs","locations": {"runtime": ["KR"]},"features": {"oci-runtime": "supported","request-idempotency": "supported"}},
+    {"id": "aws-worker","environment": "aws-kr-scenario","provider": "aws","kind": "worker","backend": "ecs-worker","locations": {"runtime": ["KR"]},"features": {"drain-inflight": "supported"}},
+    {"id": "aws-database","environment": "aws-kr-scenario","provider": "aws","kind": "database","backend": "rds-postgresql","locations": {"primary": ["KR"],"backup": ["KR"]},"features": {"single-writer": "supported","restore-drill": "supported","audit-readback": "supported"}},
+    {"id": "aws-objects","environment": "aws-kr-scenario","provider": "aws","kind": "storage","backend": "s3","locations": {"primary": ["KR"],"backup": ["KR"]},"features": {"object-policy-denial": "supported","object-versions": "supported"}},
+    {"id": "aws-identity","environment": "aws-kr-scenario","provider": "aws","kind": "identity","backend": "oidc","locations": {"primary": ["KR"],"logs": ["KR"]},"features": {"federation": "supported","principal-boundary": "supported"}},
+    {"id": "aws-secrets","environment": "aws-kr-scenario","provider": "aws","kind": "secret","backend": "secrets-manager","locations": {"keys": ["KR"],"backup": ["KR"]},"features": {"secret-rotation": "supported","key-protection": "supported"}},
+    {"id": "aws-ai","environment": "aws-kr-scenario","provider": "aws","kind": "ai","backend": "bedrock-summary","locations": {"processing": ["KR"],"retention": ["KR"]},"features": {"text-summary": "supported","retention-boundary": "supported"}},
+    {"id": "aws-telemetry","environment": "aws-kr-scenario","provider": "aws","kind": "observability","backend": "otel-gateway","locations": {"logs": ["KR"],"retention": ["KR"]},"features": {"otel-ingestion": "supported","log-redaction": "supported"}},
+    {"id": "aws-sandbox","environment": "aws-kr-scenario","provider": "aws","kind": "service","backend": "harbor-runner","locations": {"runtime": ["KR"],"artifacts": ["KR"]},"features": {"isolated-patch-run": "supported","restricted-egress": "supported"}},
+    {"id": "gcp-edge","environment": "gcp-kr-scenario","provider": "gcp","kind": "edge","backend": "edge-proxy","locations": {"runtime": ["KR"]},"features": {"tls-routing": "supported"}},
+    {"id": "gcp-api","environment": "gcp-kr-scenario","provider": "gcp","kind": "service","backend": "gke","locations": {"runtime": ["KR"]},"features": {"oci-runtime": "supported","request-idempotency": "supported"}},
+    {"id": "gcp-worker","environment": "gcp-kr-scenario","provider": "gcp","kind": "worker","backend": "gke-worker","locations": {"runtime": ["KR"]},"features": {"drain-inflight": "supported"}},
+    {"id": "gcp-database","environment": "gcp-kr-scenario","provider": "gcp","kind": "database","backend": "cloud-sql-postgresql","locations": {"primary": ["KR"],"backup": ["KR"]},"features": {"single-writer": "supported","restore-drill": "supported","audit-readback": "supported"}},
+    {"id": "gcp-objects","environment": "gcp-kr-scenario","provider": "gcp","kind": "storage","backend": "cloud-storage","locations": {"primary": ["KR"],"backup": ["KR"]},"features": {"object-policy-denial": "supported","object-versions": "supported"}},
+    {"id": "gcp-identity","environment": "gcp-kr-scenario","provider": "gcp","kind": "identity","backend": "oidc","locations": {"primary": ["KR"],"logs": ["KR"]},"features": {"federation": "supported","principal-boundary": "supported"}},
+    {"id": "gcp-secrets","environment": "gcp-kr-scenario","provider": "gcp","kind": "secret","backend": "secret-manager","locations": {"keys": ["KR"],"backup": ["KR"]},"features": {"secret-rotation": "supported","key-protection": "supported"}},
+    {"id": "gcp-ai","environment": "gcp-kr-scenario","provider": "gcp","kind": "ai","backend": "vertex-summary","locations": {"processing": ["KR"],"retention": ["KR"]},"features": {"text-summary": "supported","retention-boundary": "supported"}},
+    {"id": "gcp-telemetry","environment": "gcp-kr-scenario","provider": "gcp","kind": "observability","backend": "otel-gateway","locations": {"logs": ["KR"],"retention": ["KR"]},"features": {"otel-ingestion": "supported","log-redaction": "supported"}},
+    {"id": "gcp-sandbox","environment": "gcp-kr-scenario","provider": "gcp","kind": "service","backend": "harbor-runner","locations": {"runtime": ["KR"],"artifacts": ["KR"]},"features": {"isolated-patch-run": "supported","restricted-egress": "supported"}},
+    {"id": "on_prem-edge","environment": "on_prem-kr-scenario","provider": "on_prem","kind": "edge","backend": "envoy","locations": {"runtime": ["KR"]},"features": {"tls-routing": "supported"}},
+    {"id": "on_prem-api","environment": "on_prem-kr-scenario","provider": "on_prem","kind": "service","backend": "linux-vm-oci","locations": {"runtime": ["KR"]},"features": {"oci-runtime": "supported","request-idempotency": "supported"}},
+    {"id": "on_prem-worker","environment": "on_prem-kr-scenario","provider": "on_prem","kind": "worker","backend": "linux-vm-oci-worker","locations": {"runtime": ["KR"]},"features": {"drain-inflight": "supported"}},
+    {"id": "on_prem-database","environment": "on_prem-kr-scenario","provider": "on_prem","kind": "database","backend": "postgresql","locations": {"primary": ["KR"],"backup": ["KR"]},"features": {"single-writer": "supported","restore-drill": "supported","audit-readback": "supported"}},
+    {"id": "on_prem-objects","environment": "on_prem-kr-scenario","provider": "on_prem","kind": "storage","backend": "s3-compatible","locations": {"primary": ["KR"],"backup": ["KR"]},"features": {"object-policy-denial": "supported","object-versions": "supported"}},
+    {"id": "on_prem-identity","environment": "on_prem-kr-scenario","provider": "on_prem","kind": "identity","backend": "oidc","locations": {"primary": ["KR"],"logs": ["KR"]},"features": {"federation": "supported","principal-boundary": "supported"}},
+    {"id": "on_prem-secrets","environment": "on_prem-kr-scenario","provider": "on_prem","kind": "secret","backend": "openbao","locations": {"keys": ["KR"],"backup": ["KR"]},"features": {"secret-rotation": "supported","key-protection": "supported"}},
+    {"id": "on_prem-ai","environment": "on_prem-kr-scenario","provider": "on_prem","kind": "ai","backend": "local-summary","locations": {"processing": ["KR"],"retention": null},"features": {"text-summary": "supported","retention-boundary": "unknown"}},
+    {"id": "on_prem-telemetry","environment": "on_prem-kr-scenario","provider": "on_prem","kind": "observability","backend": "otel-gateway","locations": {"logs": ["KR"],"retention": ["KR"]},"features": {"otel-ingestion": "supported","log-redaction": "supported"}},
+    {"id": "on_prem-sandbox","environment": "on_prem-kr-scenario","provider": "on_prem","kind": "service","backend": "harbor-runner","locations": {"runtime": ["KR"],"artifacts": ["KR"]},"features": {"isolated-patch-run": "supported","restricted-egress": "supported"}},
+    {"id": "gcp-ai-jp","environment": "gcp-jp-scenario","provider": "gcp","kind": "ai","backend": "vertex-summary","locations": {"processing": ["JP"],"retention": ["JP"]},"features": {"text-summary": "supported","retention-boundary": "supported"}}
+  ],
+  "source": {"edge": "aws-edge","api": "aws-api","worker": "aws-worker","database": "aws-database","objects": "aws-objects","identity": "aws-identity","secrets": "aws-secrets","ai": "aws-ai","telemetry": "aws-telemetry","sandbox": "aws-sandbox"},
+  "candidates": [
+    {
+      "id": "aws-baseline",
+      "placement": {"edge": "aws-edge","api": "aws-api","worker": "aws-worker","database": "aws-database","objects": "aws-objects","identity": "aws-identity","secrets": "aws-secrets","ai": "aws-ai","telemetry": "aws-telemetry","sandbox": "aws-sandbox"},
+      "paths": {
+        "edge-api": {"support": "supported","locations": ["KR"],"from_offer": "aws-edge","to_offer": "aws-api","features": {"authenticated-tls": "supported"}},
+        "api-db": {"support": "supported","locations": ["KR"],"from_offer": "aws-api","to_offer": "aws-database","features": {"authenticated-tls": "supported"}},
+        "worker-db": {"support": "supported","locations": ["KR"],"from_offer": "aws-worker","to_offer": "aws-database","features": {"authenticated-tls": "supported"}},
+        "api-objects": {"support": "supported","locations": ["KR"],"from_offer": "aws-api","to_offer": "aws-objects","features": {"authenticated-tls": "supported"}},
+        "api-identity": {"support": "supported","locations": ["KR"],"from_offer": "aws-api","to_offer": "aws-identity","features": {"authenticated-tls": "supported"}},
+        "api-secret": {"support": "supported","locations": ["KR"],"from_offer": "aws-api","to_offer": "aws-secrets","features": {"authenticated-tls": "supported"}},
+        "api-ai": {"support": "supported","locations": ["KR"],"from_offer": "aws-api","to_offer": "aws-ai","features": {"authenticated-tls": "supported"}},
+        "api-otel": {"support": "supported","locations": ["KR"],"from_offer": "aws-api","to_offer": "aws-telemetry","features": {"authenticated-tls": "supported"}},
+        "sandbox-otel": {"support": "supported","locations": ["KR"],"from_offer": "aws-sandbox","to_offer": "aws-telemetry","features": {"authenticated-tls": "supported"}},
+        "worker-ai-optional": {"support": "unknown","locations": null,"from_offer": "aws-worker","to_offer": "aws-ai","features": {"authenticated-tls": "unknown"}}
+      },
+      "cost": {"compute": [48000,50000],"data": [33000,35000],"network": [7500,8500],"security": [4000,5000],"ai": [10000,11000],"observability": [6000,8000],"operations": [38000,45000],"transition": [0,0]}
+    },
+    {
+      "id": "gcp-managed",
+      "placement": {"edge": "gcp-edge","api": "gcp-api","worker": "gcp-worker","database": "gcp-database","objects": "gcp-objects","identity": "gcp-identity","secrets": "gcp-secrets","ai": "gcp-ai","telemetry": "gcp-telemetry","sandbox": "gcp-sandbox"},
+      "paths": {
+        "edge-api": {"support": "supported","locations": ["KR"],"from_offer": "gcp-edge","to_offer": "gcp-api","features": {"authenticated-tls": "supported"}},
+        "api-db": {"support": "supported","locations": ["KR"],"from_offer": "gcp-api","to_offer": "gcp-database","features": {"authenticated-tls": "supported"}},
+        "worker-db": {"support": "supported","locations": ["KR"],"from_offer": "gcp-worker","to_offer": "gcp-database","features": {"authenticated-tls": "supported"}},
+        "api-objects": {"support": "supported","locations": ["KR"],"from_offer": "gcp-api","to_offer": "gcp-objects","features": {"authenticated-tls": "supported"}},
+        "api-identity": {"support": "supported","locations": ["KR"],"from_offer": "gcp-api","to_offer": "gcp-identity","features": {"authenticated-tls": "supported"}},
+        "api-secret": {"support": "supported","locations": ["KR"],"from_offer": "gcp-api","to_offer": "gcp-secrets","features": {"authenticated-tls": "supported"}},
+        "api-ai": {"support": "supported","locations": ["KR"],"from_offer": "gcp-api","to_offer": "gcp-ai","features": {"authenticated-tls": "supported"}},
+        "api-otel": {"support": "supported","locations": ["KR"],"from_offer": "gcp-api","to_offer": "gcp-telemetry","features": {"authenticated-tls": "supported"}},
+        "sandbox-otel": {"support": "supported","locations": ["KR"],"from_offer": "gcp-sandbox","to_offer": "gcp-telemetry","features": {"authenticated-tls": "supported"}},
+        "worker-ai-optional": {"support": "unknown","locations": null,"from_offer": "gcp-worker","to_offer": "gcp-ai","features": {"authenticated-tls": "unknown"}}
+      },
+      "cost": {"compute": [26000,30000],"data": [28000,31000],"network": [3500,5000],"security": [3000,4000],"ai": [9000,10000],"observability": [4000,5500],"operations": [22000,27000],"transition": [6000,9000]}
+    },
+    {
+      "id": "hybrid-aws-gcp",
+      "placement": {"edge": "aws-edge","api": "aws-api","worker": "aws-worker","database": "aws-database","objects": "aws-objects","identity": "aws-identity","secrets": "aws-secrets","ai": "gcp-ai","telemetry": "gcp-telemetry","sandbox": "aws-sandbox"},
+      "paths": {
+        "edge-api": {"support": "supported","locations": ["KR"],"from_offer": "aws-edge","to_offer": "aws-api","features": {"authenticated-tls": "supported"}},
+        "api-db": {"support": "supported","locations": ["KR"],"from_offer": "aws-api","to_offer": "aws-database","features": {"authenticated-tls": "supported"}},
+        "worker-db": {"support": "supported","locations": ["KR"],"from_offer": "aws-worker","to_offer": "aws-database","features": {"authenticated-tls": "supported"}},
+        "api-objects": {"support": "supported","locations": ["KR"],"from_offer": "aws-api","to_offer": "aws-objects","features": {"authenticated-tls": "supported"}},
+        "api-identity": {"support": "supported","locations": ["KR"],"from_offer": "aws-api","to_offer": "aws-identity","features": {"authenticated-tls": "supported"}},
+        "api-secret": {"support": "supported","locations": ["KR"],"from_offer": "aws-api","to_offer": "aws-secrets","features": {"authenticated-tls": "supported"}},
+        "api-ai": {"support": "supported","locations": ["KR"],"from_offer": "aws-api","to_offer": "gcp-ai","features": {"authenticated-tls": "supported"}},
+        "api-otel": {"support": "supported","locations": ["KR"],"from_offer": "aws-api","to_offer": "gcp-telemetry","features": {"authenticated-tls": "supported"}},
+        "sandbox-otel": {"support": "supported","locations": ["KR"],"from_offer": "aws-sandbox","to_offer": "gcp-telemetry","features": {"authenticated-tls": "supported"}},
+        "worker-ai-optional": {"support": "unknown","locations": null,"from_offer": "aws-worker","to_offer": "gcp-ai","features": {"authenticated-tls": "unknown"}}
+      },
+      "cost": {"compute": [40000,45000],"data": [29000,31000],"network": [9000,11000],"security": [3500,4500],"ai": [8000,10000],"observability": [4000,6000],"operations": [29000,32000],"transition": [3000,5000]}
+    },
+    {
+      "id": "onprem",
+      "placement": {"edge": "on_prem-edge","api": "on_prem-api","worker": "on_prem-worker","database": "on_prem-database","objects": "on_prem-objects","identity": "on_prem-identity","secrets": "on_prem-secrets","ai": "on_prem-ai","telemetry": "on_prem-telemetry","sandbox": "on_prem-sandbox"},
+      "paths": {
+        "edge-api": {"support": "supported","locations": ["KR"],"from_offer": "on_prem-edge","to_offer": "on_prem-api","features": {"authenticated-tls": "supported"}},
+        "api-db": {"support": "supported","locations": ["KR"],"from_offer": "on_prem-api","to_offer": "on_prem-database","features": {"authenticated-tls": "supported"}},
+        "worker-db": {"support": "supported","locations": ["KR"],"from_offer": "on_prem-worker","to_offer": "on_prem-database","features": {"authenticated-tls": "supported"}},
+        "api-objects": {"support": "supported","locations": ["KR"],"from_offer": "on_prem-api","to_offer": "on_prem-objects","features": {"authenticated-tls": "supported"}},
+        "api-identity": {"support": "supported","locations": ["KR"],"from_offer": "on_prem-api","to_offer": "on_prem-identity","features": {"authenticated-tls": "supported"}},
+        "api-secret": {"support": "supported","locations": ["KR"],"from_offer": "on_prem-api","to_offer": "on_prem-secrets","features": {"authenticated-tls": "supported"}},
+        "api-ai": {"support": "supported","locations": ["KR"],"from_offer": "on_prem-api","to_offer": "on_prem-ai","features": {"authenticated-tls": "supported"}},
+        "api-otel": {"support": "supported","locations": ["KR"],"from_offer": "on_prem-api","to_offer": "on_prem-telemetry","features": {"authenticated-tls": "supported"}},
+        "sandbox-otel": {"support": "supported","locations": ["KR"],"from_offer": "on_prem-sandbox","to_offer": "on_prem-telemetry","features": {"authenticated-tls": "supported"}},
+        "worker-ai-optional": {"support": "unknown","locations": null,"from_offer": "on_prem-worker","to_offer": "on_prem-ai","features": {"authenticated-tls": "unknown"}}
+      },
+      "cost": {"compute": [16000,19000],"data": [12000,16000],"network": [4000,7000],"security": [3500,4500],"ai": [8500,14000],"observability": [4000,6000],"operations": null,"transition": [7000,10000]}
+    },
+    {
+      "id": "hybrid-unverified-link",
+      "placement": {"edge": "gcp-edge","api": "gcp-api","worker": "gcp-worker","database": "on_prem-database","objects": "gcp-objects","identity": "gcp-identity","secrets": "gcp-secrets","ai": "gcp-ai","telemetry": "gcp-telemetry","sandbox": "gcp-sandbox"},
+      "paths": {
+        "edge-api": {"support": "supported","locations": ["KR"],"from_offer": "gcp-edge","to_offer": "gcp-api","features": {"authenticated-tls": "supported"}},
+        "api-db": {"support": "unknown","locations": null,"from_offer": "gcp-api","to_offer": "on_prem-database","features": {"authenticated-tls": "unknown"}},
+        "worker-db": {"support": "supported","locations": ["KR"],"from_offer": "gcp-worker","to_offer": "on_prem-database","features": {"authenticated-tls": "supported"}},
+        "api-objects": {"support": "supported","locations": ["KR"],"from_offer": "gcp-api","to_offer": "gcp-objects","features": {"authenticated-tls": "supported"}},
+        "api-identity": {"support": "supported","locations": ["KR"],"from_offer": "gcp-api","to_offer": "gcp-identity","features": {"authenticated-tls": "supported"}},
+        "api-secret": {"support": "supported","locations": ["KR"],"from_offer": "gcp-api","to_offer": "gcp-secrets","features": {"authenticated-tls": "supported"}},
+        "api-ai": {"support": "supported","locations": ["KR"],"from_offer": "gcp-api","to_offer": "gcp-ai","features": {"authenticated-tls": "supported"}},
+        "api-otel": {"support": "supported","locations": ["KR"],"from_offer": "gcp-api","to_offer": "gcp-telemetry","features": {"authenticated-tls": "supported"}},
+        "sandbox-otel": {"support": "supported","locations": ["KR"],"from_offer": "gcp-sandbox","to_offer": "gcp-telemetry","features": {"authenticated-tls": "supported"}},
+        "worker-ai-optional": {"support": "unknown","locations": null,"from_offer": "gcp-worker","to_offer": "gcp-ai","features": {"authenticated-tls": "unknown"}}
+      },
+      "cost": {"compute": [25000,30000],"data": [24000,30000],"network": [7000,11000],"security": [3500,4500],"ai": [9000,10000],"observability": [4000,5500],"operations": [30000,45000],"transition": [8500,12000]}
+    },
+    {
+      "id": "low-cost-ai-outside-policy",
+      "placement": {"edge": "gcp-edge","api": "gcp-api","worker": "gcp-worker","database": "gcp-database","objects": "gcp-objects","identity": "gcp-identity","secrets": "gcp-secrets","ai": "gcp-ai-jp","telemetry": "gcp-telemetry","sandbox": "gcp-sandbox"},
+      "paths": {
+        "edge-api": {"support": "supported","locations": ["KR"],"from_offer": "gcp-edge","to_offer": "gcp-api","features": {"authenticated-tls": "supported"}},
+        "api-db": {"support": "supported","locations": ["KR"],"from_offer": "gcp-api","to_offer": "gcp-database","features": {"authenticated-tls": "supported"}},
+        "worker-db": {"support": "supported","locations": ["KR"],"from_offer": "gcp-worker","to_offer": "gcp-database","features": {"authenticated-tls": "supported"}},
+        "api-objects": {"support": "supported","locations": ["KR"],"from_offer": "gcp-api","to_offer": "gcp-objects","features": {"authenticated-tls": "supported"}},
+        "api-identity": {"support": "supported","locations": ["KR"],"from_offer": "gcp-api","to_offer": "gcp-identity","features": {"authenticated-tls": "supported"}},
+        "api-secret": {"support": "supported","locations": ["KR"],"from_offer": "gcp-api","to_offer": "gcp-secrets","features": {"authenticated-tls": "supported"}},
+        "api-ai": {"support": "supported","locations": ["KR","JP"],"from_offer": "gcp-api","to_offer": "gcp-ai-jp","features": {"authenticated-tls": "supported"}},
+        "api-otel": {"support": "supported","locations": ["KR"],"from_offer": "gcp-api","to_offer": "gcp-telemetry","features": {"authenticated-tls": "supported"}},
+        "sandbox-otel": {"support": "supported","locations": ["KR"],"from_offer": "gcp-sandbox","to_offer": "gcp-telemetry","features": {"authenticated-tls": "supported"}},
+        "worker-ai-optional": {"support": "unknown","locations": null,"from_offer": "gcp-worker","to_offer": "gcp-ai-jp","features": {"authenticated-tls": "unknown"}}
+      },
+      "cost": {"compute": [20000,23000],"data": [20000,24500],"network": [4000,5000],"security": [2500,3500],"ai": [4500,6000],"observability": [3000,5000],"operations": [14000,18000],"transition": [4000,6000]}
+    }
+  ]
+}

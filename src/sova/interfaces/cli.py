@@ -53,6 +53,11 @@ def main(argv=None):
     rehearsal.add_argument("plan", help="File with the plan's exact canonical text")
     rehearsal.add_argument("--expect-digest", required=True)
     rehearsal.add_argument("--scenario", choices=SCENARIOS, default="success")
+    forecast = commands.add_parser(
+        "platform-forecast",
+        help="Compare expected resource placements and dependency paths from a local scenario",
+    )
+    forecast.add_argument("scenario")
     commands.add_parser("dependency-example", help="Print a synthetic shared-write snapshot; coverage stays unverified")
     boundary = commands.add_parser("boundary-analyze", help="Analyze an unsigned local dependency snapshot; never registers or authorizes a unit")
     boundary.add_argument("contract")
@@ -103,6 +108,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         now = datetime.now(timezone.utc)
+        if args.command == "platform-forecast":
+            from sova.application.platform_forecast import MAX_FORECAST_BYTES, forecast_platform
+
+            result = forecast_platform(read_document(args.scenario, limit=MAX_FORECAST_BYTES))
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
         if args.command in ("plan-explain", "plan-rehearse"):
             from sova.application.plan_explanation import (
                 MAX_PLAN_BYTES,

@@ -1,0 +1,118 @@
+"""Placement assumptions can narrow a review without granting authority."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from sova.application.platform_forecast import forecast_platform
+from sova.domain.contracts import ContractError
+from sova.interfaces.cli import main
+
+
+EXAMPLE = (
+    Path(__file__).resolve().parents[2]
+    / "examples/platform/order-summary-forecast.json"
+)
+
+
+@pytest.fixture
+def scenario():
+    return json.loads(EXAMPLE.read_text())
+
+
+def by_id(rows):
+    return {row["id"]: row for row in rows}
+
+
+def test_cli_compares_cost_only_for_compatible_placements(capsys):
+    assert main(["platform-forecast", str(EXAMPLE)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    candidates = by_id(report["candidates"])
+    cheap = candidates["low-cost-ai-outside-policy"]
+    assert (
+        cheap["cost"]["total_minor"][1]
+        < candidates["gcp-managed"]["cost"]["total_minor"][0]
+    )
+    assert cheap["status"] == "INCOMPATIBLE"
+    assert {"location:processing", "location:retention", "path-locations"} <= {
+        c["code"] for c in cheap["incompatible"]
+    }
+    assert report["cost_comparison"]["lowest"] == "gcp-managed"
+    assert cheap["id"] not in report["cost_comparison"]["eligible"]
+    assert report["live_verified"] is report["authorizes_execution"] is False
+    assert len(report["verification_requirements"]) == 6
+
+
+def test_hybrid_uses_explicit_cross_environment_path_and_preserves_source_dependencies(
+    scenario,
+):
+    candidates = by_id(forecast_platform(scenario)["candidates"])
+    hybrid = candidates["hybrid-aws-gcp"]
+    assert "database" in hybrid["resources_retained_in_source_environment"]
+    assert by_id(hybrid["dependencies"])["api-ai"]["cross_environment"]
+    assert hybrid["status"] == "ASSUMPTIONS_MET"
+    assert all(state == "ASSUMPTIONS_MET" for state in hybrid["areas"].values())
+
+    unknown = candidates["hybrid-unverified-link"]
+    assert unknown["status"] == "NEEDS_EVIDENCE"
+    assert any(
+        row["subject"] == "api-db" and row["code"] == "dependency-path"
+        for row in unknown["unknown"]
+    )
+
+
+def test_backup_location_cannot_be_inferred_from_primary(scenario):
+    del by_id(scenario["offers"])["gcp-database"]["locations"]["backup"]
+    candidate = by_id(forecast_platform(scenario)["candidates"])["gcp-managed"]
+    assert candidate["status"] == "NEEDS_EVIDENCE"
+    assert any(
+        row["subject"] == "database" and row["code"] == "location:backup"
+        for row in candidate["unknown"]
+    )
+
+
+def test_switching_an_offering_invalidates_old_path_assumptions(scenario):
+    hybrid = by_id(scenario["candidates"])["hybrid-aws-gcp"]
+    hybrid["placement"]["database"] = "gcp-database"
+    report = by_id(forecast_platform(scenario)["candidates"])[hybrid["id"]]
+    assert report["status"] == "NEEDS_EVIDENCE"
+    assert by_id(report["dependencies"])["api-db"]["path_binding"] == "stale"
+    assert {"authenticated-tls", "path-locations", "dependency-path"} <= {
+        c["code"] for c in report["unknown"] if c["subject"] == "api-db"
+    }
+
+
+def test_a_missing_budget_is_not_zero_and_prevents_ranking(scenario):
+    by_id(scenario["candidates"])["gcp-managed"]["cost"]["operations"] = None
+    report = forecast_platform(scenario)
+    candidate = by_id(report["candidates"])["gcp-managed"]
+    assert candidate["cost"]["total_minor"] is None
+    assert candidate["status"] == "ASSUMPTIONS_MET"
+    assert report["cost_comparison"]["status"] == "COST_INPUT_MISSING"
+    assert report["cost_comparison"]["lowest"] is None
+
+
+def test_overlapping_cost_ranges_do_not_have_a_unique_winner(scenario):
+    by_id(scenario["candidates"])["gcp-managed"]["cost"]["compute"] = [26000, 44000]
+    comparison = forecast_platform(scenario)["cost_comparison"]
+    assert comparison["status"] == "RANGES_OVERLAP"
+    assert comparison["lowest"] is None
+
+
+def test_omitted_required_resource_or_duplicate_dependency_is_refused(scenario):
+    candidate = by_id(scenario["candidates"])["gcp-managed"]
+    omitted = candidate["placement"].pop("secrets")
+    with pytest.raises(ContractError, match="exactly one placement"):
+        forecast_platform(scenario)
+    candidate["placement"]["secrets"] = omitted
+    scenario["relations"].append(dict(scenario["relations"][0], id="duplicate"))
+    with pytest.raises(ContractError, match="duplicate forecast dependency"):
+        forecast_platform(scenario)
+
+
+def test_omitted_area_is_reported_as_not_modeled(scenario):
+    del by_id(scenario["resources"])["sandbox"]["requirements"]["isolated-patch-run"]
+    del by_id(scenario["resources"])["sandbox"]["requirements"]["restricted-egress"]
+    candidate = by_id(forecast_platform(scenario)["candidates"])["gcp-managed"]
+    assert candidate["areas"]["sandbox"] == "NOT_MODELED"
