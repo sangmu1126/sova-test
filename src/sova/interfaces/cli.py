@@ -128,6 +128,12 @@ def main(argv=None):
     capacity.add_argument("scenario")
     capacity.add_argument("assumptions")
     capacity.add_argument("--expect-digest", required=True)
+    replication = commands.add_parser(
+        "platform-replication-budget", help="Estimate CDC catch-up and bounded write pause from a fixed local placement",
+    )
+    replication.add_argument("scenario")
+    replication.add_argument("assumptions")
+    replication.add_argument("--expect-digest", required=True)
     intake = commands.add_parser(
         "platform-intake", help="Prepare six-area evidence requirements for bound workload units",
     )
@@ -212,6 +218,17 @@ def main(argv=None):
                 read_document(args.binding, limit=MAX_FORECAST_BYTES),
                 expect_digest=args.expect_digest,
                 now=datetime.fromisoformat(args.as_of) if args.as_of else now,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "platform-replication-budget":
+            from sova.application.platform_forecast import MAX_FORECAST_BYTES
+            from sova.application.platform_replication_budget import compare_replication_budget
+
+            result = compare_replication_budget(
+                read_document(args.scenario, limit=MAX_FORECAST_BYTES),
+                read_document(args.assumptions, limit=MAX_FORECAST_BYTES),
+                expect_digest=args.expect_digest,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0

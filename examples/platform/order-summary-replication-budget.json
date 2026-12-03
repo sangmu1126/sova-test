@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "scenario_digest": "aef34938f358dd2b5ecae5cadce9cd5281e87f8a3e568ecef379e04196e1ae75",
+  "candidate_id": "onprem-rke2",
+  "database_id": "database",
+  "basis": "주문 DB 합성 부하. 정방향은 100 GiB 초기 복사, 복귀는 보존한 원본과 이미 기록한 변경분의 재동기화를 가정합니다.",
+  "forward": {
+    "snapshot_bytes": 107374182400,
+    "snapshot_bytes_per_second_min": 20971520,
+    "initial_backlog_bytes": 0,
+    "write_bytes_per_second_max": 1048576,
+    "apply_bytes_per_second_min": 5242880,
+    "fenced_backlog_bytes_max": 16777216,
+    "fixed_pause_ms_max": 10000,
+    "prepare_ms_budget": 7200000,
+    "write_pause_ms_budget": 15000,
+    "retained_change_bytes_budget": 8589934592
+  },
+  "recovery": {
+    "snapshot_bytes": 0,
+    "snapshot_bytes_per_second_min": 20971520,
+    "initial_backlog_bytes": 268435456,
+    "write_bytes_per_second_max": 2097152,
+    "apply_bytes_per_second_min": 2097152,
+    "fenced_backlog_bytes_max": 8388608,
+    "fixed_pause_ms_max": 8000,
+    "prepare_ms_budget": 900000,
+    "write_pause_ms_budget": 15000,
+    "retained_change_bytes_budget": 1073741824
+  }
+}
