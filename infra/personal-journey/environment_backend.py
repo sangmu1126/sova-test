@@ -18,7 +18,8 @@ from environment_lifecycle import (ACCOUNT, CLUSTER, INFRA, INSTANCE, MACHINE, N
 
 from personal_source import VPC
 
-PROXY_DIGEST = "sha256:36cbd2f5e9db6d6a6a012baabf58dcf77a2aba30d31792e140951e693674b30e"
+PREVIOUS_PROXY_DIGEST = "sha256:36cbd2f5e9db6d6a6a012baabf58dcf77a2aba30d31792e140951e693674b30e"
+PROXY_DIGEST = "sha256:d742c48564bc8ae651fd6851475d53349d01ebe944b196c0e0963d1ae5b1be80"
 
 
 def verify_scan(image_dir, now):
@@ -213,7 +214,8 @@ class Backend:
     def renew_entry(self, inputs, output, generation):
         self.script("lifecycle_entry.py", "prepare", "--inputs", inputs, "--output", output)
         self.script("renew_entry.py", "--prepared", output, "--artifacts", output.parent / "entry-renewal",
-                    "--tls-only", "--previous-generation", generation, "--generation", generation + 1)
+                    "--tls-only", "--previous-generation", generation, "--generation", generation + 1,
+                    "--proxy-directory", self.config["proxy_image"])
         return output
 
     def verify_entry(self, inputs, links, entry, output):

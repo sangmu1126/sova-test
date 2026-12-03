@@ -2,15 +2,47 @@
 
 import argparse
 from datetime import UTC, datetime
+import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 
-from import_target_images import CONFIG, KUBECTL, guest, identity
+from import_target_images import CONFIG, CTR, KUBECTL, SOCKET, VM, guest, identity
 from renew_target import mutate
 
 
 NS = "sj-b0be270e62"
+PROXY_BASE = "local.sova.invalid/b0be270e62/proxy"
+
+
+def stage_proxy(directory, artifacts):
+    from environment_backend import verify_scan
+
+    proof = verify_scan(directory, datetime.now(UTC))
+    ctr = (CTR, "--address", SOCKET, "--namespace", "k8s.io")
+    reference = PROXY_BASE + "@" + proof["manifest_digest"]
+    if reference not in guest(*ctr, "images", "list", "-q").decode().splitlines():
+        remote = "/tmp/sova-entry-" + os.urandom(12).hex() + ".oci.tar"
+        try:
+            subprocess.run(
+                ["limactl", "copy", str(directory / "canary.oci.tar"), VM + ":" + remote],
+                check=True, capture_output=True, timeout=90,
+            )
+            if guest("sha256sum", remote).decode().split()[0] != proof["archive_sha256"]:
+                raise ValueError("Transferred proxy archive differs")
+            identity()
+            receipt = guest(*ctr, "images", "import", "--base-name", PROXY_BASE, "--digests", remote)
+            (artifacts / "proxy-import.log").write_bytes(receipt)
+        finally:
+            guest("rm", "-f", "--", remote)
+    if reference not in guest(*ctr, "images", "list", "-q").decode().splitlines():
+        raise ValueError("Measured proxy image digest was not imported")
+    for field in ("manifest_digest", "config_digest"):
+        raw = guest(*ctr, "content", "get", proof[field])
+        if "sha256:" + hashlib.sha256(raw).hexdigest() != proof[field]:
+            raise ValueError("Imported proxy content differs")
+    return reference
 
 
 def get(kind, name):
@@ -45,6 +77,8 @@ def patch(kind, name, resource, operations):
 
 
 def renew_tls_only(args, service, wanted):
+    from environment_backend import PREVIOUS_PROXY_DIGEST, PROXY_DIGEST
+
     if (
         not 1 <= args.previous_generation < args.generation <= 32
         or args.generation != args.previous_generation + 1
@@ -73,6 +107,7 @@ def renew_tls_only(args, service, wanted):
     old_name = "orders-entry-tls-v" + str(args.previous_generation)
     new_name = "orders-entry-tls-v" + str(args.generation)
     deployments = {}
+    old_images = set()
     for side in ("source", "target"):
         name = "orders-entry-" + side
         current = get("deployment", name)
@@ -83,17 +118,30 @@ def renew_tls_only(args, service, wanted):
             or volumes[index]["secret"]["secretName"] != old_name
         ):
             raise ValueError("Previous owned TLS input changed before renewal")
+        containers = current["spec"]["template"]["spec"]["containers"]
+        if args.proxy_directory is not None:
+            if len(containers) != 1 or containers[0]["name"] != "haproxy" or containers[0]["image"] not in (
+                PROXY_BASE + "@" + PREVIOUS_PROXY_DIGEST, PROXY_BASE + "@" + PROXY_DIGEST,
+            ):
+                raise ValueError("Previous proxy image is not the registered entry artifact")
+            if containers[0].get("imagePullPolicy") != "Never":
+                raise ValueError("Entry must use the inspected local image")
+            old_images.add(containers[0]["image"])
         deployments[name] = (current, index)
+    if len(old_images) > 1:
+        raise ValueError("Partial proxy image rollout needs independent reconciliation")
+    proxy = stage_proxy(args.proxy_directory, args.artifacts) if args.proxy_directory is not None else None
     policy = get("networkpolicy", "entry-registered-upstreams")
     secret["metadata"]["name"] = new_name
     report = {
-        "tls_only": True,
+        "tls_only": proxy is None or old_images == {proxy},
         "previous_secret": old_name,
         "new_secret": new_name,
         "certificate_sha256": prepared["certificate_sha256"],
         "expires_at": prepared["expires_at"],
         "patches": [],
-        "route_config_or_image_changed": False,
+        "route_config_or_image_changed": proxy is not None and old_images != {proxy},
+        "qualified_proxy_reference": proxy,
         "service_selector_changed": False,
     }
     output = args.artifacts / "result.json"
@@ -110,14 +158,23 @@ def renew_tls_only(args, service, wanted):
         report["patches"].append(item)
         output.write_text(json.dumps(report, indent=2))
         path = f"/spec/template/spec/volumes/{index}/secret/secretName"
+        changes = [
+            {"op": "test", "path": path, "value": old_name},
+            {"op": "replace", "path": path, "value": new_name},
+        ]
+        expected_containers = current["spec"]["template"]["spec"]["containers"]
+        if proxy is not None and expected_containers[0]["image"] != proxy:
+            image_path = "/spec/template/spec/containers/0/image"
+            changes.extend((
+                {"op": "test", "path": image_path, "value": expected_containers[0]["image"]},
+                {"op": "replace", "path": image_path, "value": proxy},
+            ))
+            expected_containers = [dict(expected_containers[0], image=proxy)]
         patch(
             "deployment",
             name,
             current,
-            [
-                {"op": "test", "path": path, "value": old_name},
-                {"op": "replace", "path": path, "value": new_name},
-            ],
+            changes,
         )
         item["patch_api_success"] = True
         output.write_text(json.dumps(report, indent=2))
@@ -139,7 +196,7 @@ def renew_tls_only(args, service, wanted):
         )
         if (
             after["metadata"]["uid"] != current["metadata"]["uid"]
-            or old_spec["containers"] != new_spec["containers"]
+            or expected_containers != new_spec["containers"]
             or [v for v in old_spec["volumes"] if v["name"] != "tls"]
             != [v for v in new_spec["volumes"] if v["name"] != "tls"]
         ):
@@ -162,6 +219,7 @@ def main():
     p.add_argument("--tls-only", action="store_true")
     p.add_argument("--previous-generation", type=int)
     p.add_argument("--generation", type=int)
+    p.add_argument("--proxy-directory", type=Path)
     args = p.parse_args()
     os.umask(0o077)
     args.artifacts.mkdir(mode=0o700, exist_ok=False)
@@ -177,6 +235,8 @@ def main():
         if args.previous_generation is None or args.generation is None:
             raise ValueError("TLS-only renewal requires explicit old/new generations")
         return renew_tls_only(args, service, wanted)
+    if args.proxy_directory is not None:
+        raise ValueError("Proxy replacement requires the guarded TLS renewal path")
     objects = json.loads((args.prepared / "resources.json").read_text())["items"]
     report = {
         "created": [],
