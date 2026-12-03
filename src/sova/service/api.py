@@ -23,6 +23,7 @@ from fastapi.responses import JSONResponse
 from sova.adapters.postgres_registrations import RegistrationConflict
 from sova.adapters.registration import registry_codec as codecs
 from sova.domain.contracts import ContractError
+from sova.ports.plans import RepositoryConflict
 from sova.service.auth import Unauthenticated
 from sova.service.control_plane import Forbidden, NotFound, PlanRequest
 
@@ -108,6 +109,20 @@ def create_app(plane, authenticate, *, ready=lambda: True):
     @app.post("/v1/tenants/{tenant}/attestations", status_code=201)
     def attest(body: dict = Body(...), who=Depends(principal)):
         return plane.attest(who, body)
+
+    @app.put("/v1/tenants/{tenant}/applications/{application}/plans/{plan}/placement-intake")
+    def register_placement_intake(application: str, plan: str, body: dict = Body(...),
+                                  who=Depends(principal)):
+        if set(body) != {"scenario", "binding", "scenario_digest", "unit_id"}:
+            raise ContractError("Placement intake requires a scenario, binding, scenario digest and unit ID")
+        try:
+            return plane.register_placement_intake(who, application, plan, **body)
+        except RepositoryConflict:
+            return JSONResponse({"error": "Placement intake binding cannot be replaced"}, status_code=409)
+
+    @app.get("/v1/tenants/{tenant}/applications/{application}/plans/{plan}/placement-intake")
+    def placement_intake(application: str, plan: str, who=Depends(principal)):
+        return plane.placement_intake(who, application, plan)
 
     @app.post("/v1/tenants/{tenant}/plans", status_code=201)
     def compile_plan(body: dict = Body(...), who=Depends(principal)):

@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi.testclient import TestClient
 import psycopg
 from psycopg import sql
 import pytest
@@ -32,6 +33,9 @@ from sova.domain.migration_program import six_area_program
 from sova.domain.plans import PlanApproval
 from sova.domain.signed_evidence import VerifierTrust
 from sova.ports.plans import RecordNotFound, RepositoryConflict
+from sova.service.api import create_app
+from sova.service.auth import Unauthenticated
+from sova.service.control_plane import ControlPlane, Principal, Role, Settings
 
 pytestmark = pytest.mark.postgres
 
@@ -169,7 +173,7 @@ def test_stored_phase_dispatch_reloads_policy_and_does_not_drop_future_checks(
 
 
 def test_placement_intake_reaches_real_stored_approval_with_signed_evidence(saved, now):
-    _, phase, _, evidence = saved
+    repository, phase, _, evidence = saved
     source, target = phase.program.source_scope, phase.program.target_scope
     examples = Path(__file__).resolve().parents[2] / "examples/platform"
     scenario = json.loads((examples / "order-summary-forecast.json").read_text())
@@ -189,6 +193,44 @@ def test_placement_intake_reaches_real_stored_approval_with_signed_evidence(save
         revisions=asdict(phase.program.revisions),
     )
     report = build_placement_intake(scenario, draft, expect_digest=scenario_digest, now=now)
+    plane = ControlPlane(
+        repository.lifecycle.connect, clock=lambda: now,
+        settings=Settings("local-registry", "local-verifier", "local-proof", lambda _: None),
+    )
+    tokens = {
+        "Bearer registrar": Principal("registrar", target.tenant_id, frozenset({Role.REGISTRAR})),
+        "Bearer auditor": Principal("auditor", target.tenant_id, frozenset({Role.AUDITOR})),
+        "Bearer other": Principal("other", "other-tenant", frozenset({Role.REGISTRAR})),
+    }
+    def authenticate(token):
+        if token not in tokens:
+            raise Unauthenticated("Unknown test token")
+        return tokens[token]
+
+    client = TestClient(create_app(plane, authenticate))
+    path = f"/v1/tenants/{target.tenant_id}/applications/{target.application_id}/plans/prepare/placement-intake"
+    payload = {"scenario": scenario, "binding": draft, "scenario_digest": scenario_digest, "unit_id": "orders-service"}
+    registrar = {"authorization": "Bearer registrar"}
+    auditor = {"authorization": "Bearer auditor"}
+    assert client.get(path).status_code == 401
+    assert client.get(path, headers=auditor).status_code == 404
+    assert client.put(path, headers=auditor, json=payload).status_code == 403
+    assert client.put(path, headers={"authorization": "Bearer other"}, json=payload).status_code == 403
+    changed_revision = json.loads(json.dumps(payload))
+    changed_revision["binding"]["units"][0]["revisions"]["policy"] = "9" * 64
+    assert client.put(path, headers=registrar, json=changed_revision).status_code == 422
+    registered = client.put(path, headers=registrar, json=payload)
+    assert registered.status_code == 200, registered.text
+    assert registered.json()["binding_digest"] == report["binding_digest"]
+    assert not registered.json()["authorizes_execution"]
+    assert client.put(path, headers=registrar, json=payload).json() == registered.json()
+    alt_unit = json.loads(json.dumps(payload))
+    alt_unit.update(unit_id="alternate")
+    alt_unit["binding"]["units"][0]["id"] = "alternate"
+    assert client.put(path, headers=registrar, json=alt_unit).status_code == 409
+    assert client.get(path, headers=auditor).json() == registered.json()
+    other_path = path.replace(f"/tenants/{target.tenant_id}/", "/tenants/other-tenant/")
+    assert client.get(other_path, headers={"authorization": "Bearer other"}).status_code == 404
     signer = Ed25519EvidenceSigner(Ed25519PrivateKey.generate(), issuer_id="local-verifier", key_id="one")
     trust = VerifierTrust(
         signer.issuer_id, signer.key_id, signer.public_key_hex, (target,),
@@ -207,8 +249,7 @@ def test_placement_intake_reaches_real_stored_approval_with_signed_evidence(save
             phases=phases, clock=lambda: now,
             authorize=lambda actor, scope, action: actor == "operator"
             and scope in {source, target} and action == "migration:assess",
-            authenticate_intake=lambda scope, plan, unit, digest: (scope, plan, unit, digest)
-            == (target, "prepare", "orders-service", report["binding_digest"]),
+            authenticate_intake=repository.authenticate_placement_intake,
             evidence_provider=lambda scope, digest: evidence if (scope, digest)
             == (target, phase.program.fingerprint) else (),
         )
@@ -218,6 +259,10 @@ def test_placement_intake_reaches_real_stored_approval_with_signed_evidence(save
         )
         assert result["gate_accepted"] and result["checked_gate"] == "CHANGE"
         assert not result["authorizes_execution"]
+    with repository.lifecycle.transaction() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM sova_control.lifecycle_audit WHERE action='placement_intake_bound'"
+        ).fetchone() == (1,)
 
 
 def test_changed_registry_requires_new_binding_and_approval(saved, now, adapter):

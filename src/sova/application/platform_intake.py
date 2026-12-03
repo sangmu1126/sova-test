@@ -135,9 +135,7 @@ class PlacementIntakeApprovalCheck:
         intake = build_placement_intake(
             scenario, binding, expect_digest=scenario_digest, now=self.clock(),
         )
-        unit = next((row for row in intake["units"] if row["id"] == unit_id), None)
-        if unit is None:
-            raise ContractError("Unknown placement intake unit")
+        unit = placement_intake_unit(intake, unit_id)
         source = ResourceScope(**unit["source_scope"])
         target = ResourceScope(**unit["target_scope"])
         for scope in (source, target):
@@ -161,3 +159,11 @@ class PlacementIntakeApprovalCheck:
             "unsettled_write_boundaries": intake["unsettled_write_boundaries"],
             "authorizes_execution": False,
         }
+
+
+def placement_intake_unit(intake, unit_id):
+    identifier(unit_id, "placement intake unit")
+    for unit in intake["units"]:
+        if unit["id"] == unit_id:
+            return unit
+    raise ContractError("Unknown placement intake unit")
