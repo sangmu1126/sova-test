@@ -354,3 +354,26 @@ def test_deprecated_secret_without_stage_is_preserved(modules):
     )
     assert runner.restore_secret() == "test-arn"
     assert stored == payloads
+
+
+def test_old_deletion_receipt_cannot_mark_recreated_environment_deleted(
+    modules, tmp_path, monkeypatch
+):
+    import sys
+
+    controller = importlib.import_module("cold_controller")
+    storage = importlib.import_module("cold_storage")
+    directory = tmp_path / ".local-notes/environment"
+    directory.mkdir(parents=True)
+    config = {"source_instance": "i-" + "9" * 17, "python": sys.executable}
+    (directory / "config.json").write_text(json.dumps(config))
+    state = directory / "cold-state.json"
+    state.write_text(json.dumps({"state": "RESTORED_STOPPED"}))
+    monkeypatch.setattr(controller, "ROOT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["sova-cold", "delete"])
+    monkeypatch.setattr(
+        storage, "Archive", lambda _: SimpleNamespace(initialize=lambda: None)
+    )
+    with pytest.raises(ValueError, match="fresh archive"):
+        controller.main()
+    assert json.loads(state.read_text())["state"] == "RESTORED_STOPPED"
