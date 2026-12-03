@@ -58,6 +58,13 @@ def main(argv=None):
         help="Compare expected resource placements and dependency paths from a local scenario",
     )
     forecast.add_argument("scenario")
+    review = commands.add_parser(
+        "platform-review", help="Compare a forecast with a supplied local resource snapshot",
+    )
+    review.add_argument("scenario")
+    review.add_argument("readback")
+    review.add_argument("--candidate", required=True)
+    review.add_argument("--expect-digest", required=True)
     commands.add_parser("dependency-example", help="Print a synthetic shared-write snapshot; coverage stays unverified")
     boundary = commands.add_parser("boundary-analyze", help="Analyze an unsigned local dependency snapshot; never registers or authorizes a unit")
     boundary.add_argument("contract")
@@ -108,10 +115,21 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         now = datetime.now(timezone.utc)
-        if args.command == "platform-forecast":
+        if args.command in ("platform-forecast", "platform-review"):
             from sova.application.platform_forecast import MAX_FORECAST_BYTES, forecast_platform
 
-            result = forecast_platform(read_document(args.scenario, limit=MAX_FORECAST_BYTES))
+            scenario = read_document(args.scenario, limit=MAX_FORECAST_BYTES)
+            if args.command == "platform-review":
+                from sova.application.platform_forecast_review import review_forecast
+
+                result = review_forecast(
+                    scenario,
+                    read_document(args.readback, limit=MAX_FORECAST_BYTES),
+                    candidate_id=args.candidate,
+                    expect_digest=args.expect_digest,
+                )
+            else:
+                result = forecast_platform(scenario)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
         if args.command in ("plan-explain", "plan-rehearse"):

@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "candidate_id": "gcp-managed",
+  "scenario_digest": "6c3633a6f0c34b7c88ae73058e0fd46e7c1cc132ee3a93f1617e46fc1edc78f9",
+  "observed_at": "2026-12-04T01:00:00+09:00",
+  "resources": [
+    {"id": "ai","uid": "synthetic-uid-ai-1","environment": "gcp-kr-scenario","provider": "gcp","kind": "ai","backend": "vertex-summary","locations": {"processing": ["KR"],"retention": ["JP"]},"features": {"text-summary": "supported","retention-boundary": "supported"}},
+    {"id": "api","uid": "synthetic-uid-api-1","environment": "gcp-kr-scenario","provider": "gcp","kind": "service","backend": "gke","locations": {"runtime": ["KR"]},"features": {"oci-runtime": "supported","request-idempotency": "supported"}},
+    {"id": "database","uid": "synthetic-uid-database-1","environment": "gcp-kr-scenario","provider": "gcp","kind": "database","backend": "cloud-sql-postgresql","locations": {"primary": ["KR"]},"features": {"single-writer": "supported","restore-drill": "supported","audit-readback": "supported"}},
+    {"id": "edge","uid": "synthetic-uid-edge-1","environment": "gcp-kr-scenario","provider": "gcp","kind": "edge","backend": "edge-proxy","locations": {"runtime": ["KR"]},"features": {"tls-routing": "supported"}},
+    {"id": "identity","uid": "synthetic-uid-identity-1","environment": "gcp-kr-scenario","provider": "gcp","kind": "identity","backend": "oidc","locations": {"primary": ["KR"],"logs": ["KR"]},"features": {"federation": "supported","principal-boundary": "supported"}},
+    {"id": "objects","uid": "synthetic-uid-objects-1","environment": "gcp-kr-scenario","provider": "gcp","kind": "storage","backend": "cloud-storage","locations": {"primary": ["KR"],"backup": ["KR"]},"features": {"object-policy-denial": "supported","object-versions": "supported"}},
+    {"id": "sandbox","uid": "synthetic-uid-sandbox-1","environment": "gcp-kr-scenario","provider": "gcp","kind": "service","backend": "harbor-runner","locations": {"runtime": ["KR"],"artifacts": ["KR"]},"features": {"isolated-patch-run": "supported","restricted-egress": "supported"}},
+    {"id": "secrets","uid": "synthetic-uid-secrets-1","environment": "gcp-kr-scenario","provider": "gcp","kind": "secret","backend": "secret-manager","locations": {"keys": ["KR"],"backup": ["KR"]},"features": {"secret-rotation": "supported","key-protection": "supported"}},
+    {"id": "telemetry","uid": "synthetic-uid-telemetry-1","environment": "gcp-kr-scenario","provider": "gcp","kind": "observability","backend": "otel-gateway","locations": {"logs": ["KR"],"retention": ["KR"]},"features": {"otel-ingestion": "supported","log-redaction": "supported"}},
+    {"id": "worker","uid": "synthetic-uid-worker-1","environment": "gcp-kr-scenario","provider": "gcp","kind": "worker","backend": "gke-worker","locations": {"runtime": ["KR"]},"features": {"drain-inflight": "supported"}}
+  ],
+  "paths": [
+    {"id": "edge-api","from_uid": "synthetic-uid-edge-1","to_uid": "synthetic-uid-api-1","support": "supported","locations": ["KR"],"features": {"authenticated-tls": "supported"}},
+    {"id": "api-db","from_uid": "synthetic-uid-api-1","to_uid": "synthetic-uid-database-old","support": "supported","locations": ["KR"],"features": {"authenticated-tls": "supported"}},
+    {"id": "worker-db","from_uid": "synthetic-uid-worker-1","to_uid": "synthetic-uid-database-1","support": "supported","locations": ["KR"],"features": {"authenticated-tls": "supported"}},
+    {"id": "api-objects","from_uid": "synthetic-uid-api-1","to_uid": "synthetic-uid-objects-1","support": "supported","locations": ["KR"],"features": {"authenticated-tls": "supported"}},
+    {"id": "api-identity","from_uid": "synthetic-uid-api-1","to_uid": "synthetic-uid-identity-1","support": "supported","locations": ["KR"],"features": {"authenticated-tls": "supported"}},
+    {"id": "api-secret","from_uid": "synthetic-uid-api-1","to_uid": "synthetic-uid-secrets-1","support": "supported","locations": ["KR"],"features": {"authenticated-tls": "supported"}},
+    {"id": "api-ai","from_uid": "synthetic-uid-api-1","to_uid": "synthetic-uid-ai-1","support": "supported","locations": ["KR"],"features": {"authenticated-tls": "supported"}},
+    {"id": "api-otel","from_uid": "synthetic-uid-api-1","to_uid": "synthetic-uid-telemetry-1","support": "supported","locations": ["KR"],"features": {"authenticated-tls": "supported"}},
+    {"id": "sandbox-otel","from_uid": "synthetic-uid-sandbox-1","to_uid": "synthetic-uid-telemetry-1","support": "supported","locations": ["KR"],"features": {"authenticated-tls": "supported"}},
+    {"id": "worker-ai-optional","from_uid": "synthetic-uid-worker-1","to_uid": "synthetic-uid-ai-1","support": "unknown","locations": null,"features": {"authenticated-tls": "unknown"}}
+  ]
+}
