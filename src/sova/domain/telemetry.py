@@ -7,10 +7,16 @@ labels. A sampled observation window is never treated as total traffic or billin
 """
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import math
 import re
 
 from sova.domain.contracts import ContractError, ResourceScope, digest, identifier, utc
+
+
+def _epoch_ns(instant):
+    delta = instant - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return (delta.days * 86400 + delta.seconds) * 10**9 + delta.microseconds * 1000
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,7 +115,7 @@ def observation_window(
     ):
         raise ContractError("Bounded observation window and loss count required")
     unique = {}
-    start_ns, end_ns = int(start.timestamp() * 10**9), int(end.timestamp() * 10**9)
+    start_ns, end_ns = _epoch_ns(start), _epoch_ns(end)
     for span in spans:
         if (
             not isinstance(span, SpanObservation)
@@ -124,8 +130,9 @@ def observation_window(
             raise ContractError("Conflicting duplicate span")
         unique[key] = span
     values = list(unique.values())
-    times = sorted(s.duration_ms for s in values)
+    times = sorted(s.end_ns - s.start_ns for s in values)
     failures = sum(s.http_status >= 500 for s in values)
+    percentile = times[math.ceil(len(times) * 0.95) - 1] if times else None
     return {
         "scope": {
             k: getattr(scope, k)
@@ -139,9 +146,8 @@ def observation_window(
         "observed_requests": len(values),
         "observed_failures": failures,
         "observed_error_ratio": failures / len(values) if values else None,
-        "observed_p95_ms": times[max(0, math.ceil(len(times) * 0.95) - 1)]
-        if times
-        else None,
+        "observed_p95_ns": percentile,
+        "observed_p95_ms": percentile / 1_000_000 if percentile is not None else None,
         "dropped_count": dropped_count,
         "loss_observation_available": dropped_count is not None,
         "no_reported_loss": dropped_count == 0,

@@ -1,0 +1,121 @@
+{
+  "version": 1,
+  "scenario_digest": "aef34938f358dd2b5ecae5cadce9cd5281e87f8a3e568ecef379e04196e1ae75",
+  "candidate_id": "onprem-rke2",
+  "resource": "api",
+  "tenant": "offline-orders",
+  "workload_digest": "191b8e0b2598579ed299b0aac5f3b39012be1ce0a2ccc5ec3afbd74e7070ae0b",
+  "route_templates": [
+    "/orders",
+    "/health"
+  ],
+  "policy": {
+    "minimum_per_route": 2,
+    "max_added_p95_ms": 50,
+    "max_error_increase_bps": 200
+  },
+  "source": {
+    "environment": "aws-kr-scenario",
+    "deployment_digest": "ab58591ebcd76408028b3154d76dbc8f509fd2dc0674ea9e9821e658fe5f03d5",
+    "workload_digest": "191b8e0b2598579ed299b0aac5f3b39012be1ce0a2ccc5ec3afbd74e7070ae0b",
+    "start": "2026-12-04T01:00:00+09:00",
+    "end": "2026-12-04T01:01:00+09:00",
+    "observed_at": "2026-12-04T01:01:00+09:00",
+    "valid_until": "2026-12-04T01:05:00+09:00",
+    "dropped_count": 0,
+    "spans": [
+      {
+        "trace_id": "00000000000000000000000000000001",
+        "span_id": "0000000000000001",
+        "start_ns": "1796313600930000000",
+        "end_ns": "1796313601000000000",
+        "attributes": {
+          "http.route": "/orders",
+          "http.response.status_code": 201
+        }
+      },
+      {
+        "trace_id": "00000000000000000000000000000002",
+        "span_id": "0000000000000002",
+        "start_ns": "1796313601920000000",
+        "end_ns": "1796313602000000000",
+        "attributes": {
+          "http.route": "/orders",
+          "http.response.status_code": 201
+        }
+      },
+      {
+        "trace_id": "00000000000000000000000000000003",
+        "span_id": "0000000000000003",
+        "start_ns": "1796313602988000000",
+        "end_ns": "1796313603000000000",
+        "attributes": {
+          "http.route": "/health",
+          "http.response.status_code": 200
+        }
+      },
+      {
+        "trace_id": "00000000000000000000000000000004",
+        "span_id": "0000000000000004",
+        "start_ns": "1796313603984000000",
+        "end_ns": "1796313604000000000",
+        "attributes": {
+          "http.route": "/health",
+          "http.response.status_code": 200
+        }
+      }
+    ]
+  },
+  "target": {
+    "environment": "rke2-kr-scenario",
+    "deployment_digest": "44f670b900d212c5df294aeff47e178717260d879dcb98a2e30f6e28b6323937",
+    "workload_digest": "191b8e0b2598579ed299b0aac5f3b39012be1ce0a2ccc5ec3afbd74e7070ae0b",
+    "start": "2026-12-04T01:01:00+09:00",
+    "end": "2026-12-04T01:02:00+09:00",
+    "observed_at": "2026-12-04T01:02:00+09:00",
+    "valid_until": "2026-12-04T01:06:00+09:00",
+    "dropped_count": 0,
+    "spans": [
+      {
+        "trace_id": "00000000000000000000000000000015",
+        "span_id": "0000000000000001",
+        "start_ns": "1796313660860000000",
+        "end_ns": "1796313661000000000",
+        "attributes": {
+          "http.route": "/orders",
+          "http.response.status_code": 201
+        }
+      },
+      {
+        "trace_id": "00000000000000000000000000000016",
+        "span_id": "0000000000000002",
+        "start_ns": "1796313661850000000",
+        "end_ns": "1796313662000000000",
+        "attributes": {
+          "http.route": "/orders",
+          "http.response.status_code": 503
+        }
+      },
+      {
+        "trace_id": "00000000000000000000000000000017",
+        "span_id": "0000000000000003",
+        "start_ns": "1796313662981000000",
+        "end_ns": "1796313663000000000",
+        "attributes": {
+          "http.route": "/health",
+          "http.response.status_code": 200
+        }
+      },
+      {
+        "trace_id": "00000000000000000000000000000018",
+        "span_id": "0000000000000004",
+        "start_ns": "1796313663980000000",
+        "end_ns": "1796313664000000000",
+        "attributes": {
+          "http.route": "/health",
+          "http.response.status_code": 200
+        }
+      }
+    ]
+  }
+}

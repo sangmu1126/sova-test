@@ -1,5 +1,5 @@
 from dataclasses import asdict, replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -113,3 +113,15 @@ def test_missing_collector_loss_evidence_is_not_a_zero_loss_assertion(
     assert not missing["no_reported_loss"] and not missing["sample_usable"]
     known = window((sample(),), scope, now, dropped_count=0)
     assert known["loss_observation_available"] and known["sample_usable"]
+
+
+def test_nanosecond_boundary_uses_exact_integer_arithmetic(sample, scope):
+    end = datetime(2026, 12, 4, microsecond=1, tzinfo=timezone.utc)
+    delta = end - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    boundary = (delta.days * 86400 + delta.seconds) * 10**9 + 1000
+    before = sample(start_ns=boundary - 2, end_ns=boundary - 1)
+    report = window((before,), scope, end, dropped_count=0)
+    assert report["observed_p95_ns"] == 1
+    on_boundary = sample(start_ns=boundary - 1, end_ns=boundary)
+    with pytest.raises(ContractError, match="outside declared"):
+        window((on_boundary,), scope, end, dropped_count=0)

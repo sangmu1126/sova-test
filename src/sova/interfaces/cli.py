@@ -91,6 +91,13 @@ def main(argv=None):
     search.add_argument("--budget", type=int, default=128)
     search.add_argument("--keep", type=int, default=12)
     search.add_argument("--select", help="Export a forecast with one explicitly selected result")
+    telemetry = commands.add_parser(
+        "platform-observe", help="Compare local HTTP samples from a selected placement's environments",
+    )
+    telemetry.add_argument("scenario")
+    telemetry.add_argument("observation")
+    telemetry.add_argument("--expect-digest", required=True)
+    telemetry.add_argument("--as-of", help="Explicit evaluation time for archival or synthetic inputs")
     commands.add_parser("dependency-example", help="Print a synthetic shared-write snapshot; coverage stays unverified")
     boundary = commands.add_parser("boundary-analyze", help="Analyze an unsigned local dependency snapshot; never registers or authorizes a unit")
     boundary.add_argument("contract")
@@ -141,6 +148,18 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         now = datetime.now(timezone.utc)
+        if args.command == "platform-observe":
+            from sova.application.platform_forecast import MAX_FORECAST_BYTES
+            from sova.application.platform_observability import compare_placement_observations
+
+            result = compare_placement_observations(
+                read_document(args.scenario, limit=MAX_FORECAST_BYTES),
+                read_document(args.observation, limit=MAX_FORECAST_BYTES),
+                expect_digest=args.expect_digest,
+                now=datetime.fromisoformat(args.as_of) if args.as_of else now,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
         if args.command == "platform-search":
             from sova.application.platform_forecast import MAX_FORECAST_BYTES
             from sova.application.platform_search import add_search_candidate, search_placements

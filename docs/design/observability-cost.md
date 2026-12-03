@@ -10,6 +10,19 @@ Collector는 workload identity·mTLS·tenant 인가를 적용한다. 토큰·DB 
 
 trace는 샘플링되고 일부 요청은 계측되지 않을 수 있다. 관측 span을 전체 트래픽·청구 정본·감사 WORM 기록으로 취급하지 않는다. 실제 호출·구성상 의존·잠재 영향은 지도에서 구분한다.
 
+### 로컬 파일로 출발지와 목적지 비교
+
+```sh
+sova platform-observe examples/platform/order-summary-forecast.json \
+  examples/platform/order-summary-observations.json \
+  --expect-digest aef34938f358dd2b5ecae5cadce9cd5281e87f8a3e568ecef379e04196e1ae75 \
+  --as-of 2026-12-04T01:03:00+09:00
+```
+
+같은 배치 후보의 같은 구성 요소를 비교한다. 출발·목적지 환경, 배포 해시, 선언한 부하 해시, 기간 길이와 허용 HTTP 경로를 확인한다. 각 경로에서 표본 p95와 HTTP 5xx 비율 차이를 계산한다. 표본 수나 손실 집계가 부족하면 판단을 보류하고, 검토 시각에 만료된 입력은 거부한다. span에 담긴 원본 속성과 사용자 입력은 결과에 포함하지 않는다.
+
+예제는 AWS에서 온프렘 RKE2로 옮기는 주문 API를 가정한다. `/orders`의 표본 p95는 70ms, 5xx 비율은 50%p 증가하여 입력 기준을 초과한다. 동시에 `/health`는 기준 이내다. 상태 조회 경로만 통과해도 업무 경로는 느려지거나 실패할 수 있다. 이 예제는 합성 표본이며 운영 SLO나 컷오버를 승인하지 않는다.
+
 ## 비용 모델
 
 | 값 | 의미 |
