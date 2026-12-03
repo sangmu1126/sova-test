@@ -20,6 +20,9 @@ ACCOUNT = "265233844540"
 DEBIAN_OWNER = "136693071363"
 TAG = "sova-qualification"
 CIDR = "10.239.91.0/28"
+EICE_SERVICE = "ec2-instance-connect.amazonaws.com"
+EICE_ROLE = "AWSServiceRoleForEC2InstanceConnect"
+EICE_ROLE_PATH = f"/aws-service-role/{EICE_SERVICE}/"
 SDK = Config(connect_timeout=5, read_timeout=15, retries={"total_max_attempts": 3, "mode": "standard"})
 
 
@@ -47,6 +50,8 @@ class AWSPeer:
         if self.session.client("sts", config=SDK).get_caller_identity()["Account"] != ACCOUNT:
             raise RuntimeError("Personal AWS account identity differs")
         self.ec2 = self.session.client("ec2", config=SDK)
+        self.iam = self.session.client("iam", config=SDK)
+        self.role_description = f"Disposable Sova direct cloud trial {run_id}"
         self.filters = [{"Name": "tag:" + TAG, "Values": [run_id]}]
         self.key = directory / "aws-ssh"
 
@@ -54,12 +59,41 @@ class AWSPeer:
         return [{"ResourceType": kind, "Tags": [{"Key": TAG, "Value": self.run_id},
                 {"Key": "Name", "Value": self.name}]} for kind in kinds]
 
+    def get_eice_role(self):
+        try:
+            role = self.iam.get_role(RoleName=EICE_ROLE)["Role"]
+        except self.iam.exceptions.NoSuchEntityException:
+            return None
+        if role["Path"] != EICE_ROLE_PATH:
+            raise RuntimeError("Unexpected EC2 Instance Connect service role path")
+        return role
+
+    def prepare_temporary_role(self):
+        if self.get_eice_role() is not None:
+            raise RuntimeError("Service role appeared after preflight, refusing to adopt it")
+        created = self.iam.create_service_linked_role(
+            AWSServiceName=EICE_SERVICE, Description=self.role_description)["Role"]
+        role = wait_for(self.get_eice_role, bool, seconds=60)
+        if role["RoleId"] != created["RoleId"] or role.get("Description") != self.role_description:
+            raise RuntimeError("Temporary access role readback differs")
+        return role["RoleId"]
+
+    def remove_temporary_role(self, role_id):
+        role = self.get_eice_role()
+        if role is None:
+            return
+        if role.get("Description") != self.role_description or (role_id and role["RoleId"] != role_id):
+            # Another session may have created the shared role after preflight.
+            if role_id:
+                raise RuntimeError("Refusing to delete the replaced service role")
+            return
+        task = self.iam.delete_service_linked_role(RoleName=EICE_ROLE)["DeletionTaskId"]
+        result = wait_for(lambda: self.iam.get_service_linked_role_deletion_status(DeletionTaskId=task),
+                          lambda item: item["Status"] in ("SUCCEEDED", "FAILED"), seconds=180)
+        if result["Status"] != "SUCCEEDED" or self.get_eice_role() is not None:
+            raise RuntimeError("Temporary IAM role deletion was not confirmed")
+
     def preflight(self):
-        # The first EICE in an account can create a shared service-linked IAM role.
-        # Require the existing role so this trial owns everything it creates.
-        role = self.session.client("iam", config=SDK).get_role(RoleName="AWSServiceRoleForEC2InstanceConnect")["Role"]
-        if role["Path"] != "/aws-service-role/ec2-instance-connect.amazonaws.com/":
-            raise RuntimeError("Expected existing EC2 Instance Connect service role")
         images = self.ec2.describe_images(Owners=[DEBIAN_OWNER], Filters=[
             {"Name": "name", "Values": ["debian-13-amd64-*"]},
             {"Name": "architecture", "Values": ["x86_64"]},

@@ -21,7 +21,14 @@ GCE_IMAGE = "debian-13-trixie-v20261202"
 
 def reconcile(make_aws, gcp, report):
     # An error in one provider must leave the other provider's cleanup active.
-    for provider, cleanup in (("aws", lambda: make_aws().cleanup()), ("gcp", gcp.cleanup)):
+    def cleanup_aws():
+        aws = make_aws()
+        remaining = aws.cleanup()
+        if not any(remaining.values()) and report.get("aws_access_mode") == "temporary-eice-role":
+            aws.remove_temporary_role(report.get("aws_temporary_role_id"))
+        return remaining
+
+    for provider, cleanup in (("aws", cleanup_aws), ("gcp", gcp.cleanup)):
         try:
             remaining = cleanup()
             report["cleanup"][provider] = {
@@ -32,7 +39,8 @@ def reconcile(make_aws, gcp, report):
     return all(item["verified_absent"] for item in report["cleanup"].values())
 
 
-def run(directory, direction, profile, cleanup_only=False, preflight_only=False):
+def run(directory, direction, profile, cleanup_only=False, preflight_only=False,
+        allow_temporary_eice_role=False):
     os.umask(0o077)
     path = directory / "result.json"
     if cleanup_only:
@@ -63,6 +71,10 @@ def run(directory, direction, profile, cleanup_only=False, preflight_only=False)
         if not cleanup_only:
             aws = make_aws()
             image = aws.preflight()
+            role = aws.get_eice_role()
+            if role is None and not allow_temporary_eice_role:
+                raise RuntimeError("EC2 Instance Connect role is absent, explicit temporary role mode is required")
+            report["aws_access_mode"] = "existing-eice-role" if role is not None else "temporary-eice-role"
             gcp.preflight()
             gce_image = cloud("compute", "images", "describe", GCE_IMAGE, project="debian-cloud")
             if (gce_image.get("name") != GCE_IMAGE or gce_image.get("status") != "READY"
@@ -74,6 +86,9 @@ def run(directory, direction, profile, cleanup_only=False, preflight_only=False)
             if not preflight_only:
                 report["provisioning_started"] = True
                 save(path, report)
+                if role is None:
+                    report["aws_temporary_role_id"] = aws.prepare_temporary_role()
+                    save(path, report)
                 gcp.provision(GCE_IMAGE)
                 gcp_status = json.loads((directory / "status.json").read_text())
                 if (gcp_status["phase"], gcp_status["project"], gcp_status["zone"], gcp_status["run_id"]) != (
@@ -117,6 +132,7 @@ def main():
     parser.add_argument("--direction", required=True, choices=DIRECTIONS)
     parser.add_argument("--aws-profile", required=True)
     parser.add_argument("--artifacts", type=Path, required=True)
+    parser.add_argument("--allow-temporary-eice-role", action="store_true")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--preflight-only", action="store_true")
     actions.add_argument("--cleanup-only", action="store_true")
@@ -125,7 +141,8 @@ def main():
         parser.error("Set SOVA_GCP_TRIAL_PROJECT to the approved personal project ID")
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
-    report = run(args.artifacts, args.direction, args.aws_profile, args.cleanup_only, args.preflight_only)
+    report = run(args.artifacts, args.direction, args.aws_profile, args.cleanup_only, args.preflight_only,
+                 args.allow_temporary_eice_role)
     print(json.dumps({key: report.get(key) for key in ("direction", "preflight_passed", "passed", "cleanup_verified")}),
           flush=True)
 

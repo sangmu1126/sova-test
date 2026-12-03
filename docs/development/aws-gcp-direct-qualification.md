@@ -41,7 +41,7 @@ PYTHONPATH=src:tests:infra/personal-journey \
   python tests/qualification_direct_cloud_local.py /private/tmp/sova-direct-local-new
 ```
 
-실환경에는 이전 개인 GCP 프로젝트의 Compute·IAP가 이미 활성화돼 있어야 한다. AWS는 STS로 지정된 개인 계정과 일치해야 하고, 기존 EC2 Instance Connect 서비스 연결 역할이 있어야 한다. 시험이 계정 공용 서비스 연결 역할을 만들지 않도록 사전 확인한다. VM에는 단기 종료 설정을 두고, 시험 종료 시 네트워크·디스크·접속 엔드포인트까지 API로 별도 확인한다. [AWS 서비스 연결 역할](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/eice-slr.html)
+실환경에는 이전 개인 GCP 프로젝트의 Compute·IAP가 이미 활성화돼 있어야 한다. AWS는 STS로 지정된 개인 계정과 일치해야 한다. 기존 EC2 Instance Connect 서비스 연결 역할이 있으면 재사용한다. 역할이 없는 개인 계정은 `--allow-temporary-eice-role`을 명시해 AWS 표준 서비스 역할을 생성할 수 있다. 실행 ID 설명과 역할 ID로 소유권을 확인하고, 시험 엔드포인트를 정리한 뒤 IAM 삭제 작업 및 역할 부재를 검증한다. 다른 작업이 만든 역할은 삭제하지 않는다. VM에는 단기 종료 설정을 두고, 시험 종료 시 네트워크·디스크·접속 엔드포인트까지 API로 별도 확인한다. [AWS 서비스 연결 역할](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/eice-slr.html)
 
 승인된 GCP 프로젝트를 `SOVA_GCP_TRIAL_PROJECT`에 설정한다. 먼저 각 방향별 새 폴더로 `--preflight-only`를 실행한다. 성공한 뒤 다른 새 폴더를 지정해 같은 명령에서 `--preflight-only`를 뺀다.
 

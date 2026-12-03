@@ -61,3 +61,27 @@ def test_aws_refuses_the_team_profile_before_using_aws_sdk(runner, tmp_path, mon
     monkeypatch.setattr("aws_direct_trial.boto3.Session", network)
     with pytest.raises(ValueError, match="personal AWS profile"):
         runner.AWSPeer(tmp_path, "123456789abc", "bravo-personal")
+
+
+def test_cleanup_preserves_a_service_role_created_by_another_session(runner):
+    peer = object.__new__(runner.AWSPeer)
+    peer.role_description = "Disposable Sova direct cloud trial 123456789abc"
+    peer.get_eice_role = lambda: {"RoleId": "different", "Description": "Another session"}
+    peer.iam = SimpleNamespace(delete_service_linked_role=lambda **_: pytest.fail("Foreign IAM role deletion"))
+
+    peer.remove_temporary_role(None)
+    with pytest.raises(RuntimeError, match="replaced"):
+        peer.remove_temporary_role("ours")
+
+
+def test_cleanup_verifies_its_temporary_service_role_was_deleted(runner):
+    peer = object.__new__(runner.AWSPeer)
+    peer.role_description = "Disposable Sova direct cloud trial 123456789abc"
+    roles = iter(({"RoleId": "ours", "Description": peer.role_description}, None))
+    peer.get_eice_role = lambda: next(roles)
+    peer.iam = SimpleNamespace(
+        delete_service_linked_role=lambda **_: {"DeletionTaskId": "test-delete"},
+        get_service_linked_role_deletion_status=lambda **_: {"Status": "SUCCEEDED"},
+    )
+
+    peer.remove_temporary_role("ours")
