@@ -1,0 +1,174 @@
+{
+  "schema_version": 1,
+  "recorded_at": "2026-12-03T14:49:08.972715+00:00",
+  "scope": {
+    "account": "265233844540",
+    "region": "ap-northeast-2",
+    "run_id": "b0be270e62",
+    "project": "personal Sova AWS source only",
+    "local_VM_repositories_and_backup_preserved": true
+  },
+  "code": {
+    "isolated_restore_producer": "13b55b5ec62064ac0b9a7968c0158cc13bcf6004",
+    "final_recovery_tool": "20b72861620f990419b26e30144a5f6b27c57131",
+    "unit_tests": 1511,
+    "unit_test_warnings": 1,
+    "unit_test_warning": "Existing Starlette/httpx deprecation"
+  },
+  "archive": {
+    "archive_id": "5127dbc3a4154e66a42179e9bdf325da",
+    "tool": "Restic 0.20.0, repository format 2",
+    "binary_sha256": "9263cc41641f056b32a09ac133974bed8359d3310d2f42f9e9e46b19760d80bf",
+    "entries": 178,
+    "last_full_verified_entries": 178,
+    "raw_disk": {
+      "snapshot": "ef45f3e1b658794e7e040ad3fad573a7773c32e141d2a335181eaf53a39523c1",
+      "file": "2f1b73aadd73cfab6878531c05a5d488c73ce19fc891283195e13206ccbb4852",
+      "sha256": "ba7818fe7710de5f2b0707ac6404b8f2e7fb5e077df394d90248b8d95f8cc430",
+      "bytes": 17179869184
+    },
+    "recovery_code_bundle": {
+      "snapshot": "1d528a68229b73ed9d28a7c58ff35722c19ac253c5e54165f5f0f53b99f6248e",
+      "file": "cf6da11b49b4ed017e69247c887e5c5fbc4c90d6a2e32ed688351bc268e4e606",
+      "sha256": "8fb381515640c8c3ea7a5d14bc8ae752c798eb1caee371ea92764079bda292cf",
+      "bytes": 15988710
+    },
+    "offsite_second_copy_created": false,
+    "GPG_release_signature_verified": false,
+    "secret_payloads_and_recovery_password_published": false,
+    "all_current_entries_full_read_verified": true
+  },
+  "actual_AWS_restore": {
+    "id": "8d481addd5ba41bdb177714ff1f9ca52",
+    "ready_at": "2026-12-03T14:23:32.759263+00:00",
+    "snapshot": "snap-02842154f9a325a0d",
+    "image": "ami-01f47258f1757ea5c",
+    "instance": "i-04dc08f957611a743",
+    "whole_disk_readback": {
+      "sha256": "ba7818fe7710de5f2b0707ac6404b8f2e7fb5e077df394d90248b8d95f8cc430",
+      "bytes": 17179869184
+    },
+    "network_mode": "borrowed_original_Sova_VPC_with_separate_SG",
+    "new_VPC_creation_qualified": false,
+    "objects": {
+      "versions": 6,
+      "at": "2026-12-03T14:20:51.692527+00:00"
+    },
+    "image_manifests": 3,
+    "secret_versions": 7,
+    "guest": {
+      "db_system_id": "7709720208587968539",
+      "counts": [
+        1,
+        1,
+        1
+      ],
+      "output_sha256": "ff5623e776c6950b5a39b512da54a9994bb93d7c4221626ea89d3e39ee09de09",
+      "command": "4efb4870-9870-413e-b7f3-86e3ddcd7013",
+      "verified_at": "2026-12-03T14:22:17.801419+00:00"
+    },
+    "application": {
+      "TLS_verified": true,
+      "HTTP_status": 200,
+      "deployment_digest_verified": true,
+      "database_rows_preserved": true,
+      "command": "b6bea4a6-e1d2-483d-9a9c-40a1caf1610a",
+      "expires_at": "2026-12-03T15:22:17.808812+00:00",
+      "at": "2026-12-03T14:22:32.598457+00:00"
+    },
+    "earlier_resources": {
+      "audit_objects": 411,
+      "probe_secrets": 2,
+      "at": "2026-12-03T14:23:32.753290+00:00"
+    },
+    "trial_cleanup_completed": true
+  },
+  "cleanup": {
+    "completed_with_explicit_retention": true,
+    "completed_at": "2026-12-03T14:40:31.630121+00:00",
+    "primary_resources_deleted": true,
+    "all_cloud_resources_deleted": false,
+    "receipt_sha256": "dfc3b66591eff18a685bedac639d5feb81b6d00185cb701c7b38a5a1751b2e98",
+    "retained_legacy_security_groups": [
+      "sg-07c54888e1ac07772",
+      "sg-0f4e20f6f95e1eba0"
+    ],
+    "retention_decision": "user_confirmed_preserve_shared_rules_and_two_groups",
+    "shared_policy": {
+      "at": "2026-12-03T14:41:49.750893+00:00",
+      "shared_group": "sg-0ced6f1f02aa791c5",
+      "all_shared_rules_unchanged": true,
+      "removed_shared_rules": 0
+    }
+  },
+  "independent_AWS_inventory": {
+    "at": "2026-12-03T14:35:30.153463+00:00",
+    "regions_checked": [
+      "ap-northeast-1",
+      "ap-northeast-2",
+      "ap-northeast-3",
+      "ap-south-1",
+      "ap-southeast-1",
+      "ap-southeast-2",
+      "ca-central-1",
+      "eu-central-1",
+      "eu-north-1",
+      "eu-west-1",
+      "eu-west-2",
+      "eu-west-3",
+      "sa-east-1",
+      "us-east-1",
+      "us-east-2",
+      "us-west-1",
+      "us-west-2"
+    ],
+    "errors": [],
+    "remaining_by_kind": {
+      "volumes": 0,
+      "snapshots": 0,
+      "images": 0,
+      "vpcs": 0,
+      "security_groups": 2,
+      "addresses": 0,
+      "interfaces": 0,
+      "rds": 0,
+      "load_balancers": 0,
+      "repositories": 0,
+      "nonterminated_instances": 0,
+      "eks": 0,
+      "active_secrets": 0
+    },
+    "sova_buckets": 0,
+    "sova_roles": 0,
+    "sova_instance_profiles": 0,
+    "secrets_scheduled_for_deletion": 6,
+    "ecs_task_definitions": {
+      "ACTIVE": 0,
+      "INACTIVE": 0,
+      "DELETE_IN_PROGRESS": 3
+    },
+    "running_sova_tasks": 0
+  },
+  "local_VM": {
+    "at": "2026-12-03T14:42:23.656496+00:00",
+    "VM": "sova-rke2-target",
+    "machine_id": "a789f623bca040989f282881d9a21654",
+    "namespace_uids": {
+      "kube-system": "9de35591-57a3-4759-bd73-6340e2de0b61",
+      "sj-b0be270e62": "565b91c4-4f6e-4d06-94c6-9f8803afa6c9"
+    },
+    "native_control_counts": [
+      0,
+      0,
+      0
+    ],
+    "observation_only": true
+  },
+  "not_qualified": {
+    "fresh_VPC_to_VM_full_cold_up_E2E": true,
+    "full_product_migration": true,
+    "closed_LUKS_unlock_or_VM_reboot": true,
+    "offsite_disaster_recovery": true,
+    "actual_model_call": true
+  }
+}
