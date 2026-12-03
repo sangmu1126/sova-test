@@ -110,6 +110,13 @@ def main(argv=None):
     pricing.add_argument("quotation")
     pricing.add_argument("--expect-digest", required=True)
     pricing.add_argument("--as-of", help="Explicit evaluation time for archival or synthetic inputs")
+    intake = commands.add_parser(
+        "platform-intake", help="Prepare six-area evidence requirements for bound workload units",
+    )
+    intake.add_argument("scenario")
+    intake.add_argument("binding")
+    intake.add_argument("--expect-digest", required=True)
+    intake.add_argument("--as-of", help="Explicit evaluation time for archival or synthetic inputs")
     commands.add_parser("dependency-example", help="Print a synthetic shared-write snapshot; coverage stays unverified")
     boundary = commands.add_parser("boundary-analyze", help="Analyze an unsigned local dependency snapshot; never registers or authorizes a unit")
     boundary.add_argument("contract")
@@ -160,6 +167,18 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         now = datetime.now(timezone.utc)
+        if args.command == "platform-intake":
+            from sova.application.platform_forecast import MAX_FORECAST_BYTES
+            from sova.application.platform_intake import build_placement_intake
+
+            result = build_placement_intake(
+                read_document(args.scenario, limit=MAX_FORECAST_BYTES),
+                read_document(args.binding, limit=MAX_FORECAST_BYTES),
+                expect_digest=args.expect_digest,
+                now=datetime.fromisoformat(args.as_of) if args.as_of else now,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
         if args.command == "platform-price":
             from sova.application.platform_forecast import MAX_FORECAST_BYTES
             from sova.application.platform_pricing import compare_placement_prices
