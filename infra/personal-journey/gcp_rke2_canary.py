@@ -274,6 +274,7 @@ User=sova-app
 Group=sova-app
 WorkingDirectory=/opt/sova
 Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=HOME=/run/sova-home
 ExecStart=/usr/bin/python3 -m uvicorn sova.qualification.order_runtime:create_app --factory --host 127.0.0.1 --port 8080 --no-access-log --no-proxy-headers --ssl-certfile /run/sova/server.pem --ssl-keyfile /run/sova/server-key.pem
 NoNewPrivileges=true
 PrivateTmp=true
@@ -284,7 +285,10 @@ WantedBy=multi-user.target
 """
     script = ["set -euo pipefail", "umask 027", "test \"$(cat /var/lib/sova-gcp-qualification/identity)\" = " + config.run_id,
               "id -u sova-app >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin sova-app",
-              "install -d -m 0750 -o root -g sova-app /run/sova", "install -d -m 0750 -o root -g postgres /etc/sova-pg"]
+              # libpq consults HOME for optional client credentials. Keep the
+              # protected real home sealed and give the service an empty one.
+              "install -d -m 0750 -o root -g sova-app /run/sova /run/sova-home",
+              "install -d -m 0750 -o root -g postgres /etc/sova-pg"]
 
     def put(path, value, group="root", mode="0644"):
         data = base64.b64encode(value).decode()
