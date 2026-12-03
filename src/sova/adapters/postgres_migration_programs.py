@@ -12,7 +12,7 @@ from sova.application.migration_phases import (
     compile_migration_phase,
     phase_action_digest,
 )
-from sova.domain.contracts import ContractError, digest, identifier
+from sova.domain.contracts import ContractError, ResourceScope, digest, identifier
 from sova.ports.plans import RecordNotFound, RepositoryConflict
 
 
@@ -339,6 +339,96 @@ class PostgresMigrationProgramRepository:
             return self._get_binding(
                 conn, application_id, plan_id, action_registry=action_registry
             )
+
+    def _placement_intake(self, conn, application_id, plan_id):
+        row = conn.execute(
+            """SELECT i.plan_digest,i.program_digest,i.scenario_digest,i.intake_digest,i.unit_id,
+                      i.registered_by,i.registered_at,p.plan_digest,p.program_digest
+               FROM sova_control.placement_intake_bindings i
+               JOIN sova_control.migration_phase_bindings p USING(tenant_id,application_id,plan_id)
+               WHERE i.tenant_id=%s AND i.application_id=%s AND i.plan_id=%s""",
+            (self.tenant_id, application_id, plan_id),
+        ).fetchone()
+        if row is None:
+            raise RecordNotFound("Placement intake binding not found")
+        if row[:2] != row[7:]:
+            raise ContractError("Registered intake differs from the stored phase")
+        return {
+            "application_id": application_id, "plan_id": plan_id, "plan_digest": row[0],
+            "program_digest": row[1], "scenario_digest": row[2], "binding_digest": row[3],
+            "unit_id": row[4], "registered_by": row[5], "registered_at": row[6].isoformat(),
+            "authorizes_execution": False,
+        }
+
+    def save_placement_intake(self, application_id, plan_id, *, intake, unit, actor_id):
+        """Register a server-derived intake and refuse reattachment to another draft."""
+        identifier(application_id, "application ID")
+        identifier(plan_id, "plan ID")
+        identifier(actor_id, "intake registrar")
+        scenario_digest, intake_digest = digest(intake["scenario_digest"]), digest(intake["binding_digest"])
+        unit_id = identifier(unit["id"], "intake unit")
+        program_digest = digest(unit["program_digest"])
+        source, target = (ResourceScope(**unit[key]) for key in ("source_scope", "target_scope"))
+        self.lifecycle.require_scope(source)
+        self.lifecycle.require_scope(target)
+        if (source.application_id, target.application_id) != (application_id, application_id):
+            raise ContractError("Intake belongs to another application")
+        with self.lifecycle.transaction() as conn:
+            row = conn.execute(
+                """SELECT plan_digest,program_digest,clock_timestamp()
+                   FROM sova_control.migration_phase_bindings
+                   WHERE tenant_id=%s AND application_id=%s AND plan_id=%s""",
+                (self.tenant_id, application_id, plan_id),
+            ).fetchone()
+            if row is None:
+                raise RecordNotFound("Migration phase binding not found")
+            plan_digest, stored_program, now = row
+            if program_digest != stored_program:
+                raise ContractError("Intake differs from the stored phase program")
+            program = self._get_program(conn, application_id, stored_program)
+            plan = self.lifecycle._get_plan(conn, application_id, plan_id)
+            if (
+                (source, target) != (program.source_scope, program.target_scope)
+                or plan.fingerprint != plan_digest
+                or not program.issued_at <= now < min(plan.valid_until, program.valid_until)
+            ):
+                raise ContractError("Intake scope or phase validity does not match")
+            attached = conn.execute(
+                """INSERT INTO sova_control.placement_intake_bindings
+                   (tenant_id,application_id,plan_id,plan_digest,program_digest,scenario_digest,intake_digest,unit_id,registered_by)
+                   VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT DO NOTHING RETURNING plan_id""",
+                (self.tenant_id, application_id, plan_id, plan_digest, program_digest,
+                 scenario_digest, intake_digest, unit_id, actor_id),
+            ).fetchone()
+            current = self._placement_intake(conn, application_id, plan_id)
+            if (current["scenario_digest"], current["binding_digest"], current["unit_id"]) != (
+                scenario_digest, intake_digest, unit_id,
+            ):
+                raise RepositoryConflict("Placement intake binding cannot be replaced")
+            if attached:
+                self.lifecycle.audit(
+                    conn, self.tenant_id, application_id, plan_id, "placement_intake_bound", actor_id, 1,
+                )
+            return current
+
+    def get_placement_intake(self, application_id, plan_id):
+        identifier(application_id, "application ID")
+        identifier(plan_id, "plan ID")
+        with self.lifecycle.transaction() as conn:
+            return self._placement_intake(conn, application_id, plan_id)
+
+    def authenticate_placement_intake(self, scope, plan_id, unit_id, intake_digest):
+        self.lifecycle.require_scope(scope)
+        with self.lifecycle.transaction() as conn:
+            registered = self._placement_intake(conn, scope.application_id, plan_id)
+            program = self._get_program(conn, scope.application_id, registered["program_digest"])
+            if (
+                scope != program.target_scope or registered["unit_id"] != unit_id
+                or registered["binding_digest"] != digest(intake_digest)
+            ):
+                raise ContractError("Placement intake binding differs from registered unit")
+            return True
 
     def _get_binding(self, conn, application_id, plan_id, *, action_registry):
         registry_digest = phase_action_digest(action_registry)

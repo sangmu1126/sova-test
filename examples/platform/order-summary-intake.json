@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "scenario_digest": "aef34938f358dd2b5ecae5cadce9cd5281e87f8a3e568ecef379e04196e1ae75",
+  "candidate_id": "onprem-rke2",
+  "tenant": "offline-orders",
+  "issued_at": "2026-12-04T01:00:00+09:00",
+  "valid_until": "2026-12-04T02:00:00+09:00",
+  "units": [
+    {
+      "id": "orders-service",
+      "members": [
+        "edge",
+        "api",
+        "worker",
+        "database",
+        "objects",
+        "identity",
+        "secrets",
+        "ai",
+        "telemetry",
+        "sandbox"
+      ],
+      "source_resource": "synthetic-aws-orders-unit",
+      "target_resource": "synthetic-rke2-orders-unit",
+      "revisions": {
+        "source": "bd63ad1c99a85483bde721d2622884cdece78909f250b1c72da9f1f3758a5ae2",
+        "configuration": "7f1ea10a29e649f2cfb4487b444701763e748f868e62ccac83e2813fca652464",
+        "policy": "f51d8c76559f1f2a9475a52f9f7d92a038150b0dd24e31bd231b6f2bd1514fce",
+        "environment": "7d7305e78925c8b614c4306e47204ef8a9069068203e1114a73528aa5869a1c6"
+      }
+    }
+  ]
+}

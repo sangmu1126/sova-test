@@ -26,6 +26,7 @@ from sova.adapters.postgres_compiled_plans import PostgresCompiledPlans
 from sova.adapters.postgres_evidence_observations import PostgresEvidenceObservations
 from sova.adapters.postgres_handoff_authority import PostgresHandoffAuthority
 from sova.adapters.postgres_handoff_claims import PostgresHandoffClaims
+from sova.adapters.postgres_migration_programs import PostgresMigrationProgramRepository
 from sova.adapters.postgres_operations import PostgresOperationRepository
 from sova.adapters.postgres_plans import PostgresLifecycleRepository
 from sova.adapters.postgres_registrations import PostgresRegistrations
@@ -36,6 +37,7 @@ from sova.adapters.signed_evidence_codec import decode_envelope
 from sova.application.change_monitor import ChangeImpactSource
 from sova.application.handoff_admission import HandoffAdmission
 from sova.application.handoff_coordinator import HandoffCoordinator, SignedObligationEvidence
+from sova.application.platform_intake import build_placement_intake, placement_intake_unit
 from sova.application.registry_authentication import postgres_registry_authenticator
 from sova.application.signed_evidence import SignedEvidenceAuthority
 from sova.domain.contracts import ContractError, identifier, utc
@@ -43,6 +45,7 @@ from sova.domain.operations import OperationRequest
 from sova.domain.plan_compiler import compile_revision, compile_failback
 from sova.domain.plan_lowering import lower_plan
 from sova.domain.plans import PlanApproval, PlanPurpose
+from sova.ports.plans import RecordNotFound
 from sova.service.recovery_status import read_status
 from sova.service import workspace
 
@@ -260,6 +263,31 @@ class ControlPlane:
             raise Forbidden("The verifier requester cannot approve this key")
         return store.approve(request_id, approval_id=document["approval_id"], actor=principal.subject,
                              expected_digest=document["request_digest"])
+
+    def register_placement_intake(self, principal, application_id, plan_id, *,
+                                  scenario, binding, scenario_digest, unit_id):
+        tenant = self._require(principal, Role.REGISTRAR)
+        intake = build_placement_intake(
+            scenario, binding, expect_digest=scenario_digest, now=self.clock(),
+        )
+        unit = placement_intake_unit(intake, unit_id)
+        if unit["target_scope"]["tenant_id"] != tenant:
+            raise Forbidden("The intake belongs to another tenant")
+        repository = PostgresMigrationProgramRepository(self._lifecycle(tenant))
+        try:
+            return repository.save_placement_intake(
+                application_id, plan_id, intake=intake, unit=unit, actor_id=principal.subject,
+            )
+        except RecordNotFound as exc:
+            raise NotFound("No migration phase with this plan") from exc
+
+    def placement_intake(self, principal, application_id, plan_id):
+        tenant = self._require(principal, *Role)
+        repository = PostgresMigrationProgramRepository(self._lifecycle(tenant))
+        try:
+            return repository.get_placement_intake(application_id, plan_id)
+        except RecordNotFound as exc:
+            raise NotFound("No placement intake with this plan") from exc
 
     def attest(self, principal, envelope_document):
         """Ingest a signed registry attestation; its signature and the signer's

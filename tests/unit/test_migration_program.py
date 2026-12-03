@@ -110,8 +110,8 @@ def test_authority_rejection_happens_before_readiness_success(program, now):
     service = MigrationReadinessService(
         program_provider=lambda _: program,
         evidence_provider=lambda _: records(program, now),
-        authorize=Mock(),
-        authenticate_program=Mock(),
+        authorize=Mock(return_value=None),
+        authenticate_program=Mock(return_value=None),
         authenticate_evidence=authenticate,
         clock=lambda: now,
     )
@@ -131,10 +131,28 @@ def test_source_access_does_not_authorize_reading_target_evidence(program, now):
         program_provider=lambda _: program,
         evidence_provider=provider,
         authorize=authorize,
-        authenticate_program=Mock(),
+        authenticate_program=Mock(return_value=None),
         authenticate_evidence=Mock(),
         clock=lambda: now,
     )
     with pytest.raises(PermissionError):
         service.assess("operator", program.source_scope, Gate.PREFLIGHT)
     provider.assert_not_called()
+
+
+@pytest.mark.parametrize("denied", ["authorize", "authenticate_program", "authenticate_evidence"])
+def test_explicit_false_cannot_satisfy_readiness_authority(program, now, denied):
+    checks = {
+        "authorize": lambda *_: True,
+        "authenticate_program": lambda item: item,
+        "authenticate_evidence": lambda item: item,
+    }
+    checks[denied] = lambda *_: False
+    service = MigrationReadinessService(
+        program_provider=lambda _: program,
+        evidence_provider=lambda _: records(program, now),
+        clock=lambda: now,
+        **checks,
+    )
+    with pytest.raises(ContractError, match="did not accept"):
+        service.assess("operator", program.source_scope, Gate.POSTFLIGHT)

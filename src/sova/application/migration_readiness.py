@@ -3,6 +3,7 @@
 from sova.domain.contracts import ContractError, utc
 from sova.domain.migration_program import MigrationProgram
 from sova.domain.evidence import EvidenceRecord
+from sova_security.contracts.authority import require_accept, require_authentication
 
 
 class MigrationReadinessService:
@@ -24,17 +25,17 @@ class MigrationReadinessService:
         self.clock = clock
 
     def assess(self, actor, scope, gate):
-        self.authorize(actor, scope, "migration:assess")
+        require_accept(self.authorize, actor, scope, "migration:assess")
         program = self.program_provider(scope)
-        self.authenticate_program(program)
         if not isinstance(program, MigrationProgram):
             raise ContractError("Typed migration program required")
+        require_authentication(self.authenticate_program, program)
         if not program.issued_at <= utc(self.clock()) < program.valid_until:
             raise ContractError("Program expired or from future")
         if scope not in (program.source_scope, program.target_scope):
             raise ContractError("Assessment scope differs from registered program")
         for endpoint in (program.source_scope, program.target_scope):
-            self.authorize(actor, endpoint, "migration:assess")
+            require_accept(self.authorize, actor, endpoint, "migration:assess")
         evidence = self.evidence_provider(program)
         if (
             type(evidence) is not tuple
@@ -43,5 +44,5 @@ class MigrationReadinessService:
         ):
             raise ContractError("Immutable evidence snapshot required")
         for record in evidence:
-            self.authenticate_evidence(record)
+            require_authentication(self.authenticate_evidence, record)
         return program.assess(evidence, gate, now=self.clock())
