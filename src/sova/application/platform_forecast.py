@@ -9,6 +9,7 @@ from sova.domain.system_graph import RelationKind, ResourceKind
 
 
 MAX_FORECAST_BYTES = 262144
+CAPACITY_DIMENSIONS = frozenset({"cpu_millicores", "memory_mib", "storage_gib"})
 LOCATION_SCOPES = frozenset(
     {
         "runtime",
@@ -35,17 +36,20 @@ COST_CATEGORIES = frozenset(
 )
 
 
-def _fields(value, fields):
-    if not isinstance(value, dict) or value.keys() != set(fields.split()):
+def _fields(value, fields, *, optional=""):
+    required = set(fields.split())
+    if not isinstance(value, dict) or not required <= value.keys() <= required | set(
+        optional.split()
+    ):
         raise ContractError("Forecast fields do not match schema")
 
 
-def _table(value, fields, key, *, minimum=0, maximum=64):
+def _table(value, fields, key, *, minimum=0, maximum=64, optional=""):
     if not isinstance(value, list) or not minimum <= len(value) <= maximum:
         raise ContractError("Forecast record count outside bounds")
     records = {}
     for row in value:
-        _fields(row, fields)
+        _fields(row, fields, optional=optional)
         name = identifier(row[key], key, limit=128)
         if name in records:
             raise ContractError("Duplicate forecast record")
@@ -75,6 +79,56 @@ def _capabilities(value, enum):
     for name, state in value.items():
         identifier(name, "capability", limit=128)
         enum(state)
+
+
+def _capacity_values(value):
+    if not isinstance(value, dict) or not value.keys() <= CAPACITY_DIMENSIONS:
+        raise ContractError("Invalid resource capacity dimensions")
+    for amount in value.values():
+        if amount is not None and (
+            type(amount) is not int or not 0 <= amount <= 10**12
+        ):
+            raise ContractError("Capacity requires a bounded nonnegative integer")
+
+
+def _evaluate_capacity(resources, topology, capacities):
+    dimensions = {
+        dimension for node in resources.values() for dimension in node.get("demand", {})
+    }
+    dimensions.update(
+        dimension for values in capacities.values() for dimension in values
+    )
+    workloads_by_environment = {}
+    for node in topology:
+        workloads_by_environment.setdefault(node["environment"], []).append(node["id"])
+    rows = []
+    for environment, workloads in sorted(workloads_by_environment.items()):
+        available = capacities.get(environment, {})
+        for dimension in sorted(dimensions):
+            limit = available.get(dimension)
+            demand = {
+                name: resources[name].get("demand", {}).get(dimension)
+                for name in workloads
+            }
+            missing = [name for name, amount in demand.items() if amount is None]
+            known = sum(amount for amount in demand.values() if amount is not None)
+            if limit is not None and known > limit:
+                state = FeatureSupport.UNSUPPORTED
+            elif missing or limit is None:
+                state = FeatureSupport.UNKNOWN
+            else:
+                state = FeatureSupport.SUPPORTED
+            rows.append(
+                {
+                    "environment": environment,
+                    "dimension": dimension,
+                    "known_demand": known,
+                    "available": limit,
+                    "missing_demand": missing,
+                    "assumption": state.value,
+                }
+            )
+    return rows
 
 
 def _validate_mapping(value, keys, destinations):
@@ -128,7 +182,7 @@ def _assumption_status(checks):
     return "ASSUMPTIONS_MET"
 
 
-def _evaluate(resources, offers, relations, source, candidate, cost):
+def _evaluate(resources, offers, relations, source, candidate, cost, capacities):
     checks = []
     topology = []
     source_environments = {offers[offer]["environment"] for offer in source.values()}
@@ -239,6 +293,14 @@ def _evaluate(resources, offers, relations, source, candidate, cost):
             }
         )
 
+    capacity = _evaluate_capacity(resources, topology, capacities)
+    for row in capacity:
+        record(
+            MigrationArea.DESTINATION,
+            f"capacity:{row['dimension']}",
+            row["environment"],
+            row["assumption"],
+        )
     unsupported = [
         c for c in checks if c["required"] and c["assumption"] == "unsupported"
     ]
@@ -263,6 +325,7 @@ def _evaluate(resources, offers, relations, source, candidate, cost):
         "incompatible": unsupported,
         "unknown": unknown,
         "checks": checks,
+        "capacity": capacity,
         "areas": {
             area.value: _assumption_status(c for c in checks if c["area"] == area)
             for area in MigrationArea
@@ -300,6 +363,7 @@ def forecast_platform(document):
     _fields(
         document,
         "version application currency horizon_months cost_basis resources relations offers source candidates",
+        optional="capacities",
     )
     if type(document["version"]) is not int or document["version"] != 1:
         raise ContractError("Unsupported forecast version")
@@ -320,12 +384,17 @@ def forecast_platform(document):
     identifier(document["cost_basis"], "cost basis", limit=512)
 
     resources = _table(
-        document["resources"], "id kind allowed_locations requirements", "id", minimum=1
+        document["resources"],
+        "id kind allowed_locations requirements",
+        "id",
+        minimum=1,
+        optional="demand",
     )
     for node in resources.values():
         ResourceKind(node["kind"])
         _location_scopes(node["allowed_locations"], allow_empty=True)
         _capabilities(node["requirements"], MigrationArea)
+        _capacity_values(node.get("demand", {}))
 
     relations = _table(
         document["relations"],
@@ -378,6 +447,11 @@ def forecast_platform(document):
         for name, offer in source.items()
     ):
         raise ContractError("Source placement has the wrong resource kind")
+    capacities = document.get("capacities", {})
+    if not isinstance(capacities, dict) or not capacities.keys() <= providers.keys():
+        raise ContractError("Capacity uses an unknown environment")
+    for pool in capacities.values():
+        _capacity_values(pool)
 
     candidates = _table(
         document["candidates"], "id placement paths cost", "id", minimum=1, maximum=16
@@ -406,6 +480,7 @@ def forecast_platform(document):
                 source,
                 candidate,
                 _cost(candidate["cost"]),
+                capacities,
             )
         )
 

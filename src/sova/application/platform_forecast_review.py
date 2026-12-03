@@ -21,13 +21,16 @@ from sova.domain.system_graph import ResourceKind
 def _compare_values(issues, subject, expected, observed, *, required):
     for field, assumption in sorted(expected.items()):
         value = observed.get(field)
-        if assumption is None or assumption == FeatureSupport.UNKNOWN:
-            status = (
-                "MISSING"
-                if value is None or value == FeatureSupport.UNKNOWN
-                else "NEW_INFORMATION"
-            )
-        elif value is None or value == FeatureSupport.UNKNOWN:
+        support_field = field == "support" or field.startswith("feature:")
+        assumption_unknown = assumption is None or (
+            support_field and assumption == FeatureSupport.UNKNOWN
+        )
+        value_unknown = value is None or (
+            support_field and value == FeatureSupport.UNKNOWN
+        )
+        if assumption_unknown:
+            status = "MISSING" if value_unknown else "NEW_INFORMATION"
+        elif value_unknown:
             status = "MISSING"
         elif value != assumption:
             status = "DIFFERS"
@@ -276,6 +279,8 @@ def review_forecast(document, readback, *, candidate_id, expect_digest):
         if "NEW_INFORMATION" in required_issues
         else "INCOMPLETE"
         if assumption_status == "NEEDS_EVIDENCE"
+        else "REVIEW_REQUIRED"
+        if assumption_status == "INCOMPATIBLE"
         else "MATCH_WITHIN_INPUT"
     )
     return {

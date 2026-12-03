@@ -110,6 +110,26 @@ def _page(title, banner, digest, content):
 def _candidate(candidate, areas, *, expanded):
     title = f"{candidate['id']} · {_label(candidate['status'])}"
     retained = ", ".join(candidate["source_providers_still_used"]) or "없음"
+    capacity = candidate["capacity"]
+    capacity_table = (
+        "<h3>환경별 용량 가정</h3>"
+        + _table(
+            ("환경", "단위", "확인된 수요", "사용 가능량", "누락 수요", "가정"),
+            [
+                (
+                    row["environment"],
+                    row["dimension"],
+                    row["known_demand"],
+                    row["available"],
+                    ", ".join(row["missing_demand"]) or "없음",
+                    _label(row["assumption"]),
+                )
+                for row in capacity
+            ],
+        )
+        if capacity
+        else ""
+    )
     body = (
         f"<p>현재 모델에서 계속 사용하는 출발지 공급자 · {_text(retained)}</p>"
         "<h3>영역별 가정</h3>"
@@ -117,6 +137,7 @@ def _candidate(candidate, areas, *, expanded):
             ("영역", "판정"),
             [(area["title"], _label(candidate["areas"][area["id"]])) for area in areas],
         )
+        + capacity_table
         + "<h3>확인할 조건</h3>"
         + _table(
             ("영역", "대상", "조건", "상태"),
@@ -207,6 +228,7 @@ def render_review(report):
     content = (
         '<section class="panel"><h2>관측 대조 결과</h2>'
         f"<p>판정 · {_text(_label(report['status']))}</p>"
+        f"<p>기존 배치 가정 · {_text(_label(report['input_assumption_status']))}</p>"
         f"<p>관측 시각 · {_text(report['observed_at'])}</p>"
         f"<p>관측 파일 <code>{_text(report['readback_digest'])}</code></p>"
         + _table(("대상", "항목", "상태", "예상", "수집 입력", "필수"), rows)

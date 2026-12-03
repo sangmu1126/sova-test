@@ -1,7 +1,7 @@
 {
   "version": 1,
   "candidate_id": "gcp-managed",
-  "scenario_digest": "6c3633a6f0c34b7c88ae73058e0fd46e7c1cc132ee3a93f1617e46fc1edc78f9",
+  "scenario_digest": "f61b551f476631bffaaf4bf514d391b71d886dfd92e75cce4a7638bbc0f91954",
   "observed_at": "2026-12-04T01:00:00+09:00",
   "resources": [
     {"id": "ai","uid": "synthetic-uid-ai-1","environment": "gcp-kr-scenario","provider": "gcp","kind": "ai","backend": "vertex-summary","locations": {"processing": ["KR"],"retention": ["JP"]},"features": {"text-summary": "supported","retention-boundary": "supported"}},

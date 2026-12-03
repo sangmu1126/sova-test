@@ -128,3 +128,25 @@ def test_omitted_area_is_reported_as_not_modeled(scenario):
     del by_id(scenario["resources"])["sandbox"]["requirements"]["restricted-egress"]
     candidate = by_id(forecast_platform(scenario)["candidates"])["gcp-managed"]
     assert candidate["areas"]["sandbox"] == "NOT_MODELED"
+
+
+def test_combined_resource_sizing_can_disqualify_an_inexpensive_candidate(scenario):
+    pool = scenario["capacities"]["gcp-kr-scenario"]
+    pool["cpu_millicores"] = 3000
+    report = forecast_platform(scenario)
+    row = by_id(report["candidates"])["gcp-managed"]
+    assert row["status"] == "INCOMPATIBLE"
+    cpu = next(c for c in row["capacity"] if c["dimension"] == "cpu_millicores")
+    assert cpu["known_demand"] > 3000
+    assert cpu["assumption"] == "unsupported"
+    assert row["id"] not in report["cost_comparison"]["eligible"]
+
+
+def test_missing_demand_is_neither_zero_nor_a_capacity_pass(scenario):
+    by_id(scenario["resources"])["api"]["demand"]["memory_mib"] = None
+    row = by_id(forecast_platform(scenario)["candidates"])["gcp-managed"]
+    memory = next(c for c in row["capacity"] if c["dimension"] == "memory_mib")
+    assert row["status"] == "NEEDS_EVIDENCE"
+    assert memory["missing_demand"] == ["api"]
+    assert memory["known_demand"] > 0
+    assert memory["assumption"] == "unknown"
