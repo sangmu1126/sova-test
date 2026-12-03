@@ -21,6 +21,14 @@ from sova.application.kubernetes_discovery import KubernetesDiscovery
 from sova.adapters.kubernetes.posture import posture_projection
 
 
+def _workspace_attachments(args, limit):
+    return {
+        name: read_document(path, limit=limit)
+        for name in ("observation", "quotation", "intake")
+        if (path := getattr(args, name))
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="sova",
@@ -74,6 +82,7 @@ def main(argv=None):
     workspace.add_argument("--readback")
     workspace.add_argument("--observation")
     workspace.add_argument("--quotation")
+    workspace.add_argument("--intake")
     workspace.add_argument("--as-of", help="Explicit evaluation time for archival or synthetic evidence")
     capture = commands.add_parser(
         "platform-capture", help="Bind local environment exports and assemble a readback",
@@ -87,6 +96,7 @@ def main(argv=None):
     capture.add_argument("--format", choices=("report", "readback", "workspace"), default="report")
     capture.add_argument("--observation", help="Attach an HTTP observation comparison to workspace output")
     capture.add_argument("--quotation", help="Attach priced estimates to workspace output")
+    capture.add_argument("--intake", help="Attach scoped acceptance requirements to workspace output")
     search = commands.add_parser(
         "platform-search", help="Search bounded placement choices using a local path catalog",
     )
@@ -223,7 +233,7 @@ def main(argv=None):
 
             if len(args.fragments) > 16:
                 raise ContractError("Too many capture fragments")
-            if (args.observation or args.quotation) and args.format != "workspace":
+            if (args.observation or args.quotation or args.intake) and args.format != "workspace":
                 raise ContractError("Attached evidence requires workspace output")
             scenario = read_document(args.scenario, limit=MAX_FORECAST_BYTES)
             observed_now = datetime.fromisoformat(args.as_of) if args.as_of else now
@@ -239,17 +249,9 @@ def main(argv=None):
             elif args.format == "workspace":
                 from sova.application.platform_workspace import build_workspace
 
-                observation = (
-                    read_document(args.observation, limit=MAX_FORECAST_BYTES)
-                    if args.observation else None
-                )
-                quotation = (
-                    read_document(args.quotation, limit=MAX_FORECAST_BYTES)
-                    if args.quotation else None
-                )
                 workspace = build_workspace(
-                    scenario, readback=result["readback"], observation=observation,
-                    quotation=quotation, observed_now=observed_now,
+                    scenario, readback=result["readback"], observed_now=observed_now,
+                    **_workspace_attachments(args, MAX_FORECAST_BYTES),
                 )
                 workspace["capture"] = {
                     "candidate_id": args.candidate,
@@ -271,16 +273,10 @@ def main(argv=None):
             readback = (
                 read_document(args.readback, limit=MAX_FORECAST_BYTES) if args.readback else None
             )
-            observation = (
-                read_document(args.observation, limit=MAX_FORECAST_BYTES) if args.observation else None
-            )
-            quotation = (
-                read_document(args.quotation, limit=MAX_FORECAST_BYTES) if args.quotation else None
-            )
             observed_now = datetime.fromisoformat(args.as_of) if args.as_of else now
             print(json.dumps(build_workspace(
-                scenario, readback=readback, observation=observation,
-                quotation=quotation, observed_now=observed_now,
+                scenario, readback=readback, observed_now=observed_now,
+                **_workspace_attachments(args, MAX_FORECAST_BYTES),
             ),
                              ensure_ascii=False, separators=(",", ":")))
             return 0

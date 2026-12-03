@@ -5,6 +5,7 @@ from hashlib import sha256
 from sova.application.plan_rehearsal import SCENARIOS, rehearse_outcome, rehearse_plan
 from sova.application.platform_forecast import forecast_platform
 from sova.application.platform_forecast_review import review_forecast
+from sova.application.platform_intake import build_placement_intake
 from sova.application.platform_observability import compare_placement_observations
 from sova.application.platform_pricing import compare_placement_prices, price_after_review
 from sova.domain.contracts import ContractError, canonical_json
@@ -185,7 +186,9 @@ def _rehearsal(placement, forecast, source, comparison, observability):
     }
 
 
-def build_workspace(scenario, *, readback=None, observation=None, quotation=None, observed_now=None):
+def build_workspace(
+    scenario, *, readback=None, observation=None, quotation=None, intake=None, observed_now=None,
+):
     forecast = forecast_platform(scenario)
     source = {
         row["source_environment"]
@@ -204,7 +207,7 @@ def build_workspace(scenario, *, readback=None, observation=None, quotation=None
             expect_digest=forecast["scenario_digest"],
         )
     observability = None
-    if (observation is not None or quotation is not None) and observed_now is None:
+    if any(item is not None for item in (observation, quotation, intake)) and observed_now is None:
         raise ContractError("An evidence evaluation time is required")
     if observation is not None:
         observability = compare_placement_observations(
@@ -226,6 +229,9 @@ def build_workspace(scenario, *, readback=None, observation=None, quotation=None
             if evidence and evidence["status"] != accepted
         }
         pricing = price_after_review(pricing, blocked=blocked)
+    handoff_intake = None if intake is None else build_placement_intake(
+        scenario, intake, expect_digest=forecast["scenario_digest"], now=observed_now,
+    )
     return {
         "schema_version": 1,
         "mode": "offline_placement_workspace",
@@ -233,6 +239,7 @@ def build_workspace(scenario, *, readback=None, observation=None, quotation=None
         "review": comparison,
         "observability": observability,
         "pricing": pricing,
+        "intake": handoff_intake,
         "rehearsals": [
             _rehearsal(
                 placement, forecast, source,

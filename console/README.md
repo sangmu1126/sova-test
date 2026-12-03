@@ -42,6 +42,8 @@ sova platform-workspace examples/platform/order-summary-forecast.json \
 
 `--quotation examples/platform/order-summary-quotations.json`을 추가하면 입력 견적별 비교로 전환한다. 파일에서 누락된 환경 비용은 비어 있는 상태로 남는다. 첨부한 관측이나 구성 대조를 통과하지 못한 후보는 견적 내역을 계속 표시하되 비용 순위에 포함하지 않는다. 같은 파일에 견적과 관측을 넣을 때는 선언한 업무량 해시가 같아야 한다.
 
+`--intake examples/platform/order-summary-intake.json --as-of 2026-12-04T01:03:00+09:00`을 추가하면 선택 후보의 실환경 인수 조건을 여섯 영역으로 볼 수 있다. 이 화면에는 단계별로 필요한 검증과 승인 전 조율할 쓰기 관계를 표시한다. 로컬에서 실행한 리허설은 여기에 인증된 증거를 추가하지 않는다.
+
 서버 없이 같은 화면을 열려면 빌드한 정적 파일과 검토 JSON을 한 HTML로 묶는다.
 
 ```sh

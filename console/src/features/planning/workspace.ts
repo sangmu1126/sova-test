@@ -1,3 +1,6 @@
+import { validIntake } from "./intake";
+import type { Intake } from "./intake";
+
 export const MAX_WORKSPACE_BYTES = 4 * 1024 * 1024;
 
 export const scenarios = {
@@ -31,6 +34,7 @@ type Dependency = {
   support: string;
   cross_environment: boolean;
   path_binding: string;
+  kind?: string;
   required?: boolean;
 };
 export type Candidate = {
@@ -161,6 +165,7 @@ export type Workspace = {
   capture?: Capture;
   observability?: ObservationComparison | null;
   pricing?: PricingComparison | null;
+  intake?: Intake | null;
   rehearsals: RehearsalSelection[];
 };
 
@@ -211,6 +216,7 @@ function validCandidate(value: unknown) {
       (row) =>
         fields(row, ["id", "from", "to", "support", "path_binding"]) &&
         typeof row.cross_environment === "boolean" &&
+        (row.kind === undefined || text(row.kind)) &&
         (row.required === undefined || typeof row.required === "boolean") &&
         ["supported", "unsupported", "unknown"].includes(String(row.support)) &&
         ["matched", "stale", "missing"].includes(String(row.path_binding)),
@@ -699,6 +705,7 @@ export function parseWorkspace(value: unknown): Workspace {
   if (!validObservation(value.observability, scenarioDigest, candidates))
     throw invalid();
   const observability = (value.observability ?? null) as Item | null;
+  if (!validIntake(value.intake, value.forecast, candidates)) throw invalid();
   if (
     !validPricing(
       value.pricing,

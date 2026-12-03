@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import { ArrowRight, FileUp } from "lucide-react";
 import { PlacementMap } from "./PlacementMap";
+import { PlacementIntake } from "./PlacementIntake";
 import { PlacementObservation } from "./PlacementObservation";
 import { costText, PlacementPricing, PriceSummary } from "./PlacementPricing";
 import {
@@ -344,6 +345,7 @@ export function PlacementWorkspace() {
   const [data, setData] = useState<Workspace | null>(initial.data);
   const [candidateId, setCandidateId] = useState(
     initial.data?.review?.candidate_id ??
+      initial.data?.intake?.candidate_id ??
       initial.data?.forecast.candidates[0].id ??
       "",
   );
@@ -397,6 +399,8 @@ export function PlacementWorkspace() {
       : null;
   const pricing = data?.pricing;
   const quoted = pricing?.candidates.find((row) => row.id === candidateId);
+  const intake =
+    data?.intake?.candidate_id === candidateId ? data.intake : null;
   return (
     <section className="placement-workspace">
       <div className="page-heading">
@@ -578,6 +582,7 @@ export function PlacementWorkspace() {
               withheld={pricing.withheld_candidates.includes(quoted.id)}
             />
           )}
+          {intake && <PlacementIntake intake={intake} />}
           {draft?.status === "AVAILABLE" && (
             <Rehearsal key={`${generation}:${candidateId}`} draft={draft} />
           )}
