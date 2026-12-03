@@ -13,6 +13,13 @@ DEFAULT = ROOT.parents[1] / "local-dev-records/sova-cold-archive-20261203"
 
 
 def activate_restored_source(restore):
+    from environment_lifecycle import exclusive
+
+    with exclusive(ROOT / ".local-notes/environment/state"):
+        return _activate_restored_source_locked(restore)
+
+
+def _activate_restored_source_locked(restore):
     from environment_lifecycle import atomic_json, read_private
 
     if restore.state.get("phase") != "READY" or restore.state["mode"] != "recovery":

@@ -1336,7 +1336,7 @@ if __name__ == "__main__":
                 {
                     "restored": False,
                     "error_type": type(error).__name__,
-                    "originals_retained": True,
+                    "original_deletion_requested": False,
                 }
             ),
             flush=True,
