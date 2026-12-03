@@ -44,6 +44,18 @@ def test_cli_compares_cost_only_for_compatible_placements(capsys):
     assert len(report["verification_requirements"]) == 6
 
 
+def test_forecast_html_escapes_scenario_text(scenario, tmp_path, capsys):
+    scenario["application"] = "<script>alert(1)</script>"
+    path = tmp_path / "scenario.json"
+    path.write_text(json.dumps(scenario))
+    assert main(["platform-forecast", str(path), "--format", "html"]) == 0
+    html = capsys.readouterr().out
+    assert "<script>" not in html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
+    assert "Content-Security-Policy" in html
+    assert "<details open>" in html
+
+
 def test_hybrid_uses_explicit_cross_environment_path_and_preserves_source_dependencies(
     scenario,
 ):

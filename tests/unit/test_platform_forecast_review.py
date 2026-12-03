@@ -91,3 +91,28 @@ def test_unexpected_resources_do_not_expand_the_review_scope(data):
     )
     with pytest.raises(ContractError, match="outside the forecast"):
         review(data)
+
+
+def test_review_html_is_a_self_contained_report(capsys):
+    digest = json.loads(READBACK.read_text())["scenario_digest"]
+    assert (
+        main(
+            [
+                "platform-review",
+                str(SCENARIO),
+                str(READBACK),
+                "--candidate",
+                "gcp-managed",
+                "--expect-digest",
+                digest,
+                "--format",
+                "html",
+            ]
+        )
+        == 0
+    )
+    html = capsys.readouterr().out
+    assert "정책 위반" in html
+    assert "requires:location:retention" in html
+    assert "endpoint_uids" in html
+    assert "<script" not in html and "<link" not in html

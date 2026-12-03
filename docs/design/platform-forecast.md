@@ -78,6 +78,16 @@ sova platform-review examples/platform/order-summary-forecast.json \
 
 두 명령 모두 로컬 파일을 사용한다. 대조 기록에는 관측 파일 digest와 시각을 함께 표시한다. 관측 파일의 발행자 서명·현재 권한·운영 설정은 기존 수용 경로에서 확인한다. 이 예제는 합성 데이터다.
 
+### 브라우저용 검토 보고서
+
+두 명령에 `--format html`을 추가하면 브라우저에서 열 수 있는 단일 파일을 출력한다. 배치 보고서에서 후보를 펼쳐 여섯 영역의 가정, 이전 후에도 사용하는 출발지 공급자, 예상 리소스와 의존 경로를 확인할 수 있다. 대조 보고서는 예상값과 파일의 입력값을 나란히 표시한다.
+
+```sh
+sova platform-forecast examples/platform/order-summary-forecast.json --format html > forecast.html
+```
+
+보고서는 외부 스크립트·폰트·웹 서버를 사용하지 않는다. 기본 출력은 기존 자동화에 사용할 수 있는 JSON이다.
+
 ## 적용 범위
 
 현재 버전은 명시적으로 제공한 후보를 비교한다. 모든 영역의 자동 배치 탐색, 클라우드 가격 조회, 실제 용량·지연·가용성 측정, provider 자격 발급은 후속 단계다. 배치 예측 뒤 계획의 상태를 확인하려면 [이전 리허설](../contract-foundation.md#로컬-리허설), 요청 결과의 누락·중복을 확인하려면 [로컬 주문 대조](../migration-production-qualification.md#로컬-주문-결과-대조)를 사용한다.

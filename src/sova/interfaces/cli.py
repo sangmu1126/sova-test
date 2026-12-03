@@ -58,6 +58,7 @@ def main(argv=None):
         help="Compare expected resource placements and dependency paths from a local scenario",
     )
     forecast.add_argument("scenario")
+    forecast.add_argument("--format", choices=("json", "html"), default="json")
     review = commands.add_parser(
         "platform-review", help="Compare a forecast with a supplied local resource snapshot",
     )
@@ -65,6 +66,7 @@ def main(argv=None):
     review.add_argument("readback")
     review.add_argument("--candidate", required=True)
     review.add_argument("--expect-digest", required=True)
+    review.add_argument("--format", choices=("json", "html"), default="json")
     commands.add_parser("dependency-example", help="Print a synthetic shared-write snapshot; coverage stays unverified")
     boundary = commands.add_parser("boundary-analyze", help="Analyze an unsigned local dependency snapshot; never registers or authorizes a unit")
     boundary.add_argument("contract")
@@ -130,7 +132,13 @@ def main(argv=None):
                 )
             else:
                 result = forecast_platform(scenario)
-            print(json.dumps(result, ensure_ascii=False, indent=2))
+            if args.format == "html":
+                from sova.interfaces.platform_report import render_forecast, render_review
+
+                formatter = render_review if args.command == "platform-review" else render_forecast
+                print(formatter(result))
+            else:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
         if args.command in ("plan-explain", "plan-rehearse"):
             from sova.application.plan_explanation import (
