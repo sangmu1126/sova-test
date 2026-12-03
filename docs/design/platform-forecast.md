@@ -7,7 +7,8 @@ flowchart LR
     contract["서비스 요구와 의존성"] --> forecast["배치 예측과 후보 비교"]
     aws["AWS 제공 기능"] --> forecast
     gcp["GCP 제공 기능"] --> forecast
-    onprem["온프렘 제공 기능"] --> forecast
+    azure["Azure 제공 기능"] --> forecast
+    onprem["온프렘 Linux VM · RKE2 제공 기능"] --> forecast
     forecast --> review["예상 배치와 관측 대조"]
     observed["환경별 관측 파일"] --> review
     review --> handoff["검증 자료 준비와 기존 이전 절차"]
@@ -57,7 +58,19 @@ flowchart LR
 sova platform-forecast examples/platform/order-summary-forecast.json
 ```
 
-실제 배치를 구성하기 전, JSON의 `scenario_digest`를 검토 기록에 함께 남긴다. AWS 기준선, GCP 관리형, 온프렘, AWS와 GCP를 함께 쓰는 안, 연결이 미확인인 혼합 배치, 위치 조건을 위반한 저가 배치를 비교할 수 있다. 예제에서 저가 배치가 제외되는 이유는 AI 처리·보존·경유 위치이며, 온프렘은 AI 보존 위치와 통제 가정이 미확정이다. 운영 인력 비용도 아직 입력되지 않았다.
+실제 배치를 구성하기 전, JSON의 `scenario_digest`를 검토 기록에 함께 남긴다. 10개 배치 후보는 주문 API·첨부·AI 요약에 필요한 같은 10개 구성 요소와 10개 의존 관계를 비교한다. AWS 기준선, GCP 관리형, AWS·GCP 혼합과 함께 다음 배치를 확인할 수 있다.
+
+| 배치 | 예상 구성 | 예제 판정 |
+| --- | --- | --- |
+| Azure 관리형 (`azure-managed`) | Application Gateway, Container Apps, PostgreSQL Flexible Server, Azure Blob용 앱 어댑터, Entra OIDC, Key Vault, Azure OpenAI 지리 범위 배포, OpenTelemetry, Harbor 실행기 | 입력 가정 충족 |
+| 온프렘 Linux VM (`onprem`) | VM 컨테이너 런타임, PostgreSQL, S3 호환 저장소, 로컬 추론 | AI 보존 위치와 통제 가정 미확정. 운영 인력 비용도 미입력 |
+| 온프렘 RKE2 (`onprem-rke2`) | RKE2 앱과 작업자, PostgreSQL, S3 호환 저장소, OIDC, OpenBao, 로컬 추론, OpenTelemetry, Harbor 실행기 | 입력 가정 충족. VM과 다른 용량·운영비 적용 |
+| Azure·온프렘 혼합 (`hybrid-azure-onprem`) | Azure에 진입점·앱·작업자·신원·비밀·관측·실행기, RKE2에 PostgreSQL·첨부 저장소·AI | 필수 경로 네 개의 연결·경유 위치·인증 TLS 근거가 미확정 |
+| Azure Global AI (`azure-global-ai-outside-policy`) | Azure 관리형 배치에서 AI 배포만 교체 | 처리 위치에 허용 범위 밖 국가가 있는 입력을 차단. 보존 위치는 독립적으로 평가 |
+
+Azure Blob은 앱 어댑터 사용을 가정한다. OIDC 로그, DB와 객체 백업, AI 보존, 키 백업의 위치는 이 예제의 합성 입력이다. 한국 내 Azure OpenAI 모델 가용성도 배포 전에 별도로 확인해야 한다. Global AI 예제의 한국·일본은 국내 처리 조건을 시험하는 입력이며 서비스의 전체 처리 범위를 나타내지 않는다. [Microsoft Foundry 처리·보존 위치](https://learn.microsoft.com/en-us/azure/foundry/responsible-ai/openai/data-privacy?+tabs=azure-portal&view=foundry-classic)
+
+혼합 배치는 DB·객체·AI 호출의 앱 쪽 경계부터 온프렘 대상까지 따로 확인한다. 현장 인수에서는 승인된 경유 구간, 양쪽 신원과 TLS 검증, 경로 장애 시 쓰기 보류·재시도, 로그의 민감정보 제거·보존 위치를 확인한다. RKE2의 용량 합계는 예제 수요와 비교한 결과다. 실제 초기 인수에는 노드 장애 시 여유분, 저장소 복구, 추론 가속기와 모델 용량 확인이 필요하다.
 
 ### 대응 환경에서 수집한 파일과 비교
 
@@ -65,10 +78,12 @@ sova platform-forecast examples/platform/order-summary-forecast.json
 sova platform-review examples/platform/order-summary-forecast.json \
   examples/platform/order-summary-readback.json \
   --candidate gcp-managed \
-  --expect-digest f61b551f476631bffaaf4bf514d391b71d886dfd92e75cce4a7638bbc0f91954
+  --expect-digest aef34938f358dd2b5ecae5cadce9cd5281e87f8a3e568ecef379e04196e1ae75
 ```
 
 대조 파일의 후보 ID와 시나리오 digest는 검토할 값과 같아야 한다. 리소스의 환경·provider·백엔드·종류와 위치·기능을 비교하고, 연결 기록의 양쪽 UID를 해당 리소스와 대조한다. 다른 계획의 파일이나 범위 밖 리소스는 거부한다. 예제 대조에서는 AI 보존 위치가 정책을 위반하고, DB 백업 위치가 빠져 있고, API→DB 연결 기록은 교체 전 UID를 참조한다.
+
+Azure·온프렘 혼합 배치는 같은 명령에서 대조 파일을 `examples/platform/azure-onprem-readback.json`으로, 후보 ID를 `hybrid-azure-onprem`으로 바꾼다. 온프렘 DB 백업 위치 누락과 Azure API→온프렘 DB 경로의 과거 UID를 함께 표시한다. 객체·AI·작업자 DB의 연결 근거도 미확정으로 유지한다.
 
 | 상태 | 필요한 조치 |
 | --- | --- |

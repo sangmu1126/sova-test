@@ -84,6 +84,40 @@ def test_backup_location_cannot_be_inferred_from_primary(scenario):
     )
 
 
+def test_azure_and_onprem_compare_the_same_service_contract(scenario):
+    report = forecast_platform(scenario)
+    candidates = by_id(report["candidates"])
+    azure = candidates["azure-managed"]
+    rke2 = candidates["onprem-rke2"]
+    vm = candidates["onprem"]
+    assert azure["status"] == rke2["status"] == "ASSUMPTIONS_MET"
+    assert vm["status"] == "NEEDS_EVIDENCE"
+    for row, provider in ((azure, "azure"), (rke2, "on_prem"), (vm, "on_prem")):
+        assert set(by_id(row["resources"])) == set(by_id(scenario["resources"]))
+        assert {resource["provider"] for resource in row["resources"]} == {provider}
+    assert by_id(vm["resources"])["api"]["backend"] != by_id(rke2["resources"])["api"]["backend"]
+    assert {row["environment"] for row in rke2["capacity"]} == {"rke2-kr-scenario"}
+
+
+def test_azure_global_processing_and_hybrid_network_proof_affect_eligibility(scenario):
+    report = forecast_platform(scenario)
+    candidates = by_id(report["candidates"])
+    global_ai = candidates["azure-global-ai-outside-policy"]
+    assert global_ai["status"] == "INCOMPATIBLE"
+    assert [(row["subject"], row["code"]) for row in global_ai["incompatible"]] == [
+        ("ai", "location:processing"),
+    ]
+    hybrid = candidates["hybrid-azure-onprem"]
+    assert hybrid["status"] == "NEEDS_EVIDENCE"
+    assert {
+        row["id"] for row in hybrid["dependencies"] if row["cross_environment"]
+    } == {"api-db", "worker-db", "api-objects", "api-ai", "worker-ai-optional"}
+    assert {
+        row["subject"] for row in hybrid["unknown"] if row["code"] == "dependency-path"
+    } == {"api-db", "worker-db", "api-objects", "api-ai"}
+    assert not {global_ai["id"], hybrid["id"]} & set(report["cost_comparison"]["eligible"])
+
+
 def test_switching_an_offering_invalidates_old_path_assumptions(scenario):
     hybrid = by_id(scenario["candidates"])["hybrid-aws-gcp"]
     hybrid["placement"]["database"] = "gcp-database"

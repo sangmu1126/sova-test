@@ -4,7 +4,7 @@
   "currency": "USD",
   "horizon_months": 12,
   "cost_basis": "같은 업무량을 가정한 12개월 합성 비용 범위. 이전과 병행 운영은 transition에 포함.",
-  "capacities": {"aws-kr-scenario": {"cpu_millicores": 20000,"memory_mib": 49152,"storage_gib": 1000},"gcp-kr-scenario": {"cpu_millicores": 16000,"memory_mib": 40960,"storage_gib": 800},"on_prem-kr-scenario": {"cpu_millicores": 12000,"memory_mib": 32768,"storage_gib": 600},"gcp-jp-scenario": {"cpu_millicores": 2500,"memory_mib": 8192,"storage_gib": 25}},
+  "capacities": {"aws-kr-scenario": {"cpu_millicores": 20000,"memory_mib": 49152,"storage_gib": 1000},"gcp-kr-scenario": {"cpu_millicores": 16000,"memory_mib": 40960,"storage_gib": 800},"on_prem-kr-scenario": {"cpu_millicores": 12000,"memory_mib": 32768,"storage_gib": 600},"gcp-jp-scenario": {"cpu_millicores": 2500,"memory_mib": 8192,"storage_gib": 25},"azure-kr-scenario": {"cpu_millicores": 18000,"memory_mib": 49152,"storage_gib": 900},"rke2-kr-scenario": {"cpu_millicores": 14000,"memory_mib": 40960,"storage_gib": 700}},
   "resources": [
     {"id": "edge","kind": "edge","allowed_locations": {"runtime": ["KR"]},"requirements": {"tls-routing": "destination"},"demand": {"cpu_millicores": 500,"memory_mib": 1024,"storage_gib": 0}},
     {"id": "api","kind": "service","allowed_locations": {"runtime": ["KR"]},"requirements": {"oci-runtime": "destination","request-idempotency": "migration"},"demand": {"cpu_millicores": 2000,"memory_mib": 4096,"storage_gib": 0}},
@@ -60,7 +60,28 @@
     {"id": "on_prem-ai","environment": "on_prem-kr-scenario","provider": "on_prem","kind": "ai","backend": "local-summary","locations": {"processing": ["KR"],"retention": null},"features": {"text-summary": "supported","retention-boundary": "unknown"}},
     {"id": "on_prem-telemetry","environment": "on_prem-kr-scenario","provider": "on_prem","kind": "observability","backend": "otel-gateway","locations": {"logs": ["KR"],"retention": ["KR"]},"features": {"otel-ingestion": "supported","log-redaction": "supported"}},
     {"id": "on_prem-sandbox","environment": "on_prem-kr-scenario","provider": "on_prem","kind": "service","backend": "harbor-runner","locations": {"runtime": ["KR"],"artifacts": ["KR"]},"features": {"isolated-patch-run": "supported","restricted-egress": "supported"}},
-    {"id": "gcp-ai-jp","environment": "gcp-jp-scenario","provider": "gcp","kind": "ai","backend": "vertex-summary","locations": {"processing": ["JP"],"retention": ["JP"]},"features": {"text-summary": "supported","retention-boundary": "supported"}}
+    {"id": "gcp-ai-jp","environment": "gcp-jp-scenario","provider": "gcp","kind": "ai","backend": "vertex-summary","locations": {"processing": ["JP"],"retention": ["JP"]},"features": {"text-summary": "supported","retention-boundary": "supported"}},
+    {"id": "azure-edge","environment": "azure-kr-scenario","provider": "azure","kind": "edge","backend": "azure-application-gateway","locations": {"runtime": ["KR"]},"features": {"tls-routing": "supported"}},
+    {"id": "azure-api","environment": "azure-kr-scenario","provider": "azure","kind": "service","backend": "azure-container-apps","locations": {"runtime": ["KR"]},"features": {"oci-runtime": "supported","request-idempotency": "supported"}},
+    {"id": "azure-worker","environment": "azure-kr-scenario","provider": "azure","kind": "worker","backend": "azure-container-apps-worker","locations": {"runtime": ["KR"]},"features": {"drain-inflight": "supported"}},
+    {"id": "azure-database","environment": "azure-kr-scenario","provider": "azure","kind": "database","backend": "azure-postgresql-flexible-server","locations": {"primary": ["KR"],"backup": ["KR"]},"features": {"single-writer": "supported","restore-drill": "supported","audit-readback": "supported"}},
+    {"id": "azure-objects","environment": "azure-kr-scenario","provider": "azure","kind": "storage","backend": "azure-blob-with-app-adapter","locations": {"primary": ["KR"],"backup": ["KR"]},"features": {"object-policy-denial": "supported","object-versions": "supported"}},
+    {"id": "azure-identity","environment": "azure-kr-scenario","provider": "azure","kind": "identity","backend": "microsoft-entra-oidc","locations": {"primary": ["KR"],"logs": ["KR"]},"features": {"federation": "supported","principal-boundary": "supported"}},
+    {"id": "azure-secrets","environment": "azure-kr-scenario","provider": "azure","kind": "secret","backend": "azure-key-vault","locations": {"keys": ["KR"],"backup": ["KR"]},"features": {"secret-rotation": "supported","key-protection": "supported"}},
+    {"id": "azure-ai","environment": "azure-kr-scenario","provider": "azure","kind": "ai","backend": "azure-openai-geography-deployment","locations": {"processing": ["KR"],"retention": ["KR"]},"features": {"text-summary": "supported","retention-boundary": "supported"}},
+    {"id": "azure-telemetry","environment": "azure-kr-scenario","provider": "azure","kind": "observability","backend": "otel-gateway-with-azure-monitor","locations": {"logs": ["KR"],"retention": ["KR"]},"features": {"otel-ingestion": "supported","log-redaction": "supported"}},
+    {"id": "azure-sandbox","environment": "azure-kr-scenario","provider": "azure","kind": "service","backend": "harbor-runner-on-azure","locations": {"runtime": ["KR"],"artifacts": ["KR"]},"features": {"isolated-patch-run": "supported","restricted-egress": "supported"}},
+    {"id": "rke2-edge","environment": "rke2-kr-scenario","provider": "on_prem","kind": "edge","backend": "onprem-ingress-proxy","locations": {"runtime": ["KR"]},"features": {"tls-routing": "supported"}},
+    {"id": "rke2-api","environment": "rke2-kr-scenario","provider": "on_prem","kind": "service","backend": "rke2-oci","locations": {"runtime": ["KR"]},"features": {"oci-runtime": "supported","request-idempotency": "supported"}},
+    {"id": "rke2-worker","environment": "rke2-kr-scenario","provider": "on_prem","kind": "worker","backend": "rke2-oci-worker","locations": {"runtime": ["KR"]},"features": {"drain-inflight": "supported"}},
+    {"id": "rke2-database","environment": "rke2-kr-scenario","provider": "on_prem","kind": "database","backend": "rke2-postgresql","locations": {"primary": ["KR"],"backup": ["KR"]},"features": {"single-writer": "supported","restore-drill": "supported","audit-readback": "supported"}},
+    {"id": "rke2-objects","environment": "rke2-kr-scenario","provider": "on_prem","kind": "storage","backend": "rke2-s3-compatible","locations": {"primary": ["KR"],"backup": ["KR"]},"features": {"object-policy-denial": "supported","object-versions": "supported"}},
+    {"id": "rke2-identity","environment": "rke2-kr-scenario","provider": "on_prem","kind": "identity","backend": "onprem-oidc","locations": {"primary": ["KR"],"logs": ["KR"]},"features": {"federation": "supported","principal-boundary": "supported"}},
+    {"id": "rke2-secrets","environment": "rke2-kr-scenario","provider": "on_prem","kind": "secret","backend": "onprem-openbao","locations": {"keys": ["KR"],"backup": ["KR"]},"features": {"secret-rotation": "supported","key-protection": "supported"}},
+    {"id": "rke2-ai","environment": "rke2-kr-scenario","provider": "on_prem","kind": "ai","backend": "onprem-local-inference","locations": {"processing": ["KR"],"retention": ["KR"]},"features": {"text-summary": "supported","retention-boundary": "supported"}},
+    {"id": "rke2-telemetry","environment": "rke2-kr-scenario","provider": "on_prem","kind": "observability","backend": "onprem-otel-gateway","locations": {"logs": ["KR"],"retention": ["KR"]},"features": {"otel-ingestion": "supported","log-redaction": "supported"}},
+    {"id": "rke2-sandbox","environment": "rke2-kr-scenario","provider": "on_prem","kind": "service","backend": "harbor-runner-on-rke2","locations": {"runtime": ["KR"],"artifacts": ["KR"]},"features": {"isolated-patch-run": "supported","restricted-egress": "supported"}},
+    {"id": "azure-ai-global","environment": "azure-kr-scenario","provider": "azure","kind": "ai","backend": "azure-openai-global-deployment","locations": {"processing": ["KR","JP"],"retention": ["KR"]},"features": {"text-summary": "supported","retention-boundary": "supported"}}
   ],
   "source": {"edge": "aws-edge","api": "aws-api","worker": "aws-worker","database": "aws-database","objects": "aws-objects","identity": "aws-identity","secrets": "aws-secrets","ai": "aws-ai","telemetry": "aws-telemetry","sandbox": "aws-sandbox"},
   "candidates": [
@@ -165,6 +186,74 @@
         "worker-ai-optional": {"support": "unknown","locations": null,"from_offer": "gcp-worker","to_offer": "gcp-ai-jp","features": {"authenticated-tls": "unknown"}}
       },
       "cost": {"compute": [20000,23000],"data": [20000,24500],"network": [4000,5000],"security": [2500,3500],"ai": [4500,6000],"observability": [3000,5000],"operations": [14000,18000],"transition": [4000,6000]}
+    },
+    {
+      "id": "azure-managed",
+      "placement": {"edge": "azure-edge","api": "azure-api","worker": "azure-worker","database": "azure-database","objects": "azure-objects","identity": "azure-identity","secrets": "azure-secrets","ai": "azure-ai","telemetry": "azure-telemetry","sandbox": "azure-sandbox"},
+      "paths": {
+        "edge-api": {"support": "supported","locations": ["KR"],"from_offer": "azure-edge","to_offer": "azure-api","features": {"authenticated-tls": "supported"}},
+        "api-db": {"support": "supported","locations": ["KR"],"from_offer": "azure-api","to_offer": "azure-database","features": {"authenticated-tls": "supported"}},
+        "worker-db": {"support": "supported","locations": ["KR"],"from_offer": "azure-worker","to_offer": "azure-database","features": {"authenticated-tls": "supported"}},
+        "api-objects": {"support": "supported","locations": ["KR"],"from_offer": "azure-api","to_offer": "azure-objects","features": {"authenticated-tls": "supported"}},
+        "api-identity": {"support": "supported","locations": ["KR"],"from_offer": "azure-api","to_offer": "azure-identity","features": {"authenticated-tls": "supported"}},
+        "api-secret": {"support": "supported","locations": ["KR"],"from_offer": "azure-api","to_offer": "azure-secrets","features": {"authenticated-tls": "supported"}},
+        "api-ai": {"support": "supported","locations": ["KR"],"from_offer": "azure-api","to_offer": "azure-ai","features": {"authenticated-tls": "supported"}},
+        "api-otel": {"support": "supported","locations": ["KR"],"from_offer": "azure-api","to_offer": "azure-telemetry","features": {"authenticated-tls": "supported"}},
+        "sandbox-otel": {"support": "supported","locations": ["KR"],"from_offer": "azure-sandbox","to_offer": "azure-telemetry","features": {"authenticated-tls": "supported"}},
+        "worker-ai-optional": {"support": "unknown","locations": null,"from_offer": "azure-worker","to_offer": "azure-ai","features": {"authenticated-tls": "unknown"}}
+      },
+      "cost": {"compute": [31000,39000],"data": [33000,42000],"network": [5500,8500],"security": [5500,7000],"ai": [11000,17000],"observability": [7000,9000],"operations": [24000,30000],"transition": [7000,11000]}
+    },
+    {
+      "id": "azure-global-ai-outside-policy",
+      "placement": {"edge": "azure-edge","api": "azure-api","worker": "azure-worker","database": "azure-database","objects": "azure-objects","identity": "azure-identity","secrets": "azure-secrets","ai": "azure-ai-global","telemetry": "azure-telemetry","sandbox": "azure-sandbox"},
+      "paths": {
+        "edge-api": {"support": "supported","locations": ["KR"],"from_offer": "azure-edge","to_offer": "azure-api","features": {"authenticated-tls": "supported"}},
+        "api-db": {"support": "supported","locations": ["KR"],"from_offer": "azure-api","to_offer": "azure-database","features": {"authenticated-tls": "supported"}},
+        "worker-db": {"support": "supported","locations": ["KR"],"from_offer": "azure-worker","to_offer": "azure-database","features": {"authenticated-tls": "supported"}},
+        "api-objects": {"support": "supported","locations": ["KR"],"from_offer": "azure-api","to_offer": "azure-objects","features": {"authenticated-tls": "supported"}},
+        "api-identity": {"support": "supported","locations": ["KR"],"from_offer": "azure-api","to_offer": "azure-identity","features": {"authenticated-tls": "supported"}},
+        "api-secret": {"support": "supported","locations": ["KR"],"from_offer": "azure-api","to_offer": "azure-secrets","features": {"authenticated-tls": "supported"}},
+        "api-ai": {"support": "supported","locations": ["KR"],"from_offer": "azure-api","to_offer": "azure-ai-global","features": {"authenticated-tls": "supported"}},
+        "api-otel": {"support": "supported","locations": ["KR"],"from_offer": "azure-api","to_offer": "azure-telemetry","features": {"authenticated-tls": "supported"}},
+        "sandbox-otel": {"support": "supported","locations": ["KR"],"from_offer": "azure-sandbox","to_offer": "azure-telemetry","features": {"authenticated-tls": "supported"}},
+        "worker-ai-optional": {"support": "unknown","locations": null,"from_offer": "azure-worker","to_offer": "azure-ai-global","features": {"authenticated-tls": "unknown"}}
+      },
+      "cost": {"compute": [31000,39000],"data": [33000,42000],"network": [5500,8500],"security": [5500,7000],"ai": [8000,13000],"observability": [7000,9000],"operations": [24000,30000],"transition": [7000,11000]}
+    },
+    {
+      "id": "onprem-rke2",
+      "placement": {"edge": "rke2-edge","api": "rke2-api","worker": "rke2-worker","database": "rke2-database","objects": "rke2-objects","identity": "rke2-identity","secrets": "rke2-secrets","ai": "rke2-ai","telemetry": "rke2-telemetry","sandbox": "rke2-sandbox"},
+      "paths": {
+        "edge-api": {"support": "supported","locations": ["KR"],"from_offer": "rke2-edge","to_offer": "rke2-api","features": {"authenticated-tls": "supported"}},
+        "api-db": {"support": "supported","locations": ["KR"],"from_offer": "rke2-api","to_offer": "rke2-database","features": {"authenticated-tls": "supported"}},
+        "worker-db": {"support": "supported","locations": ["KR"],"from_offer": "rke2-worker","to_offer": "rke2-database","features": {"authenticated-tls": "supported"}},
+        "api-objects": {"support": "supported","locations": ["KR"],"from_offer": "rke2-api","to_offer": "rke2-objects","features": {"authenticated-tls": "supported"}},
+        "api-identity": {"support": "supported","locations": ["KR"],"from_offer": "rke2-api","to_offer": "rke2-identity","features": {"authenticated-tls": "supported"}},
+        "api-secret": {"support": "supported","locations": ["KR"],"from_offer": "rke2-api","to_offer": "rke2-secrets","features": {"authenticated-tls": "supported"}},
+        "api-ai": {"support": "supported","locations": ["KR"],"from_offer": "rke2-api","to_offer": "rke2-ai","features": {"authenticated-tls": "supported"}},
+        "api-otel": {"support": "supported","locations": ["KR"],"from_offer": "rke2-api","to_offer": "rke2-telemetry","features": {"authenticated-tls": "supported"}},
+        "sandbox-otel": {"support": "supported","locations": ["KR"],"from_offer": "rke2-sandbox","to_offer": "rke2-telemetry","features": {"authenticated-tls": "supported"}},
+        "worker-ai-optional": {"support": "unknown","locations": null,"from_offer": "rke2-worker","to_offer": "rke2-ai","features": {"authenticated-tls": "unknown"}}
+      },
+      "cost": {"compute": [20000,26000],"data": [18000,27000],"network": [5000,8000],"security": [5000,7500],"ai": [18000,26000],"observability": [6500,10000],"operations": [41000,52000],"transition": [10000,15000]}
+    },
+    {
+      "id": "hybrid-azure-onprem",
+      "placement": {"edge": "azure-edge","api": "azure-api","worker": "azure-worker","database": "rke2-database","objects": "rke2-objects","identity": "azure-identity","secrets": "azure-secrets","ai": "rke2-ai","telemetry": "azure-telemetry","sandbox": "azure-sandbox"},
+      "paths": {
+        "edge-api": {"support": "supported","locations": ["KR"],"from_offer": "azure-edge","to_offer": "azure-api","features": {"authenticated-tls": "supported"}},
+        "api-db": {"support": "unknown","locations": null,"from_offer": "azure-api","to_offer": "rke2-database","features": {"authenticated-tls": "unknown"}},
+        "worker-db": {"support": "unknown","locations": null,"from_offer": "azure-worker","to_offer": "rke2-database","features": {"authenticated-tls": "unknown"}},
+        "api-objects": {"support": "unknown","locations": null,"from_offer": "azure-api","to_offer": "rke2-objects","features": {"authenticated-tls": "unknown"}},
+        "api-identity": {"support": "supported","locations": ["KR"],"from_offer": "azure-api","to_offer": "azure-identity","features": {"authenticated-tls": "supported"}},
+        "api-secret": {"support": "supported","locations": ["KR"],"from_offer": "azure-api","to_offer": "azure-secrets","features": {"authenticated-tls": "supported"}},
+        "api-ai": {"support": "unknown","locations": null,"from_offer": "azure-api","to_offer": "rke2-ai","features": {"authenticated-tls": "unknown"}},
+        "api-otel": {"support": "supported","locations": ["KR"],"from_offer": "azure-api","to_offer": "azure-telemetry","features": {"authenticated-tls": "supported"}},
+        "sandbox-otel": {"support": "supported","locations": ["KR"],"from_offer": "azure-sandbox","to_offer": "azure-telemetry","features": {"authenticated-tls": "supported"}},
+        "worker-ai-optional": {"support": "unknown","locations": null,"from_offer": "azure-worker","to_offer": "rke2-ai","features": {"authenticated-tls": "unknown"}}
+      },
+      "cost": {"compute": [25000,35000],"data": [18000,27000],"network": [12000,19000],"security": [7000,9500],"ai": [18000,26000],"observability": [7000,10000],"operations": [42000,55000],"transition": [10000,16000]}
     }
   ]
 }

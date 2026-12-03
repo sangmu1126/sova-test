@@ -73,6 +73,25 @@ def test_corrected_snapshot_can_be_compared_without_issuing_qualification(data):
     assert report["live_verified"] is False
 
 
+def test_azure_onprem_readback_keeps_backup_and_cross_site_evidence_separate():
+    scenario = json.loads(SCENARIO.read_text())
+    readback = json.loads((EXAMPLES / "azure-onprem-readback.json").read_text())
+    result = review_forecast(
+        scenario,
+        readback,
+        candidate_id="hybrid-azure-onprem",
+        expect_digest=readback["scenario_digest"],
+    )
+    assert result["input_assumption_status"] == "NEEDS_EVIDENCE"
+    assert result["status"] == "DRIFT"
+    assert result["live_verified"] is result["authorizes_execution"] is False
+    assert {
+        ("resource:database", "location:backup", "MISSING"),
+        ("path:api-db", "endpoint_uids", "DIFFERS"),
+        ("path:api-ai", "feature:authenticated-tls", "MISSING"),
+    } <= {(row["subject"], row["field"], row["status"]) for row in result["issues"]}
+
+
 def test_readback_for_previous_forecast_or_another_candidate_is_refused(data):
     scenario, readback = data
     scenario["cost_basis"] = "New usage assumption"

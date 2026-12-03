@@ -8,7 +8,7 @@
 
 ## 먼저 볼 문서
 
-- [멀티클라우드 배치 예측](docs/design/platform-forecast.md) · AWS·GCP·온프렘의 예상 리소스와 혼합 배치를 비교한다.
+- [멀티클라우드 배치 예측](docs/design/platform-forecast.md) · AWS·GCP·Azure·온프렘 VM/RKE2와 혼합 배치를 같은 서비스 계약으로 비교한다.
 - [리소스 없이 이전 계획 리허설](docs/contract-foundation.md#로컬-리허설): 동결 계획을 로컬에서 읽어 정상 전환, 활성화 응답 유실, 복귀 요구를 확인한다.
 - [로컬 주문 결과 대조](docs/migration-production-qualification.md#로컬-주문-결과-대조): 성공 응답, 주문 누락, 중복, 응답 유실과 재조회 결과를 확인한다.
 
