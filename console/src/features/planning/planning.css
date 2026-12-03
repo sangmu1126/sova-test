@@ -157,7 +157,8 @@
 }
 
 .planning-controls select,
-.planning-map-heading select {
+.planning-map-heading select,
+.planning-impact-control select {
   width: 100%;
   padding: 0.5rem;
   border: 1px solid #c8d6eb;
@@ -240,6 +241,23 @@
   min-width: 0;
 }
 
+.planning-impact-control {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  max-width: 30rem;
+  margin: 0 0 0.65rem;
+  white-space: nowrap;
+}
+
+.planning-impact-control select {
+  min-width: 0;
+}
+
+.planning-impact-summary {
+  margin: 0.7rem 0 0.4rem;
+}
+
 .planned-map {
   border: 1px solid #dce4ef;
   border-radius: 10px;
@@ -251,6 +269,21 @@
 
 .planned-map .edge-caption:empty {
   display: none;
+}
+
+.planned-map .workload-node.unknown {
+  opacity: 1;
+}
+
+.planned-map .workload-node > small,
+.planned-map .workload-node.unknown .node-status {
+  color: #52647f;
+}
+
+.planned-map .map-legend {
+  color: #52647f;
+  flex-wrap: wrap;
+  max-width: calc(100% - 72px);
 }
 
 .planning-node-detail {

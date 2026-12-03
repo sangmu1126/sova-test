@@ -68,7 +68,7 @@ const WorkloadNode = memo(function WorkloadNode({ data }: NodeProps<WorkNode>) {
       <small>{data.subtitle}</small>
       <div className="node-status">
         <span className="status-dot" />
-        {healthLabels[data.health]}
+        {data.statusLabel ?? healthLabels[data.health]}
         {data.potential && (
           <CircleHelp size={12} aria-label="인접 영향 가능, 미검증" />
         )}
@@ -116,6 +116,8 @@ export function WorkloadMap({
   connected,
   identity,
   view = "observed",
+  showImpact = false,
+  nodePositions,
 }: {
   topology: Topology;
   selected: string[];
@@ -123,6 +125,8 @@ export function WorkloadMap({
   connected: boolean;
   identity: string;
   view?: "observed" | "planned";
+  showImpact?: boolean;
+  nodePositions?: Record<string, { x: number; y: number }>;
 }) {
   // Controlled nodes are rebuilt from observations. Preserve React Flow's
   // measured dimensions, otherwise each poll hides the nodes again.
@@ -147,7 +151,10 @@ export function WorkloadMap({
       return next;
     });
   }
-  const positions = useMemo(() => layout(topology), [topology]);
+  const positions = useMemo(
+    () => nodePositions ?? layout(topology),
+    [topology, nodePositions],
+  );
   const planned = view === "planned";
   const nodes: WorkNode[] = topology.nodes.map((n) => ({
     id: n.key,
@@ -156,7 +163,7 @@ export function WorkloadMap({
     data: { ...n, selected: selected.includes(n.key) },
     selected: selected.includes(n.key),
     measured: measurements[`${identity}:${n.key}`],
-    ariaLabel: `${n.label}, ${planned ? "예상 배치" : healthLabels[n.health]}`,
+    ariaLabel: `${n.label}, ${n.statusLabel ?? (planned ? "예상 배치" : healthLabels[n.health])}`,
   }));
   const edges: WorkEdge[] = topology.edges.map((e) => ({
     id: e.id,
@@ -198,7 +205,22 @@ export function WorkloadMap({
           <span>확인된 자원만 지도에 표시합니다.</span>
         </div>
       )}
-      {planned ? (
+      {planned && showImpact ? (
+        <div className="map-legend">
+          <span>
+            <i className="red" />
+            직접 중단 가정
+          </span>
+          <span>
+            <i className="amber" />
+            의존성 영향 예상
+          </span>
+          <span>
+            <i className="muted-dot" />
+            선언 경로 영향 없음
+          </span>
+        </div>
+      ) : planned ? (
         <div className="map-legend">
           <span>
             <i className="blue-dot" />

@@ -30,6 +30,7 @@ type Dependency = {
   support: string;
   cross_environment: boolean;
   path_binding: string;
+  required?: boolean;
 };
 export type Candidate = {
   id: string;
@@ -158,6 +159,7 @@ function validCandidate(value: unknown) {
       (row) =>
         fields(row, ["id", "from", "to", "support", "path_binding"]) &&
         typeof row.cross_environment === "boolean" &&
+        (row.required === undefined || typeof row.required === "boolean") &&
         ["supported", "unsupported", "unknown"].includes(String(row.support)) &&
         ["matched", "stale", "missing"].includes(String(row.path_binding)),
     ) ||

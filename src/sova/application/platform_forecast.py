@@ -295,6 +295,7 @@ def _evaluate(resources, offers, relations, source, candidate, cost, capacities)
                 "from": relation["from"],
                 "to": relation["to"],
                 "kind": relation["kind"],
+                "required": relation["required"],
                 "cross_environment": source_env != target_env,
                 "path_binding": binding,
                 "support": str(state),

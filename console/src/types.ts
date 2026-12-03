@@ -168,6 +168,7 @@ export interface DisplayNode {
   observation?: string;
   potential?: boolean;
   selected?: boolean;
+  statusLabel?: string;
 }
 export interface DisplayEdge {
   id: string;
