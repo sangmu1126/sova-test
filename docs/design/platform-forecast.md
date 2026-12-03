@@ -138,6 +138,20 @@ sova platform-workspace examples/platform/order-summary-forecast.json \
 
 용량 합계는 정상 운영을 가정한 환경 단위 예산이다. 실제 노드 배치, 클라우드 쿼터, HA 여유분, 이전 중 양쪽 동시 수용량은 별도 인수에서 확인한다. 클라우드 가격 조회, 실제 용량·지연·가용성 측정, provider 자격 발급은 후속 단계다. 배치 예측 뒤 계획의 상태를 확인하려면 [이전 리허설](../contract-foundation.md#로컬-리허설), 요청 결과의 누락·중복을 확인하려면 [로컬 주문 대조](../migration-production-qualification.md#로컬-주문-결과-대조)를 사용한다.
 
+### 이전과 복귀 중 양쪽을 유지할 용량
+
+```sh
+sova platform-capacity examples/platform/order-summary-forecast.json \
+  examples/platform/order-summary-transition-capacity.json \
+  --expect-digest aef34938f358dd2b5ecae5cadce9cd5281e87f8a3e568ecef379e04196e1ae75
+```
+
+출발지 단독, 정방향 동시 운영, 복귀 동시 운영, 목적지 단독을 비교한다. 동시 운영 구간에는 출발지 배치를 보존하고 변경된 제공 기능에 목적지 사본을 추가한다. 같은 환경의 다른 제공 기능도 사본으로 센다. 같은 제공 기능은 재사용을 가정한다. 재사용을 가정한 구성에서 새 버전·장애 대비용 사본이 더 필요하면 환경별 추가 수요에 반영한다.
+
+각 환경의 `capacities`는 이 앱과 이전 작업에 쓸 수 있다고 가정한 용량이다. 업체 쿼터, 다른 워크로드, 고가용성 여유분을 감안한 값을 넣는다. 정방향·복귀 부하는 각각 입력한다. 사용하지 않는 차원은 0, 아직 모르는 차원은 미기입 또는 `null`이다. 알려진 수요만으로 이미 용량을 초과하면 부족으로 표시한다.
+
+예제의 온프렘 저장소는 평상시 560 GiB를 사용한다. 정방향 복제 중 임시 저장소 180 GiB를 더하면 예상 수요가 740 GiB로, 700 GiB 예산을 초과한다. 계산은 실행 자격을 발급하지 않으며 CPU·메모리·저장소 추정에 한정한다. 실제 노드 스케줄링과 이전 네트워크 대역폭 시험은 따로 수행한다.
+
 ### 가능한 배치 조합 찾기
 
 ```sh

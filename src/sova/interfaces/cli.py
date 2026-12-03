@@ -120,6 +120,12 @@ def main(argv=None):
     pricing.add_argument("quotation")
     pricing.add_argument("--expect-digest", required=True)
     pricing.add_argument("--as-of", help="Explicit evaluation time for archival or synthetic inputs")
+    capacity = commands.add_parser(
+        "platform-capacity", help="Estimate capacity for parallel source and target operation and recovery",
+    )
+    capacity.add_argument("scenario")
+    capacity.add_argument("assumptions")
+    capacity.add_argument("--expect-digest", required=True)
     intake = commands.add_parser(
         "platform-intake", help="Prepare six-area evidence requirements for bound workload units",
     )
@@ -204,6 +210,17 @@ def main(argv=None):
                 read_document(args.binding, limit=MAX_FORECAST_BYTES),
                 expect_digest=args.expect_digest,
                 now=datetime.fromisoformat(args.as_of) if args.as_of else now,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "platform-capacity":
+            from sova.application.platform_capacity import compare_transition_capacity
+            from sova.application.platform_forecast import MAX_FORECAST_BYTES
+
+            result = compare_transition_capacity(
+                read_document(args.scenario, limit=MAX_FORECAST_BYTES),
+                read_document(args.assumptions, limit=MAX_FORECAST_BYTES),
+                expect_digest=args.expect_digest,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
