@@ -10,6 +10,7 @@ from pathlib import Path
 
 from sova.adapters.registration.graph_codec import decode_graph, read_document
 from sova.application.portability import assess_portability
+from sova.application.plan_rehearsal import SCENARIOS, rehearse_plan
 from sova.domain.contracts import ContractError
 from sova.adapters.kubernetes.inventory import snapshot_graph
 from sova.application.examples import example_graph
@@ -46,6 +47,12 @@ def main(argv=None):
     )
     explain.add_argument("plan", help="File with the plan's exact canonical text")
     explain.add_argument("--expect-digest", help="Digest the approver was asked to approve")
+    rehearsal = commands.add_parser(
+        "plan-rehearse", help="Replay a frozen plan and hypothetical outcomes locally",
+    )
+    rehearsal.add_argument("plan", help="File with the plan's exact canonical text")
+    rehearsal.add_argument("--expect-digest", required=True)
+    rehearsal.add_argument("--scenario", choices=SCENARIOS, default="success")
     commands.add_parser("dependency-example", help="Print a synthetic shared-write snapshot; coverage stays unverified")
     boundary = commands.add_parser("boundary-analyze", help="Analyze an unsigned local dependency snapshot; never registers or authorizes a unit")
     boundary.add_argument("contract")
@@ -96,7 +103,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         now = datetime.now(timezone.utc)
-        if args.command == "plan-explain":
+        if args.command in ("plan-explain", "plan-rehearse"):
             from sova.application.plan_explanation import (
                 MAX_PLAN_BYTES,
                 explain_plan,
@@ -105,12 +112,20 @@ def main(argv=None):
             path = Path(args.plan)
             if path.is_symlink() or not path.is_file():
                 raise ContractError("A regular local plan file is required")
-            raw = path.read_bytes()
+            with path.open("rb") as stream:
+                raw = stream.read(MAX_PLAN_BYTES + 2)
             if len(raw) > MAX_PLAN_BYTES + 1:
                 raise ContractError("Plan size limit exceeded")
             revision = load_canonical_plan(raw.decode("utf-8"),
                                            expect_digest=args.expect_digest)
-            print(json.dumps(explain_plan(revision), ensure_ascii=False, indent=2))
+            try:
+                if args.command == "plan-rehearse":
+                    result = rehearse_plan(revision, scenario=args.scenario)
+                else:
+                    result = explain_plan(revision)
+            except (KeyError, TypeError, IndexError) as exc:
+                raise ContractError("Invalid compiled plan structure") from exc
+            print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
         if args.command == "dependency-example":
             from sova.application.boundary_examples import example_dependency_snapshot

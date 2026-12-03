@@ -217,6 +217,24 @@ sova plan-explain plan.json --expect-digest <digest>
 - 복구 정책
 - failback이면 정방향 계획·epoch·사유·원래 자원
 
+### 로컬 리허설
+
+동결 계획 파일과 digest가 있으면 Python 프로세스 안에서 상태 전이를 따라갈 수 있다. 아래 파일은 합성 입력과 `LOCAL` 등급으로 컴파일한 예제다.
+
+```sh
+sova plan-rehearse examples/contracts/offline-rehearsal-plan.json \
+  --expect-digest de481e89701255628bc9e52a2f4759d1cc6dfef9f38d52832ff944419f090e67 \
+  --scenario activation-unknown
+```
+
+| 시나리오 | 예상 최종 상태 |
+| --- | --- |
+| `success` | `HANDOFF_COMPLETE` |
+| `activation-unknown` | `SAFE_HOLD`. 목적지 활성화 응답이 유실된 지점에서 진행을 멈춘다. |
+| `post-activation-breach` | `FAILBACK_REQUIRED`. 새 복귀 계획을 검토할 수 있다. |
+
+출력에는 단계별 상태·epoch와 가정한 증거 ID가 표시된다. 계획 digest를 확인한 뒤 동결된 단계 순서에 현재 상태 전이 코드를 적용하므로 만료된 계획도 재현할 수 있다. 종료 코드 0은 리허설 계산 성공을 뜻한다. 모든 결과의 `live_verified`와 `authorizes_execution`은 false다. 로컬 실행에 DB·클러스터·클라우드 계정이 필요 없다.
+
 ## 기존 승인·명령 계약으로 내리기 (C9) 와 실행 직전 재확인 (C12)
 
 컴파일러 밖에서 넘어온 계획 dict는 믿지 않는다. `compile_revision`이 동결 계획 객체와 결과를 함께 돌려주며, 이 객체만 내릴 수 있다. 동결 계획에는 단위 구성원의 종류·환경·자원 UID와 출발/목적지 프로필 ID도 들어간다.

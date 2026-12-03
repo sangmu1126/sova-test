@@ -27,7 +27,7 @@ def load_canonical_plan(text, *, expect_digest=None):
     document = json.loads(text)
     if canonical_json(document, limit=MAX_PLAN_BYTES) != text:
         raise ContractError("Plan text is not in canonical form")
-    if document.get("kind") != "MigrationPlanRevision":
+    if not isinstance(document, dict) or document.get("kind") != "MigrationPlanRevision":
         raise ContractError("Not a compiled migration plan")
     revision = PlanRevision(text)
     if expect_digest is not None and revision.digest != digest(expect_digest):
