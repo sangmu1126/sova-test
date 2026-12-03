@@ -21,10 +21,11 @@ from botocore.exceptions import ClientError
 import psycopg
 from psycopg.conninfo import make_conninfo
 
+from personal_source import INSTANCE, ORIGINAL_INSTANCE, VPC
+
 
 RUN = "b0be270e62"
-INSTANCE = "i-04946f0e0c0548c3b"
-VOLUME = "vol-0cf101c7982064b83"
+ORIGINAL_VOLUME = "vol-0cf101c7982064b83"
 VM = "sova-rke2-target"
 MACHINE = "a789f623bca040989f282881d9a21654"
 CLUSTER = "9de35591-57a3-4759-bd73-6340e2de0b61"
@@ -93,11 +94,11 @@ print(json.dumps({'machine_id':'a789f623bca040989f282881d9a21654','cluster_uid':
 '''
 
 
-def summarize(source, target, volume, databases):
+def summarize(source, target, volume, databases, *, instance_id, volume_id):
     """Reject broken identity chains; never infer coverage from a storage label."""
-    if (volume.get("VolumeId") != VOLUME or volume.get("Encrypted") is not True
+    if (volume.get("VolumeId") != volume_id or volume.get("Encrypted") is not True
             or len(volume.get("Attachments", [])) != 1
-            or volume["Attachments"][0].get("InstanceId") != INSTANCE
+            or volume["Attachments"][0].get("InstanceId") != instance_id
             or volume["Attachments"][0].get("State") != "attached"):
         raise ValueError("Exact encrypted source EBS attachment required")
     devices = []
@@ -108,7 +109,7 @@ def summarize(source, target, volume, databases):
             visit(item.get("children", []))
 
     visit(source["devices"])
-    disks = [d for d in devices if str(d.get("serial", "")).replace("-", "") == VOLUME.replace("-", "")]
+    disks = [d for d in devices if str(d.get("serial", "")).replace("-", "") == volume_id.replace("-", "")]
     device = source["filesystem"]["source"].removeprefix("/dev/")
     matches = [d for d in devices if d.get("name") == device]
     if (len(disks) != 1 or len(matches) != 1 or
@@ -136,7 +137,7 @@ def summarize(source, target, volume, databases):
         if databases[side]["data_directory"] != expected_path or databases[side]["database"] != side + "_orders":
             raise ValueError("Observed server data directory is not the container mount")
     return {
-        "business_data": {"observed": True, "source_ebs": VOLUME, "target_pvc": target["pvc_uid"]},
+        "business_data": {"observed": True, "source_ebs": volume_id, "target_pvc": target["pvc_uid"]},
         "backups": {"observed": True, "archive_sha256": backup["sha256"], "restore_retested": False},
         "audit": {"observed": True, "witness_sha256": audit["sha256"], "all_audit_sinks_observed": False},
         "ai_inputs": {"observed": False, "reason": "model_calls_deferred; no data-handling claim"},
@@ -163,9 +164,26 @@ def main():
         raise ValueError("Personal account only")
     ec2 = session.client("ec2", config=cfg)
     instance = ec2.describe_instances(InstanceIds=[INSTANCE])["Reservations"][0]["Instances"][0]
-    if instance["State"]["Name"] != "running" or {t["Key"]: t["Value"] for t in instance["Tags"]}.get("RunId") != RUN:
+    source_tags = {t["Key"]: t["Value"] for t in instance["Tags"]}
+    if (instance["State"]["Name"] != "running" or instance["VpcId"] != VPC
+            or source_tags.get("RunId") != RUN or source_tags.get("Project") != "sova-user-journey"):
         raise ValueError("Owned source unavailable")
-    volume = ec2.describe_volumes(VolumeIds=[VOLUME])["Volumes"][0]
+    root = [mapping["Ebs"] for mapping in instance["BlockDeviceMappings"]
+            if mapping["DeviceName"] == instance["RootDeviceName"] and "Ebs" in mapping]
+    if len(root) != 1:
+        raise ValueError("Exactly one bound source root EBS volume required")
+    volume_id = root[0]["VolumeId"]
+    volume = ec2.describe_volumes(VolumeIds=[volume_id])["Volumes"][0]
+    if INSTANCE == ORIGINAL_INSTANCE:
+        if volume_id != ORIGINAL_VOLUME:
+            raise ValueError("Original source disk changed")
+    else:
+        volume_tags = {t["Key"]: t["Value"] for t in volume.get("Tags", [])}
+        restore = source_tags.get("ColdRestore")
+        if (not restore or instance.get("ClientToken") != restore
+                or any(volume_tags.get(key) != source_tags[key] for key in ("RunId", "Project", "ColdRestore"))
+                or root[0].get("DeleteOnTermination") is not True):
+            raise ValueError("Restored source EBS does not belong to the recovery run")
     ssm = session.client("ssm", config=cfg)
     command = "python3 -c \"import base64;exec(base64.b64decode('" + base64.b64encode(SOURCE.encode()).decode() + "'))\""
     cid = ssm.send_command(InstanceIds=[INSTANCE], DocumentName="AWS-RunShellScript", Comment="Read only owned Sova storage identities", Parameters={"commands": [command], "executionTimeout": ["60"]})["Command"]["CommandId"]
@@ -199,7 +217,7 @@ def main():
         with psycopg.connect(dsn) as c:
             row = c.execute("SELECT (SELECT system_identifier::text FROM pg_control_system()), (SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()), current_setting('data_directory'), current_database()").fetchone()
             databases[side] = dict(zip(("system_identifier", "tls", "data_directory", "database"), row))
-    summary = summarize(source, target, volume, databases)
+    summary = summarize(source, target, volume, databases, instance_id=INSTANCE, volume_id=volume_id)
     if datetime.now(UTC) >= datetime.fromisoformat(identity["expires_at"]):
         raise ValueError("Trial expired during observation")
     if hashlib.sha256(Path(__file__).read_bytes()).hexdigest() != started_code:
