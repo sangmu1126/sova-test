@@ -93,13 +93,29 @@ class Server:
             pass
 
     def _mysql(self, connection):
+        def read_exact(size):
+            chunks = bytearray()
+            while len(chunks) < size:
+                block = connection.recv(size - len(chunks))
+                if not block:
+                    return None
+                chunks.extend(block)
+            return bytes(chunks)
+
         flags = 0x200 | 0x8000 | 0x80000 | (0 if self.mode == "mysql-no-tls" else 0x800)
         greeting = (b"\x0a8.4.0\0" + struct.pack("<I", 7) + b"saltsalt\0"
                     + struct.pack("<HBHHB", flags & 0xFFFF, 255, 2, flags >> 16, 21)
                     + b"\0" * 10 + b"saltsaltsalt\0" + b"mysql_native_password\0")
         connection.sendall(len(greeting).to_bytes(3, "little") + b"\0" + greeting)
-        head = connection.recv(4)
-        body = connection.recv(int.from_bytes(head[:3], "little"))
+        head = read_exact(4)
+        if head is None:
+            return
+        size = int.from_bytes(head[:3], "little")
+        if not 4 <= size <= 4096:
+            return
+        body = read_exact(size)
+        if body is None:
+            return
         self.received.append(body)
         if struct.unpack("<I", body[:4])[0] & 0x800:
             return self._tls(connection)
