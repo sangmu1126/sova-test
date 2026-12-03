@@ -5,7 +5,9 @@ from datetime import datetime
 from pathlib import Path
 
 from sova.application.platform_workspace import build_workspace
+from sova.domain.contracts import ContractError
 from sova.interfaces.cli import main
+import pytest
 
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples/platform"
@@ -109,3 +111,20 @@ def test_observation_regression_blocks_only_its_candidate_and_clean_input_binds_
     draft = get_drafts(reviewed)["onprem-rke2"]
     assert draft["scope"]["observation_digest"] == reviewed["observability"]["observation_digest"]
     assert draft["draft_digest"] != original["onprem-rke2"]["draft_digest"]
+
+
+def test_failed_workload_observations_exclude_priced_candidates_without_hiding_quote():
+    scenario = json.loads(SCENARIO.read_text())
+    observation = json.loads((EXAMPLES / "order-summary-observations.json").read_text())
+    quotation = json.loads((EXAMPLES / "order-summary-quotations.json").read_text())
+    arguments = {
+        "observation": observation, "quotation": quotation,
+        "observed_now": datetime.fromisoformat("2026-12-04T01:03:00+09:00"),
+    }
+    prices = build_workspace(scenario, **arguments)["pricing"]
+    assert prices["withheld_candidates"] == ["onprem-rke2"]
+    assert "onprem-rke2" not in prices["cost_comparison"]["eligible"]
+    assert next(row for row in prices["candidates"] if row["id"] == "onprem-rke2")["cost"]["total_minor"] is not None
+    quotation["workload_digest"] = "0" * 64
+    with pytest.raises(ContractError, match="Quoted and observed workloads differ"):
+        build_workspace(scenario, **arguments)

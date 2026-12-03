@@ -3,6 +3,7 @@ import type { ChangeEvent } from "react";
 import { ArrowRight, FileUp } from "lucide-react";
 import { PlacementMap } from "./PlacementMap";
 import { PlacementObservation } from "./PlacementObservation";
+import { costText, PlacementPricing, PriceSummary } from "./PlacementPricing";
 import {
   MAX_WORKSPACE_BYTES,
   parseWorkspace,
@@ -372,6 +373,8 @@ export function PlacementWorkspace() {
     data?.observability?.candidate_id === candidateId
       ? data.observability
       : null;
+  const pricing = data?.pricing;
+  const quoted = pricing?.candidates.find((row) => row.id === candidateId);
   return (
     <section className="placement-workspace">
       <div className="page-heading">
@@ -417,7 +420,11 @@ export function PlacementWorkspace() {
                 {data.forecast.horizon_months}개월 · {data.forecast.currency}{" "}
                 최소 단위
               </p>
-              <p>{data.forecast.cost_basis}</p>
+              {pricing ? (
+                <PriceSummary comparison={pricing} />
+              ) : (
+                <p>{data.forecast.cost_basis}</p>
+              )}
             </div>
             <div className="planning-candidate-grid">
               {data.forecast.candidates.map((row) => (
@@ -430,9 +437,13 @@ export function PlacementWorkspace() {
                   <strong>{row.id}</strong>
                   <span>{label(row.status)}</span>
                   <small>
-                    {row.cost.total_minor
-                      ?.map((n) => n.toLocaleString("ko-KR"))
-                      .join("–") ?? "비용 미입력"}
+                    {costText(
+                      pricing
+                        ? pricing.candidates.find(
+                            (quote) => quote.id === row.id,
+                          )?.cost.total_minor
+                        : row.cost.total_minor,
+                    )}
                   </small>
                 </button>
               ))}
@@ -539,6 +550,12 @@ export function PlacementWorkspace() {
             </details>
           </section>
           {observability && <PlacementObservation comparison={observability} />}
+          {quoted && pricing && (
+            <PlacementPricing
+              candidate={quoted}
+              withheld={pricing.withheld_candidates.includes(quoted.id)}
+            />
+          )}
           {draft?.status === "AVAILABLE" && (
             <Rehearsal key={`${generation}:${candidateId}`} draft={draft} />
           )}

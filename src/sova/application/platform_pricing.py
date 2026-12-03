@@ -158,3 +158,21 @@ def compare_placement_prices(scenario, quotation, *, expect_digest, now):
         "live_verified": False,
         "authorizes_execution": False,
     }
+
+
+def price_after_review(pricing, *, blocked):
+    """Keep prices visible but exclude candidates with an attached failed review."""
+    eligible_blocks = {
+        row["id"] for row in pricing["candidates"]
+        if row["status"] == "ASSUMPTIONS_MET" and row["id"] in blocked
+    }
+    return {
+        **pricing,
+        "withheld_candidates": sorted(eligible_blocks),
+        "cost_comparison": {
+            "scope": "QUOTED_ELIGIBLE_CANDIDATES_ONLY",
+            **_cost_comparison([
+                row for row in pricing["candidates"] if row["id"] not in eligible_blocks
+            ]),
+        },
+    }

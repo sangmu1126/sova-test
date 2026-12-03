@@ -6,6 +6,7 @@ from sova.application.plan_rehearsal import SCENARIOS, rehearse_outcome, rehears
 from sova.application.platform_forecast import forecast_platform
 from sova.application.platform_forecast_review import review_forecast
 from sova.application.platform_observability import compare_placement_observations
+from sova.application.platform_pricing import compare_placement_prices, price_after_review
 from sova.domain.contracts import ContractError, canonical_json
 from sova.domain.handoff_authority import EffectOutcome
 from sova.domain.plan_compiler import FAILBACK_STRATEGY, POST, TEMPLATES, PlanRevision
@@ -184,7 +185,7 @@ def _rehearsal(placement, forecast, source, comparison, observability):
     }
 
 
-def build_workspace(scenario, *, readback=None, observation=None, observed_now=None):
+def build_workspace(scenario, *, readback=None, observation=None, quotation=None, observed_now=None):
     forecast = forecast_platform(scenario)
     source = {
         row["source_environment"]
@@ -203,18 +204,35 @@ def build_workspace(scenario, *, readback=None, observation=None, observed_now=N
             expect_digest=forecast["scenario_digest"],
         )
     observability = None
+    if (observation is not None or quotation is not None) and observed_now is None:
+        raise ContractError("An evidence evaluation time is required")
     if observation is not None:
-        if observed_now is None:
-            raise ContractError("An observation evaluation time is required")
         observability = compare_placement_observations(
             scenario, observation, expect_digest=forecast["scenario_digest"], now=observed_now,
         )
+    pricing = None
+    if quotation is not None:
+        pricing = compare_placement_prices(
+            scenario, quotation, expect_digest=forecast["scenario_digest"], now=observed_now,
+        )
+    if pricing and observability and pricing["workload_digest"] != observability["workload_digest"]:
+        raise ContractError("Quoted and observed workloads differ")
+    if pricing:
+        blocked = {
+            evidence["candidate_id"]
+            for evidence, accepted in (
+                (comparison, "MATCH_WITHIN_INPUT"), (observability, "NO_OBSERVED_REGRESSION"),
+            )
+            if evidence and evidence["status"] != accepted
+        }
+        pricing = price_after_review(pricing, blocked=blocked)
     return {
         "schema_version": 1,
         "mode": "offline_placement_workspace",
         "forecast": forecast,
         "review": comparison,
         "observability": observability,
+        "pricing": pricing,
         "rehearsals": [
             _rehearsal(
                 placement, forecast, source,

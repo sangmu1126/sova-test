@@ -73,7 +73,8 @@ def main(argv=None):
     workspace.add_argument("scenario")
     workspace.add_argument("--readback")
     workspace.add_argument("--observation")
-    workspace.add_argument("--as-of", help="Explicit evaluation time for archival or synthetic observations")
+    workspace.add_argument("--quotation")
+    workspace.add_argument("--as-of", help="Explicit evaluation time for archival or synthetic evidence")
     capture = commands.add_parser(
         "platform-capture", help="Bind local environment exports and assemble a readback",
     )
@@ -85,6 +86,7 @@ def main(argv=None):
     capture.add_argument("--max-age-seconds", type=int, default=300)
     capture.add_argument("--format", choices=("report", "readback", "workspace"), default="report")
     capture.add_argument("--observation", help="Attach an HTTP observation comparison to workspace output")
+    capture.add_argument("--quotation", help="Attach priced estimates to workspace output")
     search = commands.add_parser(
         "platform-search", help="Search bounded placement choices using a local path catalog",
     )
@@ -202,8 +204,8 @@ def main(argv=None):
 
             if len(args.fragments) > 16:
                 raise ContractError("Too many capture fragments")
-            if args.observation and args.format != "workspace":
-                raise ContractError("An observation requires workspace output")
+            if (args.observation or args.quotation) and args.format != "workspace":
+                raise ContractError("Attached evidence requires workspace output")
             scenario = read_document(args.scenario, limit=MAX_FORECAST_BYTES)
             observed_now = datetime.fromisoformat(args.as_of) if args.as_of else now
             result = assemble_capture(
@@ -222,9 +224,13 @@ def main(argv=None):
                     read_document(args.observation, limit=MAX_FORECAST_BYTES)
                     if args.observation else None
                 )
+                quotation = (
+                    read_document(args.quotation, limit=MAX_FORECAST_BYTES)
+                    if args.quotation else None
+                )
                 workspace = build_workspace(
                     scenario, readback=result["readback"], observation=observation,
-                    observed_now=observed_now,
+                    quotation=quotation, observed_now=observed_now,
                 )
                 workspace["capture"] = {
                     "candidate_id": args.candidate,
@@ -249,9 +255,13 @@ def main(argv=None):
             observation = (
                 read_document(args.observation, limit=MAX_FORECAST_BYTES) if args.observation else None
             )
+            quotation = (
+                read_document(args.quotation, limit=MAX_FORECAST_BYTES) if args.quotation else None
+            )
             observed_now = datetime.fromisoformat(args.as_of) if args.as_of else now
             print(json.dumps(build_workspace(
-                scenario, readback=readback, observation=observation, observed_now=observed_now,
+                scenario, readback=readback, observation=observation,
+                quotation=quotation, observed_now=observed_now,
             ),
                              ensure_ascii=False, separators=(",", ":")))
             return 0

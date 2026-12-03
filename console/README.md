@@ -40,6 +40,8 @@ sova platform-workspace examples/platform/order-summary-forecast.json \
 
 `platform-workspace`에 `--observation examples/platform/order-summary-observations.json --as-of 2026-12-04T01:03:00+09:00`을 더하면 주문 예제의 출발지·목적지 표본도 함께 표시한다. 해당 후보에서 업무 경로 지연·오류 기준이 위반되거나 표본이 부족하면 리허설을 보류한다. 관측을 첨부한 후보에만 적용하며, 기준 이내의 관측도 운영 자격을 발급하지 않는다.
 
+`--quotation examples/platform/order-summary-quotations.json`을 추가하면 입력 견적별 비교로 전환한다. 파일에서 누락된 환경 비용은 비어 있는 상태로 남는다. 첨부한 관측이나 구성 대조를 통과하지 못한 후보는 견적 내역을 계속 표시하되 비용 순위에 포함하지 않는다. 같은 파일에 견적과 관측을 넣을 때는 선언한 업무량 해시가 같아야 한다.
+
 ## 빌드·시험
 
 ```sh

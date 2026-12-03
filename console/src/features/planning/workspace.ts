@@ -13,6 +13,7 @@ export const returnScenarios = {
 } as const;
 export type ReturnScenario = keyof typeof returnScenarios;
 type Status = "ASSUMPTIONS_MET" | "NEEDS_EVIDENCE" | "INCOMPATIBLE";
+export type CostRange = [number, number] | null;
 type Fact = { subject: string; code: string };
 type Resource = {
   id: string;
@@ -35,7 +36,7 @@ type Dependency = {
 export type Candidate = {
   id: string;
   status: Status;
-  cost: { total_minor: [number, number] | null };
+  cost: { total_minor: CostRange };
   resources: Resource[];
   dependencies: Dependency[];
   incompatible: Fact[];
@@ -121,6 +122,31 @@ export type ObservationComparison = {
     target: ObservationSample;
   }[];
 };
+export type PricedCandidate = {
+  id: string;
+  status: Status;
+  cost: { total_minor: CostRange; components_minor: Record<string, CostRange> };
+  missing: { environment: string | null; category: string }[];
+  sources: {
+    line: string;
+    category: string;
+    reference: string;
+    digest: string;
+    valid_until: string;
+  }[];
+};
+export type PricingComparison = {
+  currency: string;
+  horizon_months: number;
+  candidates: PricedCandidate[];
+  unquoted_candidates: string[];
+  withheld_candidates: string[];
+  cost_comparison: {
+    status: string;
+    lowest: string | null;
+    eligible: string[];
+  };
+};
 export type Workspace = {
   forecast: {
     application: string;
@@ -134,6 +160,7 @@ export type Workspace = {
   review: Review | null;
   capture?: Capture;
   observability?: ObservationComparison | null;
+  pricing?: PricingComparison | null;
   rehearsals: RehearsalSelection[];
 };
 
@@ -151,6 +178,12 @@ const fields = (value: unknown, keys: string[]): value is Item =>
   record(value) && keys.every((key) => text(value[key]));
 const localOnly = (value: Item) =>
   value.live_verified === false && value.authorizes_execution === false;
+const costRange = (value: unknown): value is CostRange =>
+  value === null ||
+  (Array.isArray(value) &&
+    value.length === 2 &&
+    value.every(count) &&
+    value[0] <= value[1]);
 
 function validCandidate(value: unknown) {
   if (
@@ -199,11 +232,7 @@ function validCandidate(value: unknown) {
     )
   )
     return false;
-  const total = value.cost.total_minor;
-  return (
-    total === null ||
-    (Array.isArray(total) && total.length === 2 && total.every(count))
-  );
+  return costRange(value.cost.total_minor);
 }
 
 function validReview(
@@ -345,6 +374,91 @@ function validObservation(
       ? "OBSERVATION_INCOMPLETE"
       : "NO_OBSERVED_REGRESSION";
   return paths.size === value.routes.length && value.status === expected;
+}
+
+function validPricing(
+  value: unknown,
+  forecast: Item,
+  candidates: Candidate[],
+  observation: Item | null,
+  review: Item | null,
+) {
+  if (value === undefined || value === null) return true;
+  if (
+    !record(value) ||
+    !localOnly(value) ||
+    value.scenario_digest !== forecast.scenario_digest ||
+    value.currency !== forecast.currency ||
+    value.horizon_months !== forecast.horizon_months ||
+    !hex(value.workload_digest) ||
+    !hex(value.quotation_digest) ||
+    (observation && value.workload_digest !== observation.workload_digest) ||
+    !Array.isArray(value.candidates) ||
+    !value.candidates.length ||
+    !Array.isArray(value.unquoted_candidates) ||
+    !value.unquoted_candidates.every(text) ||
+    !Array.isArray(value.withheld_candidates) ||
+    !value.withheld_candidates.every(text) ||
+    !fields(value.cost_comparison, ["status"]) ||
+    value.cost_comparison.scope !== "QUOTED_ELIGIBLE_CANDIDATES_ONLY" ||
+    !Array.isArray(value.cost_comparison.eligible) ||
+    !value.cost_comparison.eligible.every(text)
+  )
+    return false;
+  const remaining = new Map(
+    candidates.map((candidate) => [candidate.id, candidate.status]),
+  );
+  const eligible = new Set<string>();
+  const withheld = new Set<string>();
+  for (const row of value.candidates) {
+    if (
+      !fields(row, ["id", "status"]) ||
+      remaining.get(String(row.id)) !== row.status ||
+      !remaining.delete(String(row.id)) ||
+      !record(row.cost) ||
+      !record(row.cost.components_minor) ||
+      !Object.values(row.cost.components_minor).every(costRange) ||
+      !costRange(row.cost.total_minor) ||
+      !Array.isArray(row.missing) ||
+      !row.missing.every(
+        (missing) =>
+          fields(missing, ["category"]) &&
+          (missing.environment === null || text(missing.environment)),
+      ) ||
+      !Array.isArray(row.sources) ||
+      !row.sources.every(
+        (source) =>
+          fields(source, ["line", "category", "reference", "valid_until"]) &&
+          hex(source.digest),
+      )
+    )
+      return false;
+    if (row.status === "ASSUMPTIONS_MET") {
+      const failedObservation =
+        observation?.candidate_id === row.id &&
+        observation?.status !== "NO_OBSERVED_REGRESSION";
+      const failedReviewedCapture =
+        review?.candidate_id === row.id &&
+        review?.status !== "MATCH_WITHIN_INPUT";
+      (failedObservation || failedReviewedCapture ? withheld : eligible).add(
+        String(row.id),
+      );
+    }
+  }
+  const ranking = value.cost_comparison;
+  const eligibleIds = ranking.eligible;
+  return (
+    (ranking.lowest === null ||
+      (ranking.status === "LOWEST_ACROSS_RANGES" &&
+        eligible.has(String(ranking.lowest)))) &&
+    Array.isArray(eligibleIds) &&
+    eligibleIds.length === eligible.size &&
+    eligibleIds.every((id) => eligible.delete(id)) &&
+    value.withheld_candidates.length === withheld.size &&
+    value.withheld_candidates.every((id) => withheld.delete(id)) &&
+    value.unquoted_candidates.length === remaining.size &&
+    value.unquoted_candidates.every((id) => remaining.delete(id))
+  );
 }
 
 function validSteps(steps: unknown): steps is Step[] {
@@ -585,6 +699,16 @@ export function parseWorkspace(value: unknown): Workspace {
   if (!validObservation(value.observability, scenarioDigest, candidates))
     throw invalid();
   const observability = (value.observability ?? null) as Item | null;
+  if (
+    !validPricing(
+      value.pricing,
+      value.forecast,
+      candidates,
+      observability,
+      review,
+    )
+  )
+    throw invalid();
   if (
     !candidates.every((candidate) => {
       const matching = (value.rehearsals as unknown[]).filter(
