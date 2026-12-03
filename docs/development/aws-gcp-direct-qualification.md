@@ -1,0 +1,33 @@
+# AWS↔GCP 직접 이전 검증
+
+## 1. 첫 지원 프로필
+
+AWS 서울 EC2와 GCP 서울 Compute Engine에서 동일한 주문 앱 소스와 PostgreSQL 17을 실행한다. 각 방향을 새 시험 ID와 독립 DB 두 개로 검증한다. AWS→GCP와 GCP→AWS는 모두 목적지에서 신규 주문을 만든 뒤 출발지로 복귀한다.
+
+기존 GCE→개인 RKE2 시험에서 확인한 PostgreSQL 이전 어댑터, 업무 데이터와 시퀀스 대조, HTTPS 요청과 경로 되읽기를 재사용한다. 두 VM은 동일 소스 번들을 같은 방식으로 배포한다. 최초 시험은 전체 복사 중 쓰기를 정지하는 경로다. 운영 제어면 승인, 무중단 자격, 외부 사용자 진입점은 별도 검증으로 다룬다.
+
+| 방향 | 이전 전 | 목적지 전환 직후 | 복귀 후 |
+| --- | --- | --- | --- |
+| AWS→GCP→AWS | AWS에서 주문 생성 및 중복 요청 재현 | GCP에서 기존 주문 조회, 신규 주문 생성 | AWS에서 GCP 신규 주문 조회 |
+| GCP→AWS→GCP | 새 GCP DB에서 주문 생성 및 중복 요청 재현 | AWS에서 기존 주문 조회, 신규 주문 생성 | GCP에서 AWS 신규 주문 조회 |
+
+## 2. 실행과 통과 조건
+
+1. 계정·프로젝트를 읽기 전용으로 확인한다. 개인 환경 한 쌍을 실행 ID와 결속한다. 시험 전용 디스크, VM, 접근 경로만 사용한다. DB·앱 서비스는 루프백에서만 수신하고, SSH는 AWS EC2 Instance Connect Endpoint 및 GCP IAP를 통해 연결한다.
+2. 인스턴스 신원, SSH 호스트 키, 앱 번들 해시를 결속한다. 맥의 시험용 고정 진입점에서 양쪽 앱을 DNS 이름과 CA까지 검증한다. 양쪽 PostgreSQL 시스템 ID·버전·TLS를 독립 조회한다.
+3. 쓰기 요청을 멈추고 기존 쓰기 권한과 세션을 닫는다. 기존 어댑터로 주문·작업·멱등성 테이블과 시퀀스를 복사한다. 각 효과는 새 어댑터 인스턴스를 통해 되읽는다.
+4. 데이터와 시퀀스 대조, 원본 쓰기 거부, 목적지 단일 쓰기, 진입점 응답을 확인한다. 목적지 신규 주문의 ID를 실제 시퀀스 다음 값과 대조한다.
+5. 목적지의 신규 주문까지 복사해 복귀한다. 두 DB를 다시 대조하고 출발지 단일 쓰기와 고정 진입점에서의 주문 조회를 확인한다. 실패한 HTTP 업무 요청을 SQL 쓰기로 대체하면 직접 이전 결과를 통과로 기록할 수 없다.
+6. 각 방향의 HTTP 결과·효과 측정값·쓰기 정지 관측 구간을 저장한다. 실패 시에도 생성 범위를 정리하고 각 클라우드 API에서 남은 시험 자원을 재조회한다.
+
+## 3. 운영 프로필에 필요한 추가 검증
+
+- **관리형 PostgreSQL** — RDS와 Cloud SQL에서 접속·복제 권한, TLS, 슬롯과 WAL 상한, 스키마·시퀀스 보정, 쓰기 중 최종 변경 추적과 역동기화를 두 방향으로 검증한다. 이 리포지토리의 관리형 DB 어댑터 통합 시험은 별도 진입점이다. [RDS 논리 복제](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/PostgreSQL.Concepts.General.FeatureSupport.LogicalReplication.html) · [Cloud SQL 논리 복제](https://docs.cloud.google.com/sql/docs/postgres/replication/configure-logical-replication) · [PostgreSQL 17 복제 제약](https://www.postgresql.org/docs/17/logical-replication-restrictions.html)
+- **진입점과 전송망** — AWS↔GCP 전용 사설 경로, 고정 공개 주소, TLS 종료, 세션 재접속을 실제로 검증한다. 출발지 장애를 견디는 프로필에는 진입점과 실행 제어의 독립성 시험도 포함한다. [AWS와 Google Cloud HA VPN](https://docs.cloud.google.com/network-connectivity/docs/vpn/how-to/connect-ha-vpn-aws-peer-gateway)
+- **보호와 종속성** — IAM 권한 대조, 저장소의 객체 해시·권한, KMS·Secret 대체, 감사 로그, 작업자 중복 방지와 백업 복원을 각 환경에서 독립 측정한다.
+- **가용성과 비용** — 대표 부하에서 실패·유실·중복·쓰기 정지·복귀 시간을 관측하고 승인된 목표와 비교한다. 전송·이중 운영 비용과 정리 결과도 기록한다.
+
+## 4. 구현과 검증 기록
+
+- 개발 기준은 GCE→RKE2 작업의 `4812424`다.
+- AWS↔GCP의 실행 원문에는 실제 자원 식별 정보가 들어가므로 증거 디렉터리를 Git 밖에 둔다. 문서에는 비식별 검증 요약만 남긴다.
