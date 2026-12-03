@@ -67,6 +67,11 @@ def main(argv=None):
     review.add_argument("--candidate", required=True)
     review.add_argument("--expect-digest", required=True)
     review.add_argument("--format", choices=("json", "html"), default="json")
+    workspace = commands.add_parser(
+        "platform-workspace", help="Export an offline placement and handoff workspace for the console",
+    )
+    workspace.add_argument("scenario")
+    workspace.add_argument("--readback")
     commands.add_parser("dependency-example", help="Print a synthetic shared-write snapshot; coverage stays unverified")
     boundary = commands.add_parser("boundary-analyze", help="Analyze an unsigned local dependency snapshot; never registers or authorizes a unit")
     boundary.add_argument("contract")
@@ -117,6 +122,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         now = datetime.now(timezone.utc)
+        if args.command == "platform-workspace":
+            from sova.application.platform_forecast import MAX_FORECAST_BYTES
+            from sova.application.platform_workspace import build_workspace
+
+            scenario = read_document(args.scenario, limit=MAX_FORECAST_BYTES)
+            readback = (
+                read_document(args.readback, limit=MAX_FORECAST_BYTES) if args.readback else None
+            )
+            print(json.dumps(build_workspace(scenario, readback=readback),
+                             ensure_ascii=False, separators=(",", ":")))
+            return 0
         if args.command in ("platform-forecast", "platform-review"):
             from sova.application.platform_forecast import MAX_FORECAST_BYTES, forecast_platform
 

@@ -105,6 +105,17 @@ sova platform-forecast examples/platform/order-summary-forecast.json --format ht
 
 보고서는 외부 스크립트·폰트·웹 서버를 사용하지 않는다. 기본 출력은 기존 자동화에 사용할 수 있는 JSON이다.
 
+### 배치와 인계 리허설을 한 파일로 내보내기
+
+```sh
+sova platform-workspace examples/platform/order-summary-forecast.json \
+  --readback examples/platform/azure-onprem-readback.json > placement-workspace.json
+```
+
+배치 가정을 충족하고 단일 출발 환경에서 다른 단일 환경으로 하나의 DB를 옮기는 후보는 로컬 인계 리허설을 제공한다. 기존 상태 전이 엔진이 정상 전환, 활성화 응답 유실로 인한 보류, 사후 업무 조건 위반으로 인한 별도 복귀 계획 필요 상태를 재현한다. 같은 후보의 대조 결과가 불일치·미완료이면 리허설을 보류한다. 대조를 생략한 경우에는 가정만으로 리허설한다.
+
+리허설은 시나리오 digest, 후보, 제공 기능 ID, 해당 후보의 대조 digest에 결속된다. 운영용 계획 파일, 승인 서명, 실행권과 검증 증거를 발급하지 않는다. 이 리허설은 쓰기 정지 후 복사 전략을 사용하며 혼합 배치의 다중 실행 단위와 실제 복귀 실행은 별도다.
+
 ## 적용 범위
 
 현재 버전은 명시적으로 제공한 후보를 비교한다. 용량 합계는 정상 운영을 가정한 환경 단위 예산이다. 실제 노드 배치, 클라우드 쿼터, HA 여유분, 이전 중 양쪽 동시 수용량은 별도 인수에서 확인한다. 모든 영역의 자동 배치 탐색, 클라우드 가격 조회, 실제 용량·지연·가용성 측정, provider 자격 발급은 후속 단계다. 배치 예측 뒤 계획의 상태를 확인하려면 [이전 리허설](../contract-foundation.md#로컬-리허설), 요청 결과의 누락·중복을 확인하려면 [로컬 주문 대조](../migration-production-qualification.md#로컬-주문-결과-대조)를 사용한다.
