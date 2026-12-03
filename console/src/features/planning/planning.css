@@ -132,6 +132,68 @@
   grid-column: 2;
 }
 
+.planning-capacity {
+  padding: 1.15rem;
+}
+
+.planning-capacity-stages {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 26rem), 1fr));
+  gap: 0.65rem;
+  align-items: start;
+}
+
+.planning-capacity-stages details {
+  margin: 0;
+  border: 1px solid #dce4ef;
+  background: #fbfcfe;
+  border-radius: 8px;
+}
+
+.planning-capacity-stages details[data-status="CAPACITY_SHORTFALL"] {
+  border-color: #bc6b62;
+}
+
+.planning-capacity-stages summary {
+  padding: 0.7rem 0.8rem;
+  font-weight: 650;
+}
+
+.planning-capacity-stages ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.planning-capacity-stages li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
+  column-gap: 0.65rem;
+  align-items: center;
+  padding: 0.5rem 0.8rem;
+  border-top: 1px solid #e4eaf3;
+  overflow-wrap: anywhere;
+}
+
+.planning-capacity-stages li[data-assumption="unsupported"] {
+  background: #fff1ef;
+}
+
+.planning-capacity-stages small {
+  display: block;
+  color: #53627a;
+}
+
+.planning-capacity-stages span {
+  font-variant-numeric: tabular-nums;
+}
+
+.planning-capacity-stages .planning-capacity-warning {
+  grid-column: 2;
+  color: #8f3629;
+  font-weight: 675;
+}
+
 .planning-notice {
   margin-top: 0.85rem;
   padding: 0.75rem;

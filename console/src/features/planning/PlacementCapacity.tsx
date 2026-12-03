@@ -24,36 +24,52 @@ export function PlacementCapacity({
 }) {
   return (
     <section
-      className="card planning-detail"
+      className="card planning-capacity"
       aria-labelledby="placement-capacity-title"
     >
       <h2 id="placement-capacity-title">이전·복귀 중 예상 용량</h2>
       <p>{capacity.basis}</p>
-      <div className="planning-detail-grid">
+      <div className="planning-capacity-stages">
         {capacity.stages.map(({ stage, status, pools }) => (
-          <details key={stage} open={status !== "WITHIN_ESTIMATED_BUDGET"}>
+          <details
+            key={stage}
+            data-status={status}
+            open={status !== "WITHIN_ESTIMATED_BUDGET"}
+          >
             <summary>
               {stageNames[stage]} · {statusNames[status]}
             </summary>
-            <ul className="planning-facts">
+            <ul>
               {pools.map((pool) => {
                 const [dimension, unit] = dimensionNames[pool.dimension];
                 return (
-                  <li key={JSON.stringify([pool.environment, pool.dimension])}>
-                    <strong>
-                      {pool.environment} · {dimension}
-                    </strong>
+                  <li
+                    key={JSON.stringify([pool.environment, pool.dimension])}
+                    data-assumption={pool.assumption}
+                  >
+                    <div>
+                      <strong>{dimension}</strong>
+                      <small>{pool.environment}</small>
+                    </div>
                     <span>
                       예상 {pool.known_demand.toLocaleString()} {unit} · 예산{" "}
                       {pool.available === null
                         ? "미입력"
                         : `${pool.available.toLocaleString()} ${unit}`}
                     </span>
-                    {pool.assumption === "unsupported" && (
-                      <small>예산 초과</small>
-                    )}
+                    {pool.assumption === "unsupported" &&
+                      pool.available !== null && (
+                        <small className="planning-capacity-warning">
+                          {(
+                            pool.known_demand - pool.available
+                          ).toLocaleString()}{" "}
+                          {unit} 초과
+                        </small>
+                      )}
                     {pool.missing_demand.length > 0 && (
-                      <small>수요 누락 {pool.missing_demand.length}개</small>
+                      <small className="planning-capacity-warning">
+                        수요 누락 {pool.missing_demand.length}개
+                      </small>
                     )}
                   </li>
                 );
