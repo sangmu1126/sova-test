@@ -1,0 +1,63 @@
+"""Provider boundaries for the disposable direct cloud qualification."""
+
+from importlib import import_module
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+@pytest.fixture
+def runner(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "infra/personal-journey"))
+    return import_module("qualify_aws_gcp")
+
+
+def test_cleanup_reaches_gcp_after_aws_session_failure(runner):
+    report = {"cleanup": {}}
+
+    def failed_auth():
+        raise RuntimeError("AWS identity unavailable")
+
+    gcp = SimpleNamespace(cleanup=lambda: {"instance": False, "disk": False})
+    assert runner.reconcile(failed_auth, gcp, report) is False
+    assert report["cleanup"] == {
+        "aws": {"verified_absent": False, "error_type": "RuntimeError"},
+        "gcp": {"verified_absent": True},
+    }
+
+
+def test_initial_preflight_never_mutates_either_provider(runner, tmp_path, monkeypatch):
+    calls = []
+
+    class Aws:
+        def __init__(self, *_):
+            pass
+
+        def preflight(self):
+            calls.append("aws")
+            raise RuntimeError("AWS test authorization unavailable")
+
+    class Gcp:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def provision(self, _image):
+            pytest.fail("GCP provisioning after failed AWS preflight")
+
+        def cleanup(self):
+            pytest.fail("Cleanup without an owned provisioning attempt")
+
+    monkeypatch.setattr(runner, "AWSPeer", Aws)
+    monkeypatch.setattr(runner, "Source", Gcp)
+    with pytest.raises(RuntimeError, match="AWS test authorization"):
+        runner.run(tmp_path / "trial", "aws-to-gcp", "default")
+    assert calls == ["aws"]
+
+
+def test_aws_refuses_the_team_profile_before_using_aws_sdk(runner, tmp_path, monkeypatch):
+    def network(*_args, **_kwargs):
+        pytest.fail("A non-personal AWS profile was used")
+
+    monkeypatch.setattr("aws_direct_trial.boto3.Session", network)
+    with pytest.raises(ValueError, match="personal AWS profile"):
+        runner.AWSPeer(tmp_path, "123456789abc", "bravo-personal")
