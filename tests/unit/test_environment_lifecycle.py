@@ -277,6 +277,33 @@ def test_pid_reuse_is_refused_before_signal(module, config, monkeypatch, tmp_pat
         backend.stop_bridges(directory)
 
 
+def test_control_count_fallback_requires_one_ready_pod(module, monkeypatch):
+    backend_module = importlib.import_module("environment_backend")
+    backend = object.__new__(backend_module.Backend)
+    pod = {"metadata": {"name": "orders-db-123", "uid": "test-db-pod"}, "status": {
+        "containerStatuses": [{"name": "postgres", "ready": True}],
+    }}
+    pods = [pod, {"metadata": {**pod["metadata"], "deletionTimestamp": "ending"}, "status": pod["status"]}]
+
+    def kube(*args):
+        if "exec" in args:
+            raise module.Refused("streaming unavailable")
+        assert f"sova.run={module.RUN},sova.role=db" in args
+        return json.dumps({"items": pods}).encode()
+
+    def guest(*args):
+        assert args[3:8] == (module.MACHINE, module.NAMESPACE, "orders-db-123", "test-db-pod", module.RUN)
+        assert args[8].startswith("BEGIN READ ONLY;")
+        return b"0|0|0\n"
+
+    monkeypatch.setattr(backend, "kube", kube)
+    monkeypatch.setattr(backend, "guest", guest)
+    assert backend.control_counts() == "0|0|0"
+    pods.append(pod)
+    with pytest.raises(module.Refused, match="uniquely"):
+        backend.control_counts()
+
+
 def test_plan_cli_runs_without_cloud_dependencies_or_credential_lookup(module, config, tmp_path):
     path = tmp_path / "config.json"
     path.write_text(json.dumps(config))

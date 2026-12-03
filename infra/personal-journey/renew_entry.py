@@ -106,6 +106,7 @@ def renew_tls_only(args, service, wanted):
         raise ValueError("Exact prepared entry TLS Secret required")
     old_name = "orders-entry-tls-v" + str(args.previous_generation)
     new_name = "orders-entry-tls-v" + str(args.generation)
+    proxy_directory = getattr(args, "proxy_directory", None)
     deployments = {}
     old_images = set()
     for side in ("source", "target"):
@@ -118,8 +119,8 @@ def renew_tls_only(args, service, wanted):
             or volumes[index]["secret"]["secretName"] != old_name
         ):
             raise ValueError("Previous owned TLS input changed before renewal")
-        containers = current["spec"]["template"]["spec"]["containers"]
-        if args.proxy_directory is not None:
+        if proxy_directory is not None:
+            containers = current["spec"]["template"]["spec"]["containers"]
             if len(containers) != 1 or containers[0]["name"] != "haproxy" or containers[0]["image"] not in (
                 PROXY_BASE + "@" + PREVIOUS_PROXY_DIGEST, PROXY_BASE + "@" + PROXY_DIGEST,
             ):
@@ -130,7 +131,7 @@ def renew_tls_only(args, service, wanted):
         deployments[name] = (current, index)
     if len(old_images) > 1:
         raise ValueError("Partial proxy image rollout needs independent reconciliation")
-    proxy = stage_proxy(args.proxy_directory, args.artifacts) if args.proxy_directory is not None else None
+    proxy = stage_proxy(proxy_directory, args.artifacts) if proxy_directory is not None else None
     policy = get("networkpolicy", "entry-registered-upstreams")
     secret["metadata"]["name"] = new_name
     report = {

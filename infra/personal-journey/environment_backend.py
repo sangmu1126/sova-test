@@ -20,6 +20,32 @@ from personal_source import VPC
 
 PREVIOUS_PROXY_DIGEST = "sha256:36cbd2f5e9db6d6a6a012baabf58dcf77a2aba30d31792e140951e693674b30e"
 PROXY_DIGEST = "sha256:d742c48564bc8ae651fd6851475d53349d01ebe944b196c0e0963d1ae5b1be80"
+IDLE_SQL = ("BEGIN READ ONLY; SELECT (SELECT count(*) FROM sova_control.plans),"
+            "(SELECT count(*) FROM sova_control.operations),(SELECT count(*) FROM sova_control.effects); ROLLBACK;")
+READ_CONTROL_COUNTS = r"""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+machine, namespace, name, uid, run, query = sys.argv[1:]
+if Path('/etc/machine-id').read_text().strip() != machine:
+    raise SystemExit('Destination machine identity changed')
+if namespace != 'sj-' + run or not re.fullmatch(r'orders-db-[a-z0-9-]+', name):
+    raise SystemExit('Invalid control database pod identity')
+cri = ['/var/lib/rancher/rke2/bin/crictl', '--runtime-endpoint', 'unix:///run/k3s/containerd/containerd.sock']
+items = json.loads(subprocess.check_output(cri + ['ps', '-o', 'json'], timeout=10))['containers']
+expected = {'io.kubernetes.pod.name': name, 'io.kubernetes.pod.uid': uid,
+            'io.kubernetes.pod.namespace': namespace, 'io.kubernetes.container.name': 'postgres'}
+rows = [row for row in items if row.get('state') == 'CONTAINER_RUNNING'
+        and all(row.get('labels', {}).get(key) == value for key, value in expected.items())]
+if len(rows) != 1 or not re.fullmatch(r'[a-f0-9]{64}', rows[0]['id']):
+    raise SystemExit('One matching control database container required')
+os.execv(cri[0], cri + ['exec', rows[0]['id'], 'psql', '-qXAt', '-v', 'ON_ERROR_STOP=1',
+                       '-U', 'postgres', '-d', 'sj_control_' + run, '-c', query])
+"""
 
 
 def verify_scan(image_dir, now):
@@ -103,6 +129,26 @@ class Backend:
         return {"account": ACCOUNT, "run_id": RUN, "source_state": item["State"]["Name"],
                 "vm_state": vm["status"] if vm else "MISSING", "storage_deleted": False}
 
+    def control_counts(self):
+        try:
+            return self.kube("-n", NAMESPACE, "exec", "deployment/orders-db", "-c", "postgres", "--",
+                             "psql", "-qXAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d",
+                             "sj_control_" + RUN, "-c", IDLE_SQL).decode().strip()
+        except (Refused, subprocess.TimeoutExpired):
+            # Kubernetes exec streaming can be transiently unavailable even if
+            # the apiserver can still identify the Ready local database pod.
+            response = json.loads(self.kube("-n", NAMESPACE, "get", "pods", "-l",
+                                           f"sova.run={RUN},sova.role=db", "-o", "json"))
+            candidates = [pod for pod in response["items"]
+                          if not pod["metadata"].get("deletionTimestamp")
+                          and any(container["name"] == "postgres" and container["ready"] is True
+                                  for container in pod["status"].get("containerStatuses", []))]
+            if len(candidates) != 1:
+                raise Refused("Owned database pod cannot be uniquely identified")
+            pod = candidates[0]["metadata"]
+            return self.guest("python3", "-c", READ_CONTROL_COUNTS, MACHINE, NAMESPACE, pod["name"],
+                              pod["uid"], RUN, IDLE_SQL).decode().strip()
+
     def assert_idle(self):
         if self.verify_source()["State"]["Name"] == "stopped":
             return
@@ -111,9 +157,7 @@ class Backend:
         namespace = json.loads(self.kube("get", "ns", NAMESPACE, "-o", "json"))
         if namespace["metadata"]["uid"] != NS_UID:
             raise Refused("Destination namespace replaced")
-        counts = self.kube("-n", NAMESPACE, "exec", "deployment/orders-db", "--", "psql", "-XAt",
-                           "-U", "postgres", "-d", "sj_control_b0be270e62", "-c",
-                           "SELECT (SELECT count(*) FROM sova_control.plans),(SELECT count(*) FROM sova_control.operations),(SELECT count(*) FROM sova_control.effects)").decode().strip()
+        counts = self.control_counts()
         if counts != "0|0|0":
             raise Refused("Existing product work prevents uncoordinated maintenance stop")
 
@@ -151,9 +195,7 @@ class Backend:
         # can answer DB checks. No formatting or namespace recreation is used.
         self.unlock_volume(inputs)
         self.kube("-n", NAMESPACE, "rollout", "status", "deployment/orders-db", "--timeout=60s")
-        counts = self.kube("-n", NAMESPACE, "exec", "deployment/orders-db", "--", "psql", "-XAt",
-                           "-U", "postgres", "-d", "sj_control_b0be270e62", "-c",
-                           "SELECT (SELECT count(*) FROM sova_control.plans),(SELECT count(*) FROM sova_control.operations),(SELECT count(*) FROM sova_control.effects)").decode().strip()
+        counts = self.control_counts()
         if counts != "0|0|0":
             raise Refused("Existing product work requires coordinated credential handoff")
         generations = []
