@@ -117,3 +117,31 @@ def test_wrong_restic_binary_refused_before_any_command(module, tmp_path):
     (tmp_path / "tools/restic").write_bytes(b"imposter")
     with pytest.raises(module.Refused):
         module.Archive(tmp_path)
+
+
+def test_export_handles_short_stream_reads_without_accepting_truncation(
+    module, monkeypatch
+):
+    monkeypatch.setattr(module, "BLOCK", 8)
+
+    class ShortRead(io.BytesIO):
+        def read(self, n=-1):
+            return super().read(min(n, 3) if n >= 0 else 3)
+
+    data = b"abcdefgh"
+    ebs = SimpleNamespace(
+        list_snapshot_blocks=lambda **_: {
+            "BlockSize": 8,
+            "VolumeSize": 1,
+            "Blocks": [{"BlockIndex": 0, "BlockToken": "private"}],
+        },
+        get_snapshot_block=lambda **_: {
+            "BlockData": ShortRead(data),
+            "DataLength": 8,
+            "ChecksumAlgorithm": "SHA256",
+            "Checksum": base64.b64encode(hashlib.sha256(data).digest()).decode(),
+        },
+    )
+    out = io.BytesIO()
+    module.export_snapshot(ebs, "snap-bound", out, 1)
+    assert out.getvalue() == data + bytes(8 * 2047)

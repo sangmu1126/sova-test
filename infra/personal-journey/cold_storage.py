@@ -231,17 +231,36 @@ def export_snapshot(ebs, snapshot, stream, size_gib):
             )
             body = result["BlockData"]
             try:
-                data = body.read(BLOCK + 1)
+                chunks = bytearray()
+                while len(chunks) < BLOCK:
+                    part = body.read(BLOCK - len(chunks))
+                    if not part:
+                        break
+                    chunks.extend(part)
+                extra = body.read(1)
+                data = bytes(chunks)
             finally:
                 body.close()
             checksum = base64.b64encode(hashlib.sha256(data).digest()).decode()
             if (
                 len(data) != BLOCK
+                or extra
                 or result["DataLength"] != BLOCK
                 or result["ChecksumAlgorithm"] != "SHA256"
                 or checksum != result["Checksum"]
             ):
-                raise Refused("Snapshot block checksum mismatch")
+                raise Refused(
+                    "Snapshot block checksum mismatch index="
+                    + str(block["BlockIndex"])
+                    + " bytes="
+                    + str(len(data))
+                    + " declared="
+                    + str(result["DataLength"])
+                    + " algorithm="
+                    + str(result["ChecksumAlgorithm"])
+                    + " checksum_equal="
+                    + str(checksum == result["Checksum"])
+                )
             return block["BlockIndex"], data
 
         blocks = page["Blocks"]
@@ -269,31 +288,42 @@ def import_snapshot(ebs, snapshot, stream, size_gib):
     """Write a complete bounded raw disk; never complete a truncated stream."""
     count, aggregate, h = 0, hashlib.sha256(), hashlib.sha256()
     zero = bytes(BLOCK)
-    for index in range(size_gib * 2048):
-        data = bytearray()
-        while len(data) < BLOCK:
-            part = stream.read(BLOCK - len(data))
-            if not part:
-                raise Refused("Truncated raw disk; imported snapshot remains unsealed")
-            data.extend(part)
-        h.update(data)
-        if data != zero:
-            checksum = hashlib.sha256(data).digest()
-            result = ebs.put_snapshot_block(
-                SnapshotId=snapshot,
-                BlockIndex=index,
-                BlockData=bytes(data),
-                DataLength=BLOCK,
-                Checksum=base64.b64encode(checksum).decode(),
-                ChecksumAlgorithm="SHA256",
-            )
-            if (
-                result["Checksum"] != base64.b64encode(checksum).decode()
-                or result["ChecksumAlgorithm"] != "SHA256"
-            ):
-                raise Refused("Uploaded snapshot block checksum mismatch")
-            aggregate.update(checksum)
-            count += 1
+
+    def upload(row):
+        index, data, checksum = row
+        result = ebs.put_snapshot_block(
+            SnapshotId=snapshot,
+            BlockIndex=index,
+            BlockData=data,
+            DataLength=BLOCK,
+            Checksum=base64.b64encode(checksum).decode(),
+            ChecksumAlgorithm="SHA256",
+        )
+        if (
+            result["Checksum"] != base64.b64encode(checksum).decode()
+            or result["ChecksumAlgorithm"] != "SHA256"
+        ):
+            raise Refused("Uploaded snapshot block checksum mismatch")
+        return checksum
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for start in range(0, size_gib * 2048, 16):
+            rows = []
+            for index in range(start, min(start + 16, size_gib * 2048)):
+                data = bytearray()
+                while len(data) < BLOCK:
+                    part = stream.read(BLOCK - len(data))
+                    if not part:
+                        raise Refused(
+                            "Truncated raw disk; imported snapshot remains unsealed"
+                        )
+                    data.extend(part)
+                h.update(data)
+                if data != zero:
+                    rows.append((index, bytes(data), hashlib.sha256(data).digest()))
+            for checksum in pool.map(upload, rows):
+                aggregate.update(checksum)
+                count += 1
     if stream.read(1):
         raise Refused("Oversized raw disk")
     return {
