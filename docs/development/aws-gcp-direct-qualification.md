@@ -31,3 +31,36 @@ AWS 서울 EC2와 GCP 서울 Compute Engine에서 동일한 주문 앱 소스와
 
 - 개발 기준은 GCE→RKE2 작업의 `4812424`다.
 - AWS↔GCP의 실행 원문에는 실제 자원 식별 정보가 들어가므로 증거 디렉터리를 Git 밖에 둔다. 문서에는 비식별 검증 요약만 남긴다.
+
+## 5. 재현 명령
+
+저장소 루트에서 `src`, `tests`, `infra/personal-journey`를 Python 검색 경로에 두고 실행한다. 로컬 시험에는 Docker에 캐시된 PostgreSQL 17 이미지가 필요하다. 각 방향에서 새 DB 두 개와 HTTPS 앱 두 개를 띄운 뒤 종료 및 삭제를 확인한다.
+
+```bash
+PYTHONPATH=src:tests:infra/personal-journey \
+  python tests/qualification_direct_cloud_local.py /private/tmp/sova-direct-local-new
+```
+
+실환경에는 이전 개인 GCP 프로젝트의 Compute·IAP가 이미 활성화돼 있어야 한다. AWS는 STS로 지정된 개인 계정과 일치해야 하고, 기존 EC2 Instance Connect 서비스 연결 역할이 있어야 한다. 시험이 계정 공용 서비스 연결 역할을 만들지 않도록 사전 확인한다. VM에는 단기 종료 설정을 두고, 시험 종료 시 네트워크·디스크·접속 엔드포인트까지 API로 별도 확인한다. [AWS 서비스 연결 역할](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/eice-slr.html)
+
+승인된 GCP 프로젝트를 `SOVA_GCP_TRIAL_PROJECT`에 설정한다. 먼저 각 방향별 새 폴더로 `--preflight-only`를 실행한다. 성공한 뒤 다른 새 폴더를 지정해 같은 명령에서 `--preflight-only`를 뺀다.
+
+```bash
+PYTHONPATH=src:tests:infra/personal-journey \
+  python infra/personal-journey/qualify_aws_gcp.py \
+  --aws-profile default --direction aws-to-gcp \
+  --artifacts /private/tmp/sova-aws-to-gcp-preflight-new --preflight-only
+```
+
+반대 방향은 `--direction gcp-to-aws`와 새 출력 폴더를 사용한다. 성공과 실패 모두 `result.json`을 기록한다. `passed`는 업무 검증이며 `cleanup_verified`는 양쪽 클라우드 인벤토리의 정리 결과다. 후속 정리는 해당 방향의 동일한 실행 폴더와 `--cleanup-only`로 실행한다. 쓰기 정지 관측값에는 쓰기 중지 효과 시작부터 경로 검증 완료까지의 시간이 포함된다. 대표 부하의 사용자 요청 지연이나 실패율은 별도로 측정한다.
+
+## 6. 검증 결과 · 2026-12-04
+
+| 검증 | 효과 되읽기 | 실제 업무 HTTPS | 전환 / 복귀 쓰기 정지 관측 구간 |
+| --- | ---: | ---: | --- |
+| AWS→GCP 방향 하네스의 로컬 실행 | 15/15 | 5/5 | 2.584초 / 2.252초 |
+| GCP→AWS 방향 하네스의 로컬 실행 | 15/15 | 5/5 | 2.525초 / 2.423초 |
+
+각 방향에서 독립 PostgreSQL 17 두 대를 실행했고, TLS 검증, 데이터·시퀀스 대조, 단일 쓰기, 목적지 신규 주문의 출발지 재조회가 모두 통과했다. 첫 실행은 Docker 자동 삭제 응답보다 빠르게 조회해서 정리 단계가 실패했다. 삭제 상태 재조회를 반영해 두 방향을 새로 실행했고, 마지막 Docker 인벤토리에서 이번 시험 컨테이너 0개를 확인했다.
+
+GCP 개인 프로젝트 활성 상태, Compute·IAP 활성화, 고정 Debian 이미지 READY와 x86_64는 실제 API에서 확인했다. AWS 신원 조회는 승인 검토 단계에서 중단돼 AWS↔GCP 실환경 실행은 대기한다. 이번 작업은 과금 리소스를 생성하지 않았다.
