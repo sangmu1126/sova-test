@@ -226,7 +226,7 @@ class TrialConfig:
         self.admin = {side: secrets.token_urlsafe(40) for side in ("source", "target")}
         self.roles = {f"orders_app_{run_id}": secrets.token_urlsafe(32), f"orders_batch_{run_id}": secrets.token_urlsafe(32)}
         self.app, self.batch = self.roles
-        self.names = {k: f"gq_{k}_{run_id}" for k in ("src", "tgt", "src_scratch", "tgt_scratch", "src_other", "tgt_other")}
+        self.names = {k: f"gq_{k}_{run_id}" for k in ("src", "tgt")}
         self.ca_path, self.ca_pem, self.certs = certificates(directory)
         ports = reserve(5)
         self.iap_port = ports[0]

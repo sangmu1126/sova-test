@@ -154,11 +154,12 @@ def establish(config, report):
             for role, password in config.roles.items():
                 admin.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS NOINHERIT PASSWORD {}")
                               .format(sql.Identifier(role), sql.Literal(password)))
-            for database, owner in name_side.items():
-                if owner != side:
-                    continue
-                admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(database)))
-                admin.execute(sql.SQL("REVOKE CONNECT ON DATABASE {} FROM PUBLIC").format(sql.Identifier(database)))
+            database = names["src" if side == "source" else "tgt"]
+            # Clone one owned database per side. On a busy VM this disk work
+            # can exceed the normal bounded query budget used at cutover.
+            admin.execute("SET statement_timeout TO '45s'")
+            admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(database)))
+            admin.execute(sql.SQL("REVOKE CONNECT ON DATABASE {} FROM PUBLIC").format(sql.Identifier(database)))
             if side == "source":
                 admin.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(sql.Identifier(names["src"]), sql.Identifier(config.app)))
     if report["database_identity"]["source"]["system"] == report["database_identity"]["target"]["system"]:
