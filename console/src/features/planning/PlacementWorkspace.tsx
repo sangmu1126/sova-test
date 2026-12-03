@@ -1,8 +1,18 @@
 import { useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import { ArrowRight, FileUp } from "lucide-react";
-import { MAX_WORKSPACE_BYTES, parseWorkspace, scenarios } from "./workspace";
-import type { Scenario, Workspace } from "./workspace";
+import {
+  MAX_WORKSPACE_BYTES,
+  parseWorkspace,
+  returnScenarios,
+  scenarios,
+} from "./workspace";
+import type {
+  ReturnDraft,
+  ReturnScenario,
+  Scenario,
+  Workspace,
+} from "./workspace";
 import "./planning.css";
 
 const labels: Record<string, string> = {
@@ -31,6 +41,10 @@ const labels: Record<string, string> = {
   ONE_MOVING_DATABASE_REQUIRED:
     "현재 리허설에는 이전 대상 DB 한 개가 필요합니다.",
   stage_target: "목적지 준비",
+  verify_return_target: "원래 환경 신원과 쓰기 봉쇄 확인",
+  start_sync: "전환 후 신규 쓰기 역방향 동기화",
+  check_cutover_ready: "동기화와 복귀 준비 확인",
+  apply_final_changes: "복귀 직전 마지막 변경 반영",
   pause_admission: "새 쓰기 접수 보류",
   fence_source_writes: "출발지 쓰기 차단",
   copy_content: "업무 데이터 복사",
@@ -40,6 +54,8 @@ const labels: Record<string, string> = {
   commit_route: "사용자 경로 전환",
   stabilize: "전환 후 검증",
   TARGET_PREPARED: "목적지 준비됨",
+  SYNCING: "변경 동기화 중",
+  CUTOVER_READY: "전환 준비됨",
   QUIESCING: "새 쓰기 접수 보류 중",
   SOURCE_FENCED: "출발지 쓰기 차단됨",
   FINAL_STATE_VERIFIED: "대조 통과",
@@ -53,6 +69,8 @@ const labels: Record<string, string> = {
     "목적지에서 생긴 새 쓰기를 포함해 별도의 복귀 계획을 작성합니다.",
   RECONCILE: "양쪽 실제 쓰기 상태를 확인해 활성화 결과를 대조합니다.",
   REQUIRE_FAILBACK: "양쪽 상태를 대조한 뒤 별도 복귀 계획을 검토합니다.",
+  ACKNOWLEDGED_RESULT_MISSING:
+    "확인 응답을 받은 주문이 복귀 데이터에 없습니다.",
 };
 const label = (value: string) =>
   Object.hasOwn(labels, value) ? labels[value] : value;
@@ -61,6 +79,128 @@ type AvailableDraft = Extract<
   Workspace["rehearsals"][number],
   { status: "AVAILABLE" }
 >;
+
+function Timeline({
+  id,
+  steps,
+  trace,
+  position,
+}: {
+  id: string;
+  steps: AvailableDraft["steps"];
+  trace: AvailableDraft["scenarios"][Scenario]["trace"];
+  position: number;
+}) {
+  const done = position === trace.length;
+  return (
+    <ol id={id} className="planning-timeline">
+      {steps.map((step, index) => (
+        <li
+          key={step.id}
+          data-observed={index < position}
+          aria-current={index === position - 1 ? "step" : undefined}
+        >
+          <strong>{label(step.kind)}</strong>
+          <span>
+            {index < position
+              ? label(trace[index].after)
+              : done
+                ? "실행되지 않음"
+                : "대기"}
+          </span>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+function ReturnRehearsal({ draft }: { draft: ReturnDraft }) {
+  const [scenario, setScenario] = useState<ReturnScenario>("orders-preserved");
+  const [reviewed, setReviewed] = useState(false);
+  const [position, setPosition] = useState(0);
+  const run = draft.scenarios[scenario];
+  const done = position === run.trace.length;
+  const checkVisible = run.trace
+    .slice(0, position)
+    .some((step) => step.kind === "verify_final_state");
+  const orders = run.order_comparison;
+  return (
+    <section className="planning-return" aria-labelledby="return-title">
+      <h3 id="return-title">복귀 리허설</h3>
+      <p>
+        {draft.scope.environments.source} → {draft.scope.environments.target}
+      </p>
+      <details>
+        <summary>별도 복귀 초안 해시</summary>
+        <code>{draft.draft_digest}</code>
+      </details>
+      <div className="planning-controls">
+        <label>
+          복귀 데이터 시나리오
+          <select
+            value={scenario}
+            onChange={(event) => {
+              setScenario(event.target.value as ReturnScenario);
+              setReviewed(false);
+              setPosition(0);
+            }}
+          >
+            {Object.entries(returnScenarios).map(([id, name]) => (
+              <option key={id} value={id}>
+                {name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="planning-review">
+          <input
+            type="checkbox"
+            checked={reviewed}
+            disabled={position > 0}
+            onChange={(event) => setReviewed(event.target.checked)}
+          />
+          역방향 리허설 범위를 별도로 확인했습니다.
+        </label>
+        <button
+          className="button primary"
+          disabled={!reviewed || done}
+          onClick={() =>
+            setPosition((current) => Math.min(current + 1, run.trace.length))
+          }
+        >
+          <ArrowRight size={16} />
+          {position ? "다음 복귀 단계" : "복귀 리허설 시작"}
+        </button>
+      </div>
+      <Timeline
+        id="placement-return-timeline"
+        steps={draft.steps}
+        trace={run.trace}
+        position={position}
+      />
+      {checkVisible && (
+        <div className="planning-outcome" role="status">
+          <p>
+            전환 뒤 신규 주문 · {orders.counts.confirmed_requests}/
+            {orders.counts.logical_requests}건 대조
+          </p>
+          {orders.requests
+            .flatMap((order) => order.violations)
+            .map((violation) => (
+              <p key={violation}>{label(violation)}</p>
+            ))}
+          {done && (
+            <strong>
+              {run.simulated_state === "HANDOFF_COMPLETE"
+                ? "복귀 리허설 완료"
+                : "복귀 보류 · 원래 환경의 쓰기 봉쇄 유지"}
+            </strong>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
 
 function Rehearsal({ draft }: { draft: AvailableDraft }) {
   const [scenario, setScenario] = useState<Scenario>("success");
@@ -138,24 +278,12 @@ function Rehearsal({ draft }: { draft: AvailableDraft }) {
           </button>
         )}
       </div>
-      <ol id="placement-timeline" className="planning-timeline">
-        {draft.steps.map((step, index) => (
-          <li
-            key={step.id}
-            data-observed={index < position}
-            aria-current={index === position - 1 ? "step" : undefined}
-          >
-            <strong>{label(step.kind)}</strong>
-            <span>
-              {index < position
-                ? label(run.trace[index].after)
-                : done
-                  ? "실행되지 않음"
-                  : "대기"}
-            </span>
-          </li>
-        ))}
-      </ol>
+      <Timeline
+        id="placement-timeline"
+        steps={draft.steps}
+        trace={run.trace}
+        position={position}
+      />
       <div className="planning-outcome" aria-live="polite">
         {position > 0 && last && (
           <p>
@@ -180,6 +308,11 @@ function Rehearsal({ draft }: { draft: AvailableDraft }) {
           </>
         )}
       </div>
+      {done &&
+        run.simulated_state === "FAILBACK_REQUIRED" &&
+        draft.return_rehearsal && (
+          <ReturnRehearsal draft={draft.return_rehearsal} />
+        )}
     </section>
   );
 }

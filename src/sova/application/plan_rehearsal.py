@@ -19,10 +19,14 @@ SCENARIOS = {
 
 
 def rehearse_plan(revision, *, scenario):
+    return rehearse_outcome(revision, scenario=scenario, injection=SCENARIOS[scenario])
+
+
+def rehearse_outcome(revision, *, scenario, injection):
+    """Evaluate a named local case, optionally stopping at one observed outcome."""
     operations = json.loads(revision.canonical)["operations"]
     if not operations:
         raise ContractError("Compiled plan has no operations")
-    injection = SCENARIOS[scenario]
     if injection and sum(op["kind"] == injection[0] for op in operations) != 1:
         raise ContractError("Scenario requires one matching operation")
 

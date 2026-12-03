@@ -2,11 +2,125 @@
 
 from hashlib import sha256
 
-from sova.application.plan_rehearsal import SCENARIOS, rehearse_plan
+from sova.application.plan_rehearsal import SCENARIOS, rehearse_outcome, rehearse_plan
 from sova.application.platform_forecast import forecast_platform
 from sova.application.platform_forecast_review import review_forecast
 from sova.domain.contracts import ContractError, canonical_json
-from sova.domain.plan_compiler import POST, TEMPLATES, PlanRevision
+from sova.domain.handoff_authority import EffectOutcome
+from sova.domain.plan_compiler import FAILBACK_STRATEGY, POST, TEMPLATES, PlanRevision
+from sova.qualification.requests import reconcile
+
+
+def _draft(scope, *, predecessor=None):
+    scope_digest = sha256(canonical_json(scope).encode()).hexdigest()
+    template = TEMPLATES[scope["strategy"]]
+    operations = [
+        {
+            "operation_id": f"{scope_digest[:16]}.{number:02d}.{step.step_id}",
+            "kind": step.step_id,
+            "phase": step.phase,
+            "required_evidence": sorted(step.requires),
+        }
+        for number, step in enumerate(template)
+    ]
+    document = {
+        **scope,
+        "tenant_id": "offline-workspace",
+        "service_id": scope["application"],
+        "unit": {"unit_digest": scope_digest},
+        "operations": operations,
+    }
+    if predecessor is not None:
+        document["failback_of"] = predecessor
+    revision = PlanRevision(canonical_json(document))
+    return revision, scope_digest, [
+        {
+            "id": op["operation_id"],
+            "kind": step.step_id,
+            "requires": op["required_evidence"],
+            "after_activation_boundary": step.boundary == POST,
+        }
+        for step, op in zip(template, operations, strict=True)
+    ]
+
+
+def _local_result(result):
+    # This is the digest of a non-executable draft, not a compiled plan.
+    result["draft_digest"] = result.pop("compiled_digest")
+    return result
+
+
+def _order_return_check(draft_digest, *, include_new_order):
+    """Compare one acknowledged order from after cutover with return data."""
+    scope = {
+        "version": 1, "run_id": "offline-failback", "tenant_id": "offline-workspace",
+        "profile_digest": draft_digest,
+    }
+    order = {
+        "request_id": "order-after-cutover", "customer": "demo", "idempotency_key": "new-order",
+        "amount": "12.50",
+    }
+    receipt = {
+        "order_id": 1, "customer": order["customer"], "idempotency_key": order["idempotency_key"],
+        "amount": order["amount"], "result": "confirmed",
+    }
+    journal = {
+        "scope": scope,
+        "requests": [dict(order, clock_id="fixture", created_ns=0)],
+        "attempts": [{
+            "attempt_id": "submit-1", "request_id": order["request_id"], "kind": "submit",
+            "clock_id": "fixture", "started_ns": 1,
+        }],
+        "outcomes": [{
+            "attempt_id": "submit-1", "ended_ns": 2, "status": 201, "error": None,
+            "receipt": receipt,
+        }],
+    }
+    observation = {
+        "scope": scope,
+        "complete": True,
+        "orders": [dict(receipt, work_items=1, done_items=1)] if include_new_order else [],
+    }
+    result = reconcile(journal, observation)
+    return {key: result[key] for key in ("data_integrity", "requests", "counts")}
+
+
+def _rehearse_return(forward_scope, forward, members):
+    if (
+        forward["simulated_state"] != "FAILBACK_REQUIRED"
+        or "COMPILE_FAILBACK_PLAN" not in forward["recovery_candidates"]
+        or forward["recorded_owner_environment"] != forward_scope["environments"]["target"]
+    ):
+        raise ContractError("A witnessed forward authority is required for offline return")
+    predecessor = {
+        "forward_compiled_digest": forward["draft_digest"],
+        "forward_epoch": forward["trace"][-1]["epoch"],
+    }
+    scope = {
+        **forward_scope,
+        "kind": "OfflineFailbackRehearsal",
+        "strategy": FAILBACK_STRATEGY,
+        "environments": {
+            "source": forward_scope["environments"]["target"],
+            "target": forward_scope["environments"]["source"],
+        },
+        "placement": {row["id"]: row["source_offer_id"] for row in members},
+        "predecessor": predecessor,
+    }
+    revision, _, steps = _draft(scope, predecessor=predecessor)
+    runs = {}
+    for case, include_new_order in (("orders-preserved", True), ("new-order-missing", False)):
+        comparison = _order_return_check(revision.digest, include_new_order=include_new_order)
+        comparison_passed = (
+            comparison["data_integrity"] == "SATISFIED"
+            and comparison["counts"]["confirmed_requests"] == 1
+        )
+        injection = (
+            None if comparison_passed else ("verify_final_state", EffectOutcome.CONTRACT_BREACH)
+        )
+        result = _local_result(rehearse_outcome(revision, scenario=case, injection=injection))
+        runs[case] = {**result, "order_comparison": comparison}
+    return {"scope": scope, "draft_digest": revision.digest, "steps": steps, "scenarios": runs}
 
 
 def _rehearsal(placement, forecast, source, comparison):
@@ -30,8 +144,8 @@ def _rehearsal(placement, forecast, source, comparison):
     if blockers:
         return {"candidate_id": candidate, "status": "BLOCKED", "reasons": blockers}
 
-    # This definition omits deployable adapters and signed evidence. The runtime
-    # can replay state transitions, but its canonical bytes are never exported.
+    # This definition omits deployable adapters and signed evidence. Its
+    # replay can exercise state transitions without exporting canonical bytes.
     scope = {
         "kind": "OfflinePlacementRehearsal",
         "scenario_digest": forecast["scenario_digest"],
@@ -42,50 +156,26 @@ def _rehearsal(placement, forecast, source, comparison):
         "environments": {"source": next(iter(source)), "target": next(iter(target))},
         "placement": {row["id"]: row["offer_id"] for row in members},
     }
-    scope_digest = sha256(canonical_json(scope).encode()).hexdigest()
-    template = TEMPLATES["offline-copy"]
-    operations = [
-        {
-            "operation_id": f"{scope_digest[:16]}.{number:02d}.{step.step_id}",
-            "kind": step.step_id,
-            "phase": step.phase,
-            "required_evidence": sorted(step.requires),
-        }
-        for number, step in enumerate(template)
-    ]
-    revision = PlanRevision(
-        canonical_json(
-            {
-                **scope,
-                "tenant_id": "offline-workspace",
-                "service_id": scope["application"],
-                "unit": {"unit_digest": scope_digest},
-                "operations": operations,
-            }
-        )
+    revision, scope_digest, steps = _draft(scope)
+    runs = {
+        scenario: _local_result(rehearse_plan(revision, scenario=scenario))
+        for scenario in SCENARIOS
+    }
+    # The included order-result fixture applies only to the example workload.
+    return_rehearsal = (
+        _rehearse_return(scope, runs["post-activation-breach"], members)
+        if scope["application"] == "order-and-summary"
+        else None
     )
-    runs = {}
-    for scenario in SCENARIOS:
-        result = rehearse_plan(revision, scenario=scenario)
-        # This digest is not the digest of a compiled operational plan.
-        result["draft_digest"] = result.pop("compiled_digest")
-        runs[scenario] = result
     return {
         "candidate_id": candidate,
         "status": "AVAILABLE",
         "scope": scope,
         "scope_digest": scope_digest,
         "draft_digest": revision.digest,
-        "steps": [
-            {
-                "id": op["operation_id"],
-                "kind": step.step_id,
-                "requires": op["required_evidence"],
-                "after_activation_boundary": step.boundary == POST,
-            }
-            for step, op in zip(template, operations, strict=True)
-        ],
+        "steps": steps,
         "scenarios": runs,
+        "return_rehearsal": return_rehearsal,
     }
 
 

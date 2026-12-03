@@ -54,3 +54,35 @@ def test_negative_readback_changes_eligibility_only_for_the_bound_candidate():
     assert runs["gcp-managed"]["draft_digest"] != {
         row["candidate_id"]: row for row in build_workspace(scenario)["rehearsals"]
     }["gcp-managed"]["draft_digest"]
+
+
+def test_failback_stops_before_reopening_original_writer_if_new_order_is_missing():
+    scenario = json.loads(SCENARIO.read_text())
+    workspace = build_workspace(scenario)
+    draft = next(row for row in workspace["rehearsals"] if row["candidate_id"] == "onprem-rke2")
+    forward = draft["scenarios"]["post-activation-breach"]
+    recovery = draft["return_rehearsal"]
+    assert recovery["scope"]["predecessor"] == {
+        "forward_compiled_digest": forward["draft_digest"], "forward_epoch": 2,
+    }
+    assert recovery["draft_digest"] != forward["draft_digest"]
+    assert recovery["scope"]["environments"] == {
+        "source": "rke2-kr-scenario", "target": "aws-kr-scenario",
+    }
+    assert recovery["scope"]["placement"]["database"] == "aws-database"
+    preserved, missing = (recovery["scenarios"][case] for case in (
+        "orders-preserved", "new-order-missing",
+    ))
+    assert preserved["trace"][0]["epoch"] > forward["trace"][-1]["epoch"]
+    assert preserved["trace"][-1]["epoch"] == 4
+    assert preserved["simulated_state"] == "HANDOFF_COMPLETE"
+    assert preserved["recorded_owner_environment"] == "aws-kr-scenario"
+    assert preserved["order_comparison"]["counts"]["confirmed_requests"] == 1
+    assert missing["simulated_state"] == "SAFE_HOLD"
+    assert missing["activation_possible"] is False
+    assert missing["recorded_owner_environment"] == "rke2-kr-scenario"
+    assert missing["trace"][-1]["kind"] == "verify_final_state"
+    assert missing["order_comparison"]["requests"][0]["violations"] == [
+        "ACKNOWLEDGED_RESULT_MISSING",
+    ]
+    assert all(not result["authorizes_execution"] for result in recovery["scenarios"].values())

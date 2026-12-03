@@ -7,6 +7,11 @@ export const scenarios = {
 } as const;
 
 export type Scenario = keyof typeof scenarios;
+export const returnScenarios = {
+  "orders-preserved": "신규 주문 보존",
+  "new-order-missing": "신규 주문 누락",
+} as const;
+export type ReturnScenario = keyof typeof returnScenarios;
 type Status = "ASSUMPTIONS_MET" | "NEEDS_EVIDENCE" | "INCOMPATIBLE";
 type Fact = { subject: string; code: string };
 type Resource = {
@@ -15,6 +20,7 @@ type Resource = {
   backend: string;
   environment: string;
   source_environment: string;
+  source_offer_id: string;
 };
 type Dependency = {
   id: string;
@@ -48,18 +54,28 @@ type ScenarioResult = {
   recovery_candidates: string[];
   trace: TraceStep[];
 };
+type ReturnRun = ScenarioResult & {
+  order_comparison: {
+    counts: { logical_requests: number; confirmed_requests: number };
+    requests: { request_id: string; violations: string[] }[];
+  };
+};
+type Draft = {
+  scope: { environments: { source: string; target: string } };
+  draft_digest: string;
+  steps: Step[];
+};
+export type ReturnDraft = Draft & {
+  scenarios: Record<ReturnScenario, ReturnRun>;
+};
 type RehearsalSelection =
   | { candidate_id: string; status: "BLOCKED"; reasons: string[] }
-  | {
+  | (Draft & {
       candidate_id: string;
       status: "AVAILABLE";
-      scope: {
-        environments: { source: string; target: string };
-      };
-      draft_digest: string;
-      steps: Step[];
       scenarios: Record<Scenario, ScenarioResult>;
-    };
+      return_rehearsal?: ReturnDraft | null;
+    });
 type Review = {
   candidate_id: string;
   status: string;
@@ -116,6 +132,7 @@ function validCandidate(value: unknown) {
         "backend",
         "environment",
         "source_environment",
+        "source_offer_id",
       ]),
     ) ||
     !Array.isArray(value.dependencies) ||
@@ -159,6 +176,129 @@ function validReview(
   );
 }
 
+function validSteps(steps: unknown): steps is Step[] {
+  return (
+    Array.isArray(steps) &&
+    steps.length > 0 &&
+    steps.every((step) => fields(step, ["id", "kind"]) && texts(step.requires))
+  );
+}
+
+function validRun(
+  run: unknown,
+  scenario: string,
+  draft: unknown,
+  steps: Step[],
+): run is ScenarioResult & Item {
+  if (!fields(run, ["simulated_state", "recorded_owner_environment"]))
+    return false;
+  const trace = run.trace;
+  return (
+    run.scenario === scenario &&
+    localOnly(run) &&
+    run.draft_digest === draft &&
+    typeof run.activation_possible === "boolean" &&
+    texts(run.recovery_candidates) &&
+    Array.isArray(trace) &&
+    trace.length > 0 &&
+    trace.length <= steps.length &&
+    trace.every(
+      (row, index) =>
+        fields(row, ["operation_id", "kind", "before", "after"]) &&
+        row.operation_id === steps[index].id &&
+        row.kind === steps[index].kind &&
+        count(row.epoch) &&
+        row.before === (index === 0 ? "SOURCE_ACTIVE" : trace[index - 1].after),
+    ) &&
+    trace.at(-1)?.after === run.simulated_state
+  );
+}
+
+function validReturn(
+  value: unknown,
+  candidate: Candidate,
+  source: Item,
+  forwardDigest: unknown,
+  forward: unknown,
+) {
+  if (value === null || value === undefined) return true;
+  if (
+    !record(value) ||
+    !record(value.scope) ||
+    !record(value.scope.predecessor) ||
+    !record(value.scope.placement) ||
+    !record(value.scenarios) ||
+    !validSteps(value.steps) ||
+    !hex(value.draft_digest) ||
+    value.draft_digest === forwardDigest ||
+    !fields(value.scope.environments, ["source", "target"]) ||
+    !record(forward) ||
+    forward.simulated_state !== "FAILBACK_REQUIRED" ||
+    !Array.isArray(forward.trace)
+  )
+    return false;
+  const { scope, steps, scenarios: runs } = value;
+  const { environments, placement, predecessor } = scope as {
+    environments: Item;
+    placement: Item;
+    predecessor: Item;
+  };
+  const forwardEpoch = forward.trace.at(-1)?.epoch;
+  if (
+    !count(forwardEpoch) ||
+    scope.candidate_id !== candidate.id ||
+    scope.scenario_digest !== source.scenario_digest ||
+    scope.readback_digest !== source.readback_digest ||
+    predecessor.forward_epoch !== forwardEpoch ||
+    predecessor.forward_compiled_digest !== forwardDigest ||
+    environments.source !== forward.recorded_owner_environment ||
+    Object.keys(placement).length !== candidate.resources.length ||
+    !candidate.resources.every(
+      (row) =>
+        placement[row.id] === row.source_offer_id &&
+        environments.source === row.environment &&
+        environments.target === row.source_environment,
+    )
+  )
+    return false;
+  return Object.keys(returnScenarios).every((scenario) => {
+    const run = runs[scenario];
+    if (
+      !validRun(run, scenario, value.draft_digest, steps) ||
+      run.trace[0].epoch <= forwardEpoch ||
+      !record(run.order_comparison) ||
+      !record(run.order_comparison.counts) ||
+      !Array.isArray(run.order_comparison.requests)
+    )
+      return false;
+    const { counts, requests } = run.order_comparison;
+    if (
+      counts.logical_requests !== 1 ||
+      requests.length !== 1 ||
+      !fields(requests[0], ["request_id"]) ||
+      !texts(requests[0].violations)
+    )
+      return false;
+    if (scenario === "orders-preserved")
+      return (
+        run.simulated_state === "HANDOFF_COMPLETE" &&
+        run.recorded_owner_environment === environments.target &&
+        counts.confirmed_requests === 1 &&
+        Array.isArray(requests[0].violations) &&
+        requests[0].violations.length === 0
+      );
+    return (
+      run.simulated_state === "SAFE_HOLD" &&
+      run.activation_possible === false &&
+      run.trace.at(-1)?.kind === "verify_final_state" &&
+      run.recorded_owner_environment === environments.source &&
+      counts.confirmed_requests === 0 &&
+      Array.isArray(requests[0].violations) &&
+      requests[0].violations.includes("ACKNOWLEDGED_RESULT_MISSING")
+    );
+  });
+}
+
 function validRehearsal(
   value: unknown,
   candidate: Candidate,
@@ -184,11 +324,7 @@ function validRehearsal(
     value.scope.scenario_digest !== scenarioDigest ||
     !fields(value.scope.environments, ["source", "target"]) ||
     !record(value.scope.placement) ||
-    !Array.isArray(value.steps) ||
-    !value.steps.length ||
-    !value.steps.every(
-      (step) => fields(step, ["id", "kind"]) && texts(step.requires),
-    ) ||
+    !validSteps(value.steps) ||
     !record(value.scenarios)
   )
     return false;
@@ -213,32 +349,18 @@ function validRehearsal(
     review?.candidate_id === candidate.id ? review.readback_digest : null;
   if (scope.readback_digest !== expectedReadback) return false;
 
-  return Object.keys(scenarios).every((scenario) => {
-    const run = runs[scenario];
-    if (!fields(run, ["simulated_state", "recorded_owner_environment"]))
-      return false;
-    const trace = run.trace;
-    return (
-      run.scenario === scenario &&
-      localOnly(run) &&
-      run.draft_digest === draft &&
-      typeof run.activation_possible === "boolean" &&
-      texts(run.recovery_candidates) &&
-      Array.isArray(trace) &&
-      trace.length > 0 &&
-      trace.length <= steps.length &&
-      trace.every(
-        (row, index) =>
-          fields(row, ["operation_id", "kind", "before", "after"]) &&
-          row.operation_id === steps[index].id &&
-          row.kind === steps[index].kind &&
-          count(row.epoch) &&
-          row.before ===
-            (index === 0 ? "SOURCE_ACTIVE" : trace[index - 1].after),
-      ) &&
-      trace.at(-1)?.after === run.simulated_state
-    );
-  });
+  return (
+    Object.keys(scenarios).every((scenario) =>
+      validRun(runs[scenario], scenario, draft, steps),
+    ) &&
+    validReturn(
+      value.return_rehearsal,
+      candidate,
+      scope,
+      draft,
+      runs["post-activation-breach"],
+    )
+  );
 }
 
 export function parseWorkspace(value: unknown): Workspace {

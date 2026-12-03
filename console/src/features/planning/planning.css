@@ -207,3 +207,9 @@
   background: #f3f6fb;
   border-radius: 7px;
 }
+
+.planning-return {
+  margin-top: 1rem;
+  padding-top: 1rem;
+  border-top: 1px solid #dce4ef;
+}
