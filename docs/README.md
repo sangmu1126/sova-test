@@ -51,6 +51,8 @@
 
 ## 날짜가 고정된 개발·화면 검증 기록
 
+- [멀티클라우드 배치 검토와 인수 준비 · 2026-12-04](development/placement-offline-2026-12-04.md)
+
 - [README 워크로드 지도 · 실제 검증 범위](<assets/workload-verification.md>) · `docs/assets/workload-verification.md`
 - [사전 승인 자동 대응 개발 기록 — 2026-11-08](<development/automatic-containment-2026-11-08.md>) · `docs/development/automatic-containment-2026-11-08.md`
 - [실제 온프렘 워크로드 대응과 시각화 검증](<development/onprem-workload-response-2026-11-07.md>) · `docs/development/onprem-workload-response-2026-11-07.md`
