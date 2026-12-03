@@ -21,12 +21,39 @@ from sova.application.kubernetes_discovery import KubernetesDiscovery
 from sova.adapters.kubernetes.posture import posture_projection
 
 
+def _local_image_index(path):
+    from sova.application.platform_artifact_fit import MAX_INDEX_BYTES
+
+    index_path = Path(path)
+    if index_path.is_symlink() or not index_path.is_file():
+        raise ContractError("A regular local image index file is required")
+    with index_path.open("rb") as index:
+        return index.read(MAX_INDEX_BYTES + 1)
+
+
+def _add_workspace_reviews(parser):
+    parser.add_argument("--replication", help="Attach CDC and write-pause assumptions")
+    parser.add_argument("--replication-contract", help="Apply the service contract to the estimate")
+    parser.add_argument("--replication-tenant", help="Expected tenant of the service contract")
+    parser.add_argument("--image-binding", help="Attach a placement-specific OCI platform binding")
+    parser.add_argument("--image-index", help="Exact raw OCI index or Docker manifest list")
+
+
 def _workspace_attachments(args, limit):
-    return {
+    from sova.domain.service_contracts import MAX_CONTRACT_BYTES
+
+    attachments = {
         name: read_document(path, limit=limit)
-        for name in ("observation", "quotation", "intake", "capacity")
+        for name in ("observation", "quotation", "intake", "capacity", "replication", "image_binding")
         if (path := getattr(args, name))
     }
+    if args.replication_contract:
+        attachments["replication_contract"] = read_document(args.replication_contract, limit=MAX_CONTRACT_BYTES)
+    if args.replication_tenant:
+        attachments["replication_tenant"] = args.replication_tenant
+    if args.image_index:
+        attachments["image_index"] = _local_image_index(args.image_index)
+    return attachments
 
 
 def main(argv=None):
@@ -84,6 +111,7 @@ def main(argv=None):
     workspace.add_argument("--quotation")
     workspace.add_argument("--intake")
     workspace.add_argument("--capacity")
+    _add_workspace_reviews(workspace)
     workspace.add_argument("--as-of", help="Explicit evaluation time for archival or synthetic evidence")
     capture = commands.add_parser(
         "platform-capture", help="Bind local environment exports and assemble a readback",
@@ -99,6 +127,7 @@ def main(argv=None):
     capture.add_argument("--quotation", help="Attach priced estimates to workspace output")
     capture.add_argument("--intake", help="Attach scoped acceptance requirements to workspace output")
     capture.add_argument("--capacity", help="Attach source and target overlap capacity assumptions")
+    _add_workspace_reviews(capture)
     search = commands.add_parser(
         "platform-search", help="Search bounded placement choices using a local path catalog",
     )
@@ -231,18 +260,13 @@ def main(argv=None):
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
         if args.command == "platform-image-fit":
-            from sova.application.platform_artifact_fit import MAX_INDEX_BYTES, assess_image_fit
+            from sova.application.platform_artifact_fit import assess_image_fit
             from sova.application.platform_forecast import MAX_FORECAST_BYTES
 
-            index_path = Path(args.index)
-            if index_path.is_symlink() or not index_path.is_file():
-                raise ContractError("A regular local image index file is required")
-            with index_path.open("rb") as index:
-                raw_index = index.read(MAX_INDEX_BYTES + 1)
             result = assess_image_fit(
                 read_document(args.scenario, limit=MAX_FORECAST_BYTES),
                 read_document(args.binding, limit=MAX_FORECAST_BYTES),
-                raw_index,
+                _local_image_index(args.index),
                 expect_digest=args.expect_digest,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -317,7 +341,10 @@ def main(argv=None):
 
             if len(args.fragments) > 16:
                 raise ContractError("Too many capture fragments")
-            if (args.observation or args.quotation or args.intake or args.capacity) and args.format != "workspace":
+            if args.format != "workspace" and any((
+                args.observation, args.quotation, args.intake, args.capacity, args.replication,
+                args.replication_contract, args.replication_tenant, args.image_binding, args.image_index,
+            )):
                 raise ContractError("Attached evidence requires workspace output")
             scenario = read_document(args.scenario, limit=MAX_FORECAST_BYTES)
             observed_now = datetime.fromisoformat(args.as_of) if args.as_of else now

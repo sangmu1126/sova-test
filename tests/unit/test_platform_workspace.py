@@ -146,3 +146,30 @@ def test_transition_capacity_blocks_only_the_bound_candidate_and_is_bound_to_reh
     assert draft["status"] == "AVAILABLE"
     assert draft["scope"]["capacity_assumptions_digest"] == workspace["capacity"]["assumptions_digest"]
     assert workspace["pricing"]["withheld_candidates"] == []
+
+
+def test_workspace_attaches_recomputed_replication_and_image_results(capsys):
+    assert main([
+        "platform-workspace", str(SCENARIO),
+        "--replication", str(EXAMPLES / "order-summary-replication-budget.json"),
+        "--image-binding", str(EXAMPLES / "order-api-image-binding.json"),
+        "--image-index", str(EXAMPLES / "order-api-oci-index.json"),
+    ]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["replication"]["directions"]["recovery"]["status"] == "CDC_CANNOT_KEEP_UP"
+    assert report["image"]["status"] == "DESCRIPTORS_PRESENT"
+    assert report["replication"]["candidate_id"] == report["image"]["candidate_id"] == "onprem-rke2"
+    assert not report["replication"]["rpo_verified"] and not report["image"]["signature_verified"]
+    assert not report["authorizes_execution"]
+    # The copy rehearsal uses a different strategy from the CDC estimate.
+    assert next(row for row in report["rehearsals"] if row["candidate_id"] == "onprem-rke2")["status"] == "AVAILABLE"
+
+
+def test_workspace_rejects_image_binding_without_matching_index_bytes():
+    scenario = json.loads(SCENARIO.read_text())
+    binding = json.loads((EXAMPLES / "order-api-image-binding.json").read_text())
+    raw = (EXAMPLES / "order-api-oci-index.json").read_bytes()
+    with pytest.raises(ContractError, match="provided together"):
+        build_workspace(scenario, image_binding=binding)
+    with pytest.raises(ContractError, match="bytes differ"):
+        build_workspace(scenario, image_binding=binding, image_index=raw + b"\n")

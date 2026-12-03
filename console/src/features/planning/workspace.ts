@@ -1,6 +1,8 @@
 import { validIntake } from "./intake";
 import { validCapacity } from "./capacity";
 import type { TransitionCapacity } from "./capacity";
+import { validImage, validReplication } from "./technicalReviews";
+import type { ImageReview, ReplicationReview } from "./technicalReviews";
 import type { Intake } from "./intake";
 
 export const MAX_WORKSPACE_BYTES = 4 * 1024 * 1024;
@@ -169,6 +171,8 @@ export type Workspace = {
   pricing?: PricingComparison | null;
   intake?: Intake | null;
   capacity?: TransitionCapacity | null;
+  replication?: ReplicationReview | null;
+  image?: ImageReview | null;
   rehearsals: RehearsalSelection[];
 };
 
@@ -730,6 +734,16 @@ export function parseWorkspace(value: unknown): Workspace {
   const observability = (value.observability ?? null) as Item | null;
   if (!validIntake(value.intake, value.forecast, candidates)) throw invalid();
   if (!validCapacity(value.capacity, scenarioDigest, candidates))
+    throw invalid();
+  if (
+    !validReplication(
+      value.replication,
+      scenarioDigest,
+      value.forecast.application as string,
+      candidates,
+    ) ||
+    !validImage(value.image, scenarioDigest, candidates)
+  )
     throw invalid();
   const capacity = (value.capacity ?? null) as TransitionCapacity | null;
   if (

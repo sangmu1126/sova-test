@@ -4,6 +4,10 @@ import { ArrowRight, FileUp } from "lucide-react";
 import { PlacementCapacity } from "./PlacementCapacity";
 import { PlacementMap } from "./PlacementMap";
 import { PlacementIntake } from "./PlacementIntake";
+import {
+  PlacementImage,
+  PlacementReplication,
+} from "./PlacementTechnicalReviews";
 import { PlacementObservation } from "./PlacementObservation";
 import { costText, PlacementPricing, PriceSummary } from "./PlacementPricing";
 import {
@@ -350,6 +354,8 @@ function initialCandidate(data: Workspace | null) {
     data?.review?.candidate_id ??
     data?.intake?.candidate_id ??
     data?.capacity?.candidate_id ??
+    data?.replication?.candidate_id ??
+    data?.image?.candidate_id ??
     data?.forecast.candidates[0].id ??
     ""
   );
@@ -415,6 +421,9 @@ export function PlacementWorkspace() {
     data?.intake?.candidate_id === candidateId ? data.intake : null;
   const capacity =
     data?.capacity?.candidate_id === candidateId ? data.capacity : null;
+  const replication =
+    data?.replication?.candidate_id === candidateId ? data.replication : null;
+  const image = data?.image?.candidate_id === candidateId ? data.image : null;
   return (
     <section className="placement-workspace">
       <div className="page-heading">
@@ -591,6 +600,8 @@ export function PlacementWorkspace() {
           </section>
           {observability && <PlacementObservation comparison={observability} />}
           {capacity && <PlacementCapacity capacity={capacity} />}
+          {replication && <PlacementReplication review={replication} />}
+          {image && <PlacementImage review={image} />}
           {quoted && pricing && (
             <PlacementPricing
               candidate={quoted}

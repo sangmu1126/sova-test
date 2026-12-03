@@ -42,6 +42,8 @@ sova platform-workspace examples/platform/order-summary-forecast.json \
 
 `--capacity examples/platform/order-summary-transition-capacity.json`을 추가하면 출발지 단독·이전 중 동시 운영·복귀 중 동시 운영·목적지 단독 용량을 비교한다. 첨부된 후보에 용량 부족 또는 예측 누락이 있으면 그 후보의 리허설과 비용 순위를 보류한다. 비용 견적 원본은 해당 후보에서 볼 수 있다. 추정치를 충족하면 리허설 초안을 용량 가정 해시에 결속한다.
 
+`--replication examples/platform/order-summary-replication-budget.json`을 추가하면 정방향과 복귀의 쓰기 정지·변경 로그 보존 예산을 확인한다. `--replication-contract`와 `--replication-tenant`를 함께 주면 서비스 계약의 쓰기 정지 상한을 적용한다. 같은 후보에 `--image-binding examples/platform/order-api-image-binding.json --image-index examples/platform/order-api-oci-index.json`을 추가하면 목적지에서 요구한 CPU 아키텍처별 매니페스트를 본다. 복제는 CDC의 추정치이며 기존 로컬 복사 리허설과 전략이 다르다. 이미지 서명·실행은 운영 인수에서 확인한다.
+
 `--quotation examples/platform/order-summary-quotations.json`을 추가하면 입력 견적별 비교로 전환한다. 파일에서 누락된 환경 비용은 비어 있는 상태로 남는다. 첨부한 관측이나 구성 대조를 통과하지 못한 후보는 견적 내역을 계속 표시하되 비용 순위에 포함하지 않는다. 같은 파일에 견적과 관측을 넣을 때는 선언한 업무량 해시가 같아야 한다.
 
 `--intake examples/platform/order-summary-intake.json --as-of 2026-12-04T01:03:00+09:00`을 추가하면 선택 후보의 실환경 인수 조건을 여섯 영역으로 볼 수 있다. 이 화면에는 단계별로 필요한 검증과 승인 전 조율할 쓰기 관계를 표시한다. 로컬에서 실행한 리허설은 여기에 인증된 증거를 추가하지 않는다.

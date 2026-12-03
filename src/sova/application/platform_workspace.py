@@ -3,12 +3,14 @@
 from hashlib import sha256
 
 from sova.application.plan_rehearsal import SCENARIOS, rehearse_outcome, rehearse_plan
+from sova.application.platform_artifact_fit import assess_image_fit
 from sova.application.platform_capacity import compare_transition_capacity
 from sova.application.platform_forecast import forecast_platform
 from sova.application.platform_forecast_review import review_forecast
 from sova.application.platform_intake import build_placement_intake
 from sova.application.platform_observability import compare_placement_observations
 from sova.application.platform_pricing import compare_placement_prices, price_after_review
+from sova.application.platform_replication_budget import compare_replication_budget
 from sova.domain.contracts import ContractError, canonical_json
 from sova.domain.handoff_authority import EffectOutcome
 from sova.domain.plan_compiler import FAILBACK_STRATEGY, POST, TEMPLATES, PlanRevision
@@ -192,7 +194,9 @@ def _rehearsal(placement, forecast, source, comparison, observability, capacity)
 
 
 def build_workspace(
-    scenario, *, readback=None, observation=None, quotation=None, intake=None, capacity=None, observed_now=None,
+    scenario, *, readback=None, observation=None, quotation=None, intake=None, capacity=None,
+    replication=None, replication_contract=None, replication_tenant=None,
+    image_binding=None, image_index=None, observed_now=None,
 ):
     forecast = forecast_platform(scenario)
     source = {
@@ -241,6 +245,17 @@ def build_workspace(
     handoff_intake = None if intake is None else build_placement_intake(
         scenario, intake, expect_digest=forecast["scenario_digest"], now=observed_now,
     )
+    if replication is None and (replication_contract is not None or replication_tenant is not None):
+        raise ContractError("A replication estimate is required with its service contract")
+    replication_budget = None if replication is None else compare_replication_budget(
+        scenario, replication, expect_digest=forecast["scenario_digest"],
+        contract_document=replication_contract, expected_tenant=replication_tenant,
+    )
+    if (image_binding is None) != (image_index is None):
+        raise ContractError("An image binding and raw image index must be provided together")
+    artifact = None if image_binding is None else assess_image_fit(
+        scenario, image_binding, image_index, expect_digest=forecast["scenario_digest"],
+    )
     return {
         "schema_version": 1,
         "mode": "offline_placement_workspace",
@@ -250,6 +265,8 @@ def build_workspace(
         "pricing": pricing,
         "intake": handoff_intake,
         "capacity": transition_capacity,
+        "replication": replication_budget,
+        "image": artifact,
         "rehearsals": [
             _rehearsal(
                 placement, forecast, source,
