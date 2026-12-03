@@ -21,9 +21,6 @@ from botocore.exceptions import ClientError
 import psycopg
 from psycopg.conninfo import make_conninfo
 
-from personal_source import INSTANCE, ORIGINAL_INSTANCE, VPC
-
-
 RUN = "b0be270e62"
 ORIGINAL_VOLUME = "vol-0cf101c7982064b83"
 VM = "sova-rke2-target"
@@ -147,6 +144,8 @@ def summarize(source, target, volume, databases, *, instance_id, volume_id):
 
 
 def main():
+    from personal_source import INSTANCE, ORIGINAL_INSTANCE, VPC
+
     started_code = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("inputs", "connections", "artifacts"):

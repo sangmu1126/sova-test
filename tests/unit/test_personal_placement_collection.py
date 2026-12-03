@@ -12,12 +12,14 @@ _SPEC = importlib.util.spec_from_file_location(
 )
 _MODULE = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_MODULE)
+INSTANCE = "i-0123456789abcdef0"
+VOLUME = "vol-0123456789abcdef0"
 
 
 def chain():
     m = _MODULE
     source = {"filesystem": {"source": "/dev/nvme0n1p1"}, "devices": [
-        {"name": "nvme0n1", "serial": m.VOLUME.replace("-", ""), "children": [
+        {"name": "nvme0n1", "serial": VOLUME.replace("-", ""), "children": [
             {"name": "nvme0n1p1", "pkname": "nvme0n1"}]}]}
     target = {"machine_id": m.MACHINE, "cluster_uid": m.CLUSTER, "namespace_uid": m.NAMESPACE_UID,
               "pv_path": m.MOUNT, "pvc_phase": "Bound", "pvc_uid": "pvc-synthetic",
@@ -25,8 +27,8 @@ def chain():
               "files": [{"category": "backups", "path": m.BACKUP, "sha256": m.BACKUP_SHA, "device": 7},
                         {"category": "audit", "path": m.MOUNT + "/authority-witness/personal-qualification.log",
                          "sha256": "f" * 64, "device": 7}]}
-    volume = {"VolumeId": m.VOLUME, "Encrypted": True,
-              "Attachments": [{"InstanceId": m.INSTANCE, "State": "attached"}]}
+    volume = {"VolumeId": VOLUME, "Encrypted": True,
+              "Attachments": [{"InstanceId": INSTANCE, "State": "attached"}]}
     databases = {s: {"system_identifier": system, "tls": True,
                      "database": s + "_orders", "data_directory": "/var/lib/postgresql/data" +
                      ("/pgdata" if s == "target" else "")} for s, system in m.SYSTEMS.items()}
@@ -34,7 +36,9 @@ def chain():
 
 
 def test_separate_observed_assets_never_become_residency_or_migration_pass():
-    report = _MODULE.summarize(*chain())
+    assert VOLUME != _MODULE.ORIGINAL_VOLUME
+    report = _MODULE.summarize(*chain(), instance_id=INSTANCE, volume_id=VOLUME)
+    assert report["business_data"]["source_ebs"] == VOLUME
     assert all(report[c]["observed"] is True for c in ("business_data", "backups", "audit"))
     assert report["ai_inputs"]["observed"] is False
     assert report["audit"]["all_audit_sinks_observed"] is False
@@ -73,4 +77,4 @@ def test_wrong_asset_rebound_storage_or_category_substitution_is_refused(index, 
         cursor = cursor[key]
     cursor[path[-1]] = value
     with pytest.raises(ValueError):
-        _MODULE.summarize(*inputs)
+        _MODULE.summarize(*inputs, instance_id=INSTANCE, volume_id=VOLUME)
