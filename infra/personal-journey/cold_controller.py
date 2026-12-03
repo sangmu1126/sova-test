@@ -101,7 +101,14 @@ def main():
     )
     p.add_argument("--archive", type=Path, default=DEFAULT)
     p.add_argument("--hours", type=int, default=2)
+    p.add_argument(
+        "--retain-legacy-groups",
+        action="store_true",
+        help="Explicitly retain the two retired groups and shared rules; only for delete",
+    )
     a = p.parse_args()
+    if a.retain_legacy_groups and a.operation != "delete":
+        raise ValueError("Retention decision is only valid with delete")
     if a.operation == "up" and not 1 <= a.hours <= 8:
         raise ValueError("One to eight hours required before any cloud restoration")
     config = json.loads((ROOT / ".local-notes/environment/config.json").read_text())
@@ -160,6 +167,8 @@ def main():
                         "completed_at",
                         "earlier_resources_verified",
                         "cloud_deleted",
+                        "primary_resources_deleted",
+                        "retained_legacy_security_groups",
                     )
                 },
                 ensure_ascii=False,
@@ -197,25 +206,40 @@ def main():
                 raise ValueError(
                     "Recreated source needs a fresh archive and cleanup scope; original deletion receipt cannot cover it"
                 )
+            recovery_path = a.archive / "recovery/journal.json"
+            if recovery_path.exists():
+                from environment_lifecycle import read_private
+
+                recovery = read_private(recovery_path)
+                if recovery.get("steps"):
+                    raise ValueError(
+                        "Recovery resources need their own cleanup scope; original receipt cannot cover a partial recovery"
+                    )
         from cold_cleanup import Cleanup
 
-        Cleanup(
+        cleanup = Cleanup(
             a.archive, "trial" if a.operation == "cleanup-trial" else "original"
-        ).run()
+        )
+        cleanup.run(retain_legacy_groups=a.retain_legacy_groups)
         if a.operation == "delete":
             from environment_lifecycle import atomic_json
 
             atomic_json(
                 ROOT / ".local-notes/environment/cold-state.json",
                 {
-                    "state": "AWS_DELETED",
+                    "state": "AWS_DELETED"
+                    if cleanup.archive.state.get("cloud_deleted")
+                    else "PRIMARY_AWS_DELETED_LEGACY_RETAINED",
                     "archive": str(a.archive),
                     "local_VM_preserved": True,
+                    "retained_legacy_security_groups": cleanup.archive.state.get(
+                        "retained_legacy_security_groups", []
+                    ),
                 },
             )
     elif a.operation in ("restore", "up"):
-        if not archive.state.get("cloud_deleted"):
-            raise ValueError("Original AWS resources have not been deleted")
+        if not archive.primary_deleted():
+            raise ValueError("Primary AWS deletion has not been proven")
         from cold_restore import Restore
 
         restore = Restore(a.archive, "recovery")

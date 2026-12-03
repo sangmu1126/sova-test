@@ -26,6 +26,17 @@ from environment_lifecycle import (
 
 RESTIC_SHA256 = "9263cc41641f056b32a09ac133974bed8359d3310d2f42f9e9e46b19760d80bf"
 BLOCK = 524288
+PRIMARY_DELETE_STEPS = (
+    "instance",
+    "volume",
+    "s3",
+    "ecr",
+    "secret",
+    "role",
+    "network",
+    "export_snapshot",
+)
+RETAINABLE_LEGACY_GROUPS = ("sg-07c54888e1ac07772", "sg-0f4e20f6f95e1eba0")
 
 
 class Archive:
@@ -97,6 +108,40 @@ class Archive:
 
     def save(self):
         atomic_json(self.journal, self.state)
+
+    def primary_deleted(self):
+        if not self.state.get("complete") or not (
+            self.state.get("cloud_deleted") is True
+            or self.state.get("primary_resources_deleted") is True
+        ):
+            return False
+        path = self.root / "cleanup/original.json"
+        receipt = read_private(path)
+        if (
+            digest(path) != self.state.get("deletion_receipt_sha256")
+            or receipt.get("archive_id") != self.state.get("archive_id")
+            or receipt.get("completed") is not True
+            or any(
+                receipt.get("steps", {}).get(k, {}).get("state") != "CONFIRMED"
+                for k in PRIMARY_DELETE_STEPS
+            )
+        ):
+            raise Refused("Primary deletion requires an exact completed receipt")
+        retained = receipt.get("retained_legacy_security_groups", [])
+        if self.state.get("retained_legacy_security_groups", []) != retained:
+            raise Refused("Retained-resource metadata differs from receipt")
+        if retained:
+            if (
+                sorted(retained) != sorted(RETAINABLE_LEGACY_GROUPS)
+                or receipt.get("retention_decision")
+                != "user_confirmed_preserve_shared_rules_and_two_groups"
+                or self.state.get("cloud_deleted") is not False
+                or self.state.get("retained_legacy_security_groups") != retained
+            ):
+                raise Refused("Unexpected retained resources or deletion claim")
+        elif self.state.get("cloud_deleted") is not True:
+            raise Refused("Unqualified partial deletion receipt")
+        return True
 
     def store(self, name, producer):
         if name in self.state["entries"]:

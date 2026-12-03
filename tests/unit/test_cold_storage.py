@@ -18,6 +18,63 @@ def module(monkeypatch):
     return importlib.import_module("cold_storage")
 
 
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        None,
+        "missing_volume",
+        "no_user_decision",
+        "unknown_group",
+        "wrong_hash",
+        "false_complete_claim",
+    ],
+)
+def test_retained_groups_allow_primary_recovery_only_with_bound_receipt(
+    module, tmp_path, tamper
+):
+    import json
+
+    tmp_path.chmod(0o700)
+    directory = tmp_path / "cleanup"
+    directory.mkdir(mode=0o700)
+    retained = list(module.RETAINABLE_LEGACY_GROUPS)
+    receipt = {
+        "archive_id": "archive",
+        "completed": True,
+        "steps": {k: {"state": "CONFIRMED"} for k in module.PRIMARY_DELETE_STEPS},
+        "retained_legacy_security_groups": retained,
+        "retention_decision": "user_confirmed_preserve_shared_rules_and_two_groups",
+    }
+    if tamper == "missing_volume":
+        receipt["steps"]["volume"]["state"] = "IN_FLIGHT"
+    if tamper == "no_user_decision":
+        receipt.pop("retention_decision")
+    if tamper == "unknown_group":
+        retained.append("sg-unknown")
+    path = directory / "original.json"
+    path.write_text(json.dumps(receipt))
+    path.chmod(0o600)
+    archive = object.__new__(module.Archive)
+    archive.root = tmp_path
+    archive.state = {
+        "complete": True,
+        "archive_id": "archive",
+        "cloud_deleted": False,
+        "primary_resources_deleted": True,
+        "retained_legacy_security_groups": retained,
+        "deletion_receipt_sha256": module.digest(path),
+    }
+    if tamper == "wrong_hash":
+        archive.state["deletion_receipt_sha256"] = "0" * 64
+    if tamper == "false_complete_claim":
+        archive.state["cloud_deleted"] = True
+    if tamper is None:
+        assert archive.primary_deleted() is True
+    else:
+        with pytest.raises(module.Refused):
+            archive.primary_deleted()
+
+
 def test_export_raw_holes_and_block_checksum(module, monkeypatch):
     monkeypatch.setattr(module, "BLOCK", 8)
     data = b"abcdefgh"

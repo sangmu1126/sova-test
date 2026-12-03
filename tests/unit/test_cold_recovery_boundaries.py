@@ -180,6 +180,15 @@ def test_original_deletion_refuses_missing_backup_before_cloud_calls(modules, st
         runner.verify_original_gate()
 
 
+def test_legacy_retention_cannot_reclassify_unfinished_primary_deletion(modules):
+    _, _, cleanup = modules
+    runner = object.__new__(cleanup.Cleanup)
+    runner.mode = "original"
+    runner.state = {"steps": {"volume": {"state": "IN_FLIGHT"}}}
+    with pytest.raises(cleanup.Refused, match="Primary cleanup"):
+        runner.retain_legacy_groups()
+
+
 def test_pending_disk_reconciliation_requires_owned_unsealed_snapshot(modules):
     _, restore, _ = modules
     runner = object.__new__(restore.Restore)
@@ -385,6 +394,38 @@ def test_recovery_cannot_borrow_the_trial_network(modules):
     runner.state = {"mode": "recovery", "borrow_original_network": True}
     with pytest.raises(restore.Refused, match="own VPC"):
         runner.network_and_role("unused")
+
+
+def test_partial_recovery_is_not_hidden_by_old_deletion_receipt(
+    modules, tmp_path, monkeypatch
+):
+    import sys
+
+    source, _, _ = modules
+    controller = importlib.import_module("cold_controller")
+    storage = importlib.import_module("cold_storage")
+    directory = tmp_path / ".local-notes/environment"
+    directory.mkdir(parents=True)
+    (directory / "config.json").write_text(
+        json.dumps(
+            {"source_instance": source.ORIGINAL_INSTANCE, "python": sys.executable}
+        )
+    )
+    archive = tmp_path / "archive"
+    recovery = archive / "recovery"
+    recovery.mkdir(parents=True, mode=0o700)
+    journal = recovery / "journal.json"
+    journal.write_text(
+        json.dumps({"steps": {"import_snapshot": {"state": "IN_FLIGHT"}}})
+    )
+    journal.chmod(0o600)
+    monkeypatch.setattr(controller, "ROOT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["sova-cold", "delete", "--archive", str(archive)])
+    monkeypatch.setattr(
+        storage, "Archive", lambda _: SimpleNamespace(initialize=lambda: None)
+    )
+    with pytest.raises(ValueError, match="partial recovery"):
+        controller.main()
 
 
 def test_existing_trial_vpc_prevents_quota_reinterpretation(modules):

@@ -27,7 +27,7 @@ from cold_backup import (
     versions,
 )
 from cold_extras import AUDIT_BUCKET, PROBES, extract_extras
-from cold_storage import Archive
+from cold_storage import Archive, PRIMARY_DELETE_STEPS, RETAINABLE_LEGACY_GROUPS
 from environment_lifecycle import (
     Refused,
     atomic_json,
@@ -571,27 +571,107 @@ class Cleanup:
                     GroupId=group_id
                 ),
             )
+        self.finish_original([])
+
+    def finish_original(self, retained):
         self.state.update(
             completed=True,
             completed_at=datetime.now(UTC).isoformat(),
             secrets_pending_recoverable_deletion=True,
+            retained_legacy_security_groups=retained,
         )
         self.save()
         self.archive.state.update(
-            cloud_deleted=True,
+            cloud_deleted=not bool(retained),
+            primary_resources_deleted=True,
+            retained_legacy_security_groups=retained,
             deletion_receipt_sha256=hashlib.sha256(self.path.read_bytes()).hexdigest(),
         )
         self.archive.save()
 
-    def run(self):
+    def retain_legacy_groups(self):
+        if self.mode != "original":
+            raise Refused(
+                "Legacy retention is only an explicit original cleanup decision"
+            )
+        if not all(self.confirmed(k) for k in PRIMARY_DELETE_STEPS):
+            raise Refused("Primary cleanup must be confirmed before legacy retention")
+        required = set(PRIMARY_DELETE_STEPS) | {"historical_audit"}
+        definitions = json.loads(extract_extras(self.archive)["definitions.json"])
+        required.update("historical_secret/" + name for name in PROBES)
+        role = self.definition["inventory"]["iam_role"]["RoleName"]
+        required.update(
+            "historical_role/" + name for name in definitions["roles"] if name != role
+        )
+        required.update("task/" + arn for arn in definitions["task_definitions"])
+        if not all(self.confirmed(k) for k in required):
+            raise Refused(
+                "All other cleanup steps must be confirmed before a scoped retention decision"
+            )
+        allowed = {"historical_sg/" + g for g in RETAINABLE_LEGACY_GROUPS}
+        if any(
+            v["state"] != "CONFIRMED" and k not in allowed
+            for k, v in self.state["steps"].items()
+        ):
+            raise Refused(
+                "Another unresolved effect cannot be reclassified as retained"
+            )
+        for group_id in RETAINABLE_LEGACY_GROUPS:
+            actual = self.ec2.describe_security_groups(GroupIds=[group_id])[
+                "SecurityGroups"
+            ][0]
+            saved = definitions["residuals"][group_id]
+            if (
+                actual["OwnerId"] != ACCOUNT
+                or actual["GroupName"] != saved["GroupName"]
+                or actual["VpcId"] != saved["VpcId"]
+                or tags(actual["Tags"]).get("sova-preview")
+                != tags(saved["Tags"]).get("sova-preview")
+                or self.ec2.describe_network_interfaces(
+                    Filters=[{"Name": "group-id", "Values": [group_id]}]
+                )["NetworkInterfaces"]
+            ):
+                raise Refused("Retained legacy group identity changed or is in use")
+        for group_id in RETAINABLE_LEGACY_GROUPS:
+            key = "historical_sg/" + group_id
+            previous = self.state["steps"].get(key)
+            if previous:
+                self.state.setdefault("reconciliations", []).append(
+                    {
+                        "operation": key,
+                        "previous": previous,
+                        "reason": "explicit user retention; group still exists; no deletion replayed",
+                        "at": datetime.now(UTC).isoformat(),
+                    }
+                )
+            self.state["steps"][key] = {
+                "state": "RETAINED",
+                "at": datetime.now(UTC).isoformat(),
+            }
+        self.state["retention_decision"] = (
+            "user_confirmed_preserve_shared_rules_and_two_groups"
+        )
+        self.finish_original(list(RETAINABLE_LEGACY_GROUPS))
+
+    def run(self, *, retain_legacy_groups=False):
         with exclusive(ROOT / ".local-notes/environment/state"):
             if self.state.get("completed"):
                 print(
-                    json.dumps({"scope": self.mode, "cleanup_already_completed": True}),
+                    json.dumps(
+                        {
+                            "scope": self.mode,
+                            "cleanup_already_completed": True,
+                            "retained_legacy_security_groups": self.state.get(
+                                "retained_legacy_security_groups", []
+                            ),
+                        }
+                    ),
                     flush=True,
                 )
                 return
-            if self.mode == "trial":
+            if retain_legacy_groups:
+                self.retain_legacy_groups()
+            elif self.mode == "trial":
                 self.trial()
             else:
                 self.original()
@@ -601,6 +681,9 @@ class Cleanup:
                     "scope": self.mode,
                     "cleanup_completed": True,
                     "local_VM_or_code_deleted": False,
+                    "retained_legacy_security_groups": self.state.get(
+                        "retained_legacy_security_groups", []
+                    ),
                 }
             ),
             flush=True,

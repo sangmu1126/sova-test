@@ -32,7 +32,7 @@ def main(argv=None):
             sys.path[:0] = [str(ROOT / "src"), config["security_source"]]
             cold_path = ROOT / ".local-notes/environment/cold-state.json"
             cold = read_private(cold_path) if cold_path.exists() else None
-            if cold and cold.get("state") == "AWS_DELETED" and args.operation in ("up", "status"):
+            if cold and cold.get("state") in ("AWS_DELETED", "PRIMARY_AWS_DELETED_LEGACY_RETAINED") and args.operation in ("up", "status"):
                 command = [config["python"], str(Path(__file__).with_name("cold_controller.py")),
                            "up" if args.operation == "up" else "status", "--archive", cold["archive"]]
                 if args.operation == "up":
