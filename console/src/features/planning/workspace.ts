@@ -88,6 +88,20 @@ type Review = {
     required: boolean;
   }[];
 };
+type Capture = {
+  candidate_id: string;
+  readback_digest: string;
+  reviewed_at: string;
+  max_age_seconds: number;
+  missing_environments: string[];
+  captures: {
+    environment: string;
+    observed_at: string;
+    digest: string;
+    resource_count: number;
+    path_count: number;
+  }[];
+};
 export type Workspace = {
   forecast: {
     application: string;
@@ -99,6 +113,7 @@ export type Workspace = {
     verification_requirements: { id: string; title: string }[];
   };
   review: Review | null;
+  capture?: Capture;
   rehearsals: RehearsalSelection[];
 };
 
@@ -109,7 +124,7 @@ const text = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0 && value.length <= 1024;
 const hex = (value: unknown) =>
   typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
-const count = (value: unknown) =>
+const count = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 const texts = (value: unknown) => Array.isArray(value) && value.every(text);
 const fields = (value: unknown, keys: string[]): value is Item =>
@@ -188,6 +203,58 @@ function validReview(
           fields(row, ["subject", "field", "status"]) &&
           typeof row.required === "boolean",
       ))
+  );
+}
+
+function validCapture(
+  value: unknown,
+  review: Item | null,
+  candidates: Candidate[],
+) {
+  if (value === undefined) return true;
+  if (
+    !review ||
+    !fields(value, ["candidate_id", "reviewed_at"]) ||
+    value.candidate_id !== review.candidate_id ||
+    value.readback_digest !== review.readback_digest ||
+    !count(value.max_age_seconds) ||
+    value.max_age_seconds < 1 ||
+    value.max_age_seconds > 3600 ||
+    !Array.isArray(value.missing_environments) ||
+    !value.missing_environments.every(text) ||
+    !Array.isArray(value.captures) ||
+    value.captures.length < 1
+  )
+    return false;
+  const reviewed = Date.parse(String(value.reviewed_at));
+  if (!Number.isFinite(reviewed)) return false;
+  const expected = candidates.find((row) => row.id === value.candidate_id);
+  if (!expected) return false;
+  const pending = new Set(expected.resources.map((row) => row.environment));
+  const limit = value.max_age_seconds * 1000;
+  for (const row of value.captures) {
+    if (
+      !fields(row, ["environment", "observed_at"]) ||
+      !pending.delete(String(row.environment)) ||
+      !hex(row.digest) ||
+      !count(row.resource_count) ||
+      !count(row.path_count)
+    )
+      return false;
+    const age = reviewed - Date.parse(String(row.observed_at));
+    if (
+      !Number.isFinite(age) ||
+      age < 0 ||
+      age > limit ||
+      row.resource_count + row.path_count === 0
+    )
+      return false;
+  }
+  return (
+    value.missing_environments.length === pending.size &&
+    value.missing_environments.every((environment) =>
+      pending.delete(environment),
+    )
   );
 }
 
@@ -415,6 +482,7 @@ export function parseWorkspace(value: unknown): Workspace {
   )
     throw invalid();
   const review = value.review as Item | null;
+  if (!validCapture(value.capture, review, candidates)) throw invalid();
   if (
     !candidates.every((candidate) => {
       const matching = (value.rehearsals as unknown[]).filter(

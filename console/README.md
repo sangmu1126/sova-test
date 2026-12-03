@@ -34,6 +34,8 @@ sova platform-workspace examples/platform/order-summary-forecast.json \
 
 예상 워크로드 지도에서는 구성 요소별 출발지와 목적지, 의존 경로 가정과 확인이 필요한 연결을 조회한다. 지도와 선택 목록이 같은 배치 후보를 사용한다. 이전 후보의 선택은 새 후보에 적용되지 않으며 계획 화면에서는 실제 트래픽 움직임을 표시하지 않는다.
 
+별도 환경의 캡처 파일을 다룰 때는 [수집 명령](../docs/design/platform-forecast.md#환경별-관측-파일을-모으기)에 `--format workspace`를 붙여 한 파일로 내보낼 수 있다. 같은 후보의 파일 대조에서 수집 환경, 시각, 해시와 빠진 환경을 확인한다.
+
 ## 빌드·시험
 
 ```sh

@@ -81,7 +81,7 @@ def main(argv=None):
     capture.add_argument("--expect-digest", required=True)
     capture.add_argument("--as-of", help="Explicit evaluation time for archival or synthetic inputs")
     capture.add_argument("--max-age-seconds", type=int, default=300)
-    capture.add_argument("--format", choices=("report", "readback"), default="report")
+    capture.add_argument("--format", choices=("report", "readback", "workspace"), default="report")
     search = commands.add_parser(
         "platform-search", help="Search bounded placement choices using a local path catalog",
     )
@@ -161,14 +161,30 @@ def main(argv=None):
 
             if len(args.fragments) > 16:
                 raise ContractError("Too many capture fragments")
+            scenario = read_document(args.scenario, limit=MAX_FORECAST_BYTES)
             result = assemble_capture(
-                read_document(args.scenario, limit=MAX_FORECAST_BYTES),
+                scenario,
                 [read_document(path, limit=MAX_FORECAST_BYTES) for path in args.fragments],
                 candidate_id=args.candidate, expect_digest=args.expect_digest,
                 reviewed_at=datetime.fromisoformat(args.as_of) if args.as_of else now,
                 max_age_seconds=args.max_age_seconds,
             )
-            result = result["readback"] if args.format == "readback" else result
+            if args.format == "readback":
+                result = result["readback"]
+            elif args.format == "workspace":
+                from sova.application.platform_workspace import build_workspace
+
+                workspace = build_workspace(scenario, readback=result["readback"])
+                workspace["capture"] = {
+                    "candidate_id": args.candidate,
+                    "readback_digest": result["review"]["readback_digest"],
+                    **{
+                        key: result[key] for key in (
+                            "reviewed_at", "max_age_seconds", "missing_environments", "captures",
+                        )
+                    },
+                }
+                result = workspace
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
         if args.command == "platform-workspace":

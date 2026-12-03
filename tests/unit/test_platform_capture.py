@@ -60,6 +60,22 @@ def test_missing_environment_stays_missing_instead_of_inheriting_forecast(captur
     assert all(row["environment"] == "azure-kr-scenario" for row in result["readback"]["resources"])
 
 
+def test_cli_carries_fragment_provenance_into_exact_workspace_review(capture, capsys):
+    _, fragments = capture
+    assert main([
+        "platform-capture", str(SCENARIO), str(FRAGMENTS[0]),
+        "--candidate", "hybrid-azure-onprem", "--expect-digest", fragments[0]["scenario_digest"],
+        "--as-of", AS_OF, "--format", "workspace",
+    ]) == 0
+    workspace = json.loads(capsys.readouterr().out)
+    provenance = workspace["capture"]
+    assert provenance["readback_digest"] == workspace["review"]["readback_digest"]
+    assert provenance["candidate_id"] == workspace["review"]["candidate_id"]
+    assert provenance["missing_environments"] == ["rke2-kr-scenario"]
+    assert provenance["captures"][0]["environment"] == "azure-kr-scenario"
+    assert workspace["authorizes_execution"] is False
+
+
 @pytest.mark.parametrize("time", ["2026-12-04T00:56:59+09:00", "2026-12-04T01:02:01+09:00"])
 def test_assembly_rejects_expired_or_future_fragment(capture, time):
     _, fragments = capture

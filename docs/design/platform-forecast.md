@@ -99,7 +99,7 @@ sova platform-capture examples/platform/order-summary-forecast.json \
 
 각 파일은 같은 시나리오 해시와 후보에 묶고 환경은 한 번만 받아들인다. 자원은 자신의 환경에, 방향이 있는 경로는 출발 환경에 기록한다. 미래·기한 초과·다른 후보 파일과 잘못된 환경의 기록은 거부한다. 미수집 환경과 개별 파일의 해시·관측 시각을 결과에 남기며, 합친 관측의 시각은 가장 오래된 파일을 따른다. 하나가 빠지면 누락은 유지된다.
 
-`--format readback`은 합친 관측만 출력한다. 이 파일을 `platform-workspace --readback`이나 `platform-review`의 입력으로 사용한다. 파일을 합치는 동안 클라우드 연결이나 수집자 인증을 수행하지 않는다.
+`--format readback`은 합친 관측만 출력한다. 이 파일을 `platform-workspace --readback`이나 `platform-review`의 입력으로 사용한다. `--format workspace`는 콘솔이 읽는 파일을 바로 출력하며, 같은 관측 대조에 결속된 각 수집 파일의 해시·시각과 누락 환경도 담는다. 파일을 합치는 동안 클라우드 연결이나 수집자 인증을 수행하지 않는다.
 
 | 상태 | 필요한 조치 |
 | --- | --- |

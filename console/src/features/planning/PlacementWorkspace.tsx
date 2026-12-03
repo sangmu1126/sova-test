@@ -363,6 +363,8 @@ export function PlacementWorkspace() {
   );
   const review =
     data?.review?.candidate_id === candidateId ? data.review : null;
+  const capture =
+    data?.capture?.candidate_id === candidateId ? data.capture : null;
   return (
     <section className="placement-workspace">
       <div className="page-heading">
@@ -501,6 +503,28 @@ export function PlacementWorkspace() {
                     ))}
                 </ul>
               </div>
+            )}
+            {capture && (
+              <details className="planning-capture">
+                <summary>환경별 수집 파일과 누락</summary>
+                <p>
+                  검토 시각 {capture.reviewed_at} · 관측 유효 범위{" "}
+                  {capture.max_age_seconds}초
+                </p>
+                <ul>
+                  {capture.captures.map((row) => (
+                    <li key={row.environment}>
+                      <strong>{row.environment}</strong> · {row.observed_at} ·
+                      자원 {row.resource_count}개 · 경로 {row.path_count}개
+                      <br />
+                      <code>{row.digest}</code>
+                    </li>
+                  ))}
+                  {capture.missing_environments.map((environment) => (
+                    <li key={environment}>{environment} · 파일 미수집</li>
+                  ))}
+                </ul>
+              </details>
             )}
             <details>
               <summary>검토 시나리오 해시</summary>
