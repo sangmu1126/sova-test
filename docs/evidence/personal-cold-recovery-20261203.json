@@ -9,11 +9,13 @@
     "local_VM_repositories_and_backup_preserved": true
   },
   "code": {
-    "isolated_restore_producer": "13b55b5ec62064ac0b9a7968c0158cc13bcf6004",
     "final_recovery_tool": "20b72861620f990419b26e30144a5f6b27c57131",
     "unit_tests": 1511,
     "unit_test_warnings": 1,
-    "unit_test_warning": "Existing Starlette/httpx deprecation"
+    "unit_test_warning": "Existing Starlette/httpx deprecation",
+    "final_trial_resume_producer": "13b55b5ec62064ac0b9a7968c0158cc13bcf6004",
+    "prior_confirmed_steps_reused": true,
+    "single_commit_for_all_archive_and_restore_stages_claimed": false
   },
   "archive": {
     "archive_id": "5127dbc3a4154e66a42179e9bdf325da",
