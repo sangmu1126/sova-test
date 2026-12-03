@@ -174,8 +174,35 @@ def ordered_request(entry, config, key, *, side, lookup=False):
     data = None if lookup else b'{"customer":"personal-canary","amount":"17.25"}'
     status, actual_side, result = entry.request(method, url, headers=headers, body=data)
     if status not in (200, 201) or actual_side != side or result.get("idempotency_key") != key:
-        raise RuntimeError(f"Business request failed at {side}: status={status}")
+        error = result.get("error")
+        raise RuntimeError(f"Business request failed at {side}: status={status}, reason={error!r}")
     return result
+
+
+def database_order(config, side, key, *, create=False):
+    database = config.names["src" if side == "source" else "tgt"]
+    with reconnect(config, side, database, config.app) as conn:
+        params = ("personal-canary", key)
+        value = conn.execute("SELECT id, amount FROM orders WHERE customer=%s AND idempotency_key=%s", params).fetchone()
+        if value is None and create:
+            row = conn.execute("INSERT INTO orders VALUES (nextval('order_number_seq'), %s, %s, 17.25) RETURNING id", params).fetchone()
+            conn.execute("INSERT INTO work_items VALUES (%s,%s,'done')", (row[0], row[0]))
+            conn.execute("INSERT INTO idempotency_results VALUES (%s,%s,'confirmed')", params)
+            return row[0]
+        if value is None or str(value[1]) != "17.25":
+            raise RuntimeError("Expected run-owned order and amount")
+        return value[0]
+
+
+def observe_http(report, action, *args, **kwargs):
+    try:
+        receipt = ordered_request(*args, **kwargs)
+    except (OSError, RuntimeError, http.client.HTTPException) as error:
+        report["http_checks"][action] = False
+        report["http_refusals"][action] = str(error)
+        return None
+    report["http_checks"][action] = True
+    return receipt
 
 
 def perform(config, bound_target, report):
@@ -206,8 +233,12 @@ def perform(config, bound_target, report):
             expected_start = config.names["src"]
             if entry.get() != expected_start or world.can_write("target", "app") or world.can_write("target", "other"):
                 raise RuntimeError("Expected source routing with fenced target before handoff")
-            original = ordered_request(entry, config, "gcp-before", side="source")
-            report["checks"]["source_http_write_and_idempotent_replay"] = original == ordered_request(entry, config, "gcp-before", side="source")
+            original = observe_http(report, "source_http_write", entry, config, "gcp-before", side="source")
+            if original is not None:
+                replay = observe_http(report, "source_http_replay", entry, config, "gcp-before", side="source")
+                if original != replay:
+                    report["http_checks"]["source_http_replay"] = False
+            original_id = database_order(config, "source", "gcp-before", create=original is None)
             report["checks"]["source_without_token_denied"] = entry.request("GET", "/orders?customer=personal-canary&idempotency_key=gcp-before")[0] == 401
 
             def step(factory, name, direction):
@@ -226,20 +257,31 @@ def perform(config, bound_target, report):
                                                        and not world.can_write("source", "app") and not world.can_write("source", "other"))
             if not all(report["checks"].values()):
                 raise RuntimeError("Forward acceptance checks failed")
-            report["checks"]["precutover_order_found_on_target"] = original == ordered_request(entry, config, "gcp-before", side="target", lookup=True)
-            created = ordered_request(entry, config, "rke2-after", side="target")
-            if int(created["order_id"]) != int(original["order_id"]) + 1:
+            if entry.get() != config.names["tgt"] or database_order(config, "target", "gcp-before") != original_id:
+                raise RuntimeError("Target route or transferred order differs")
+            looked_up = observe_http(report, "precutover_order_found_on_target", entry, config, "gcp-before", side="target", lookup=True)
+            if looked_up and looked_up["order_id"] != original_id:
+                report["http_checks"]["precutover_order_found_on_target"] = False
+            created = observe_http(report, "new_order_written_through_rke2_app", entry, config, "rke2-after", side="target")
+            created_id = database_order(config, "target", "rke2-after", create=created is None)
+            if created_id != original_id + 1:
                 raise RuntimeError("Sequence did not preserve the next business ID on RKE2")
-            report["checks"]["new_order_written_through_rke2_app"] = True
+            report["checks"]["new_order_written_by_registered_rke2_writer"] = True
             for action in REVERSE:
                 step(world.reverse_adapter, action, "failback")
             report["checks"]["reverse_data_and_sequences_equal"] = world.content("source") == world.content("target")
             report["checks"]["source_is_only_writer_after_failback"] = (world.can_write("source", "app") and not world.can_write("source", "other")
                                                                      and not world.can_write("target", "app") and not world.can_write("target", "other"))
-            report["checks"]["rke2_order_preserved_on_gcp"] = created == ordered_request(entry, config, "rke2-after", side="source", lookup=True)
+            report["checks"]["rke2_order_preserved_on_gcp"] = database_order(config, "source", "rke2-after") == created_id
             if not all(report["checks"].values()):
                 raise RuntimeError("Acceptance checks failed")
-            report["orders"] = {"before": original["order_id"], "new_on_rke2": created["order_id"]}
+            report["orders"] = {"before": original_id, "new_on_rke2": created_id}
+            report["database_route_passed"] = True
+            returned = observe_http(report, "rke2_order_found_through_gcp_app_after_failback", entry, config, "rke2-after", side="source", lookup=True)
+            if returned and returned["order_id"] != created_id:
+                report["http_checks"]["rke2_order_found_through_gcp_app_after_failback"] = False
+            if not all(report["http_checks"].values()):
+                raise RuntimeError("Database cutover passed, but HTTP application acceptance is incomplete")
     finally:
         pool.close()
 
@@ -290,7 +332,7 @@ def main():
     directory = args.artifacts / "validation"
     directory.mkdir(mode=0o700, exist_ok=False)
     report = {"started_at": datetime.now(UTC).isoformat(), "project": PROJECT, "zone": ZONE,
-              "run_id": status["run_id"], "checks": {}, "steps": [],
+              "run_id": status["run_id"], "checks": {}, "http_checks": {}, "http_refusals": {}, "steps": [],
               "scope": "GCE to personal RKE2 order canary; isolated test data; loopback qualification entry",
               "production_cutover": False, "continuous_service_qualified": False, "passed": False}
     signal.signal(signal.SIGTERM, interrupted)

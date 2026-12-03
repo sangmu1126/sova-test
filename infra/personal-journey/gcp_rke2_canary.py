@@ -38,6 +38,18 @@ TENANT = "personal"
 MARK = "sova.qualification/run"
 HBA = b"local all postgres peer\nhostssl all all 127.0.0.1/32 scram-sha-256\n"
 TARGET_HBA = HBA + b"hostssl all all 0.0.0.0/0 scram-sha-256\n"
+SOURCE_APP_PROBE = r"""
+from sova.qualification.order_runtime import load_configuration
+import psycopg
+try:
+    cfg = load_configuration()
+    with psycopg.connect(cfg.dsn, application_name='probe', options='-c statement_timeout=2000 -c lock_timeout=500') as conn:
+        print(conn.execute("SELECT current_user, current_database(), (SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid())").fetchone())
+        print(conn.execute("SELECT rolsuper,rolcreaterole,rolcreatedb,rolreplication,rolbypassrls, EXISTS(SELECT 1 FROM pg_auth_members WHERE member=pg_roles.oid) FROM pg_roles WHERE rolname=current_user").fetchone())
+        print(conn.execute("SELECT has_table_privilege(current_user, 'orders', 'INSERT'), has_sequence_privilege(current_user, 'order_number_seq', 'USAGE')").fetchone())
+except Exception as exc:
+    print(type(exc).__name__, getattr(exc, 'sqlstate', None), str(exc))
+"""
 
 
 def execute(argv, *, data=None, timeout=35):
@@ -220,6 +232,15 @@ class TrialConfig:
         self.iap_port = ports[0]
         self.ports = dict(zip((('source', 'db'), ('source', 'app'), ('target', 'db'), ('target', 'app')), ports[1:]))
         self.sources = {source.removeprefix("src/"): (ROOT / source).read_bytes() for source in FILES}
+        order_app = "sova/qualification/order_app.py"
+        handler = b"        except psycopg.Error:\n"
+        if self.sources[order_app].count(handler) != 2:
+            raise RuntimeError("Expected bounded database handlers in the canary source")
+        self.sources[order_app] = self.sources[order_app].replace(handler, b"""        except psycopg.Error as error:
+            import logging
+            logging.getLogger(__name__).warning('SOVA_CANARY_DB_ERROR %s %s %s', type(error).__name__, error.sqlstate,
+                                              error.diag.message_primary or str(error).partition('\\n')[0])
+""")
         hashes_by_path = {k: sha256(v).hexdigest() for k, v in self.sources.items()}
         self.source_digest = "sha256:" + sha256(json.dumps(hashes_by_path, sort_keys=True).encode()).hexdigest()
 
@@ -328,7 +349,26 @@ def gce(config, status):
         ports = [config.ports["source", kind] for kind in ("db", "app")]
         forward = [f"127.0.0.1:{port}:127.0.0.1:{remote}" for port, remote in zip(ports, (DB_PORT, APP_PORT))]
         with daemon([*base, "-N", "-L", forward[0], "-L", forward[1], target], config.directory / "gce-ssh.log", ports):
-            yield
+            try:
+                yield
+            except Exception:
+                command = "cd /opt/sova && exec sudo -n -u sova-app /usr/bin/python3 -"
+                try:
+                    output = execute([*base, target, command], data=SOURCE_APP_PROBE.encode(), timeout=20)
+                    (config.directory / "source-app-private.log").write_bytes(output)
+                except (RuntimeError, subprocess.TimeoutExpired):
+                    pass
+                try:
+                    details = execute([*base, target, "sudo -n tail -40 /var/log/postgresql/postgresql-17-main.log"], timeout=20)
+                    (config.directory / "source-db-private.log").write_bytes(details)
+                except (RuntimeError, subprocess.TimeoutExpired):
+                    pass
+                try:
+                    app_log = execute([*base, target, "sudo -n journalctl -u sova-trial-app.service -n 40 --no-pager"], timeout=20)
+                    (config.directory / "source-journal-private.log").write_bytes(app_log)
+                except (RuntimeError, subprocess.TimeoutExpired):
+                    pass
+                raise
 
 
 def deployment_resources(config, app_image, db_image):
