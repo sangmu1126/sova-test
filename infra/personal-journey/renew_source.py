@@ -18,11 +18,12 @@ import boto3
 from botocore.config import Config
 
 
-from personal_source import INSTANCE
+from personal_source import INSTANCE, SECRET
+
 RUN = "b0be270e62"
 
 
-def script(version, expires):
+def script(version, expires, *, secret_name=SECRET):
     template = r"""set -euo pipefail
 export PATH=/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin
 umask 077
@@ -68,7 +69,7 @@ identity=$(nerdctl --namespace "$namespace" exec orders-db psql -XAt -U postgres
 [[ $identity == 7709720208587968539 ]]
 rows_before=$(nerdctl --namespace "$namespace" exec orders-db psql -XAt -U postgres -d source_orders -c "SELECT (SELECT count(*) FROM orders),(SELECT count(*) FROM work_items),(SELECT count(*) FROM idempotency_results)")
 [[ $rows_before == '1|1|1' ]]
-aws secretsmanager get-secret-value --region ap-northeast-2 --secret-id sova/qualification/b0be270e62/source --version-id @VERSION@ --version-stage AWSCURRENT --query SecretString --output text > "$state/credentials-v3.json"
+aws secretsmanager get-secret-value --region ap-northeast-2 --secret-id @SECRET_NAME@ --version-id @VERSION@ --version-stage AWSCURRENT --query SecretString --output text > "$state/credentials-v3.json"
 python3 - "$state" <<'RENEW_FILES'
 from pathlib import Path
 from datetime import datetime,timezone,timedelta
@@ -126,6 +127,7 @@ systemctl show sova-expiry.timer -p NextElapseUSecRealtime
     bridge = Path(__file__).with_name("source_operator_bridge.py").read_bytes()
     return (
         template.replace("@VERSION@", version)
+        .replace("@SECRET_NAME@", secret_name)
         .replace("@CALENDAR@", expires.strftime("%Y-%m-%d %H:%M:%S"))
         .replace("@BRIDGE_PROGRAM@", base64.b64encode(bridge).decode())
         .replace("@BRIDGE_SHA256@", hashlib.sha256(bridge).hexdigest())
@@ -162,7 +164,7 @@ def main():
     if {t["Key"]: t["Value"] for t in instance["Tags"]}.get("RunId") != RUN:
         raise ValueError("Source ownership changed")
     secret = session.client("secretsmanager", config=cfg).put_secret_value(
-        SecretId="sova/qualification/b0be270e62/source",
+        SecretId=SECRET,
         SecretString=(args.inputs / "source-secret.json").read_text(),
     )
     (args.artifacts / "secret-version.json").write_text(

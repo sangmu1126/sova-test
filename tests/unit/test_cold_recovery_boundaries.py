@@ -103,6 +103,41 @@ def test_changed_restore_receipt_refused(modules, tmp_path):
         source.resolve(path)
 
 
+def test_recovery_assets_follow_proven_binding_instead_of_deleted_names(
+    modules, tmp_path
+):
+    source, _, _ = modules
+    path, value, journal = binding(source, tmp_path)
+    state = json.loads(journal.read_text())
+    bucket = "sova-journey-b0be270e62-r-123456abcdef-265233844540"
+    secret = "sova/qualification/b0be270e62/recovery-123456abcdef"
+    state["resources"] = {"bucket": bucket, "secret_name": secret}
+    state["steps"]["bucket"] = {"result": bucket}
+    journal.write_text(json.dumps(state))
+    value["restore_journal_sha256"] = hashlib.sha256(journal.read_bytes()).hexdigest()
+    path.write_text(json.dumps(value))
+    assert source.asset_names(path) == (bucket, secret)
+    state["resources"]["bucket"] = "another-project-bucket"
+    journal.write_text(json.dumps(state))
+    value["restore_journal_sha256"] = hashlib.sha256(journal.read_bytes()).hexdigest()
+    path.write_text(json.dumps(value))
+    with pytest.raises(ValueError):
+        source.asset_names(path)
+
+
+def test_application_renewal_targets_recovery_secret_explicitly(modules):
+    import importlib
+    from datetime import UTC, datetime, timedelta
+
+    renewal = importlib.import_module("renew_source")
+    name = "sova/qualification/b0be270e62/recovery-123456abcdef"
+    command = renewal.script(
+        "a" * 64, datetime.now(UTC) + timedelta(hours=1), secret_name=name
+    )
+    assert name in command
+    assert "sova/qualification/b0be270e62/source" not in command
+
+
 def test_restore_unknown_effect_is_not_replayed(modules):
     _, restore, _ = modules
     runner = object.__new__(restore.Restore)
@@ -254,3 +289,34 @@ def test_completed_disk_verification_reconciles_only_reading(modules):
     assert runner.state["steps"]["upload_disk"]["state"] == "CONFIRMED"
     assert "verify_disk" not in runner.state["steps"]
     assert runner.state["reconciliations"][0]["read_only_repeated"] is True
+
+
+def test_bounded_object_read_never_accepts_short_data(modules, monkeypatch):
+    _, restore, _ = modules
+    runner = object.__new__(restore.Restore)
+    runner.bucket = "sova-cold-trial-123456abcdef-265233844540"
+    calls = []
+    monkeypatch.setattr(restore.time, "sleep", lambda _: None)
+
+    def short(*args, **kwargs):
+        calls.append(json.loads(kwargs["input"]))
+        return SimpleNamespace(returncode=0, stdout=b"ab")
+
+    monkeypatch.setattr(restore.subprocess, "run", short)
+    with pytest.raises(restore.Refused):
+        runner.object_io(
+            {"operation": "read", "version": "v", "key": "k"}, expected_length=3
+        )
+    assert len(calls) == 3
+    assert all(c == calls[0] for c in calls)
+
+
+def test_s3_reconciliation_refuses_multiple_unknown_writes(modules):
+    _, restore, _ = modules
+    runner = object.__new__(restore.Restore)
+    runner.state = {
+        "steps": {"s3/a": {"state": "IN_FLIGHT"}, "s3/b": {"state": "IN_FLIGHT"}}
+    }
+    runner.save = lambda: pytest.fail("ambiguous writes accepted")
+    with pytest.raises(restore.Refused):
+        runner.reconcile_uploaded_object()

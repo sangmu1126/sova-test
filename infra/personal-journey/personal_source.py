@@ -74,4 +74,27 @@ def resolve(path=BINDING):
     return value["source_instance"], value["vpc_id"]
 
 
+def asset_names(path=BINDING):
+    if not path.exists():
+        return (
+            "sova-journey-b0be270e62-265233844540",
+            "sova/qualification/b0be270e62/source",
+        )
+    resolve(path)
+    value = private_json(path)
+    state = private_json(value["restore_journal"])
+    resources = state["resources"]
+    bucket, secret = resources["bucket"], resources["secret_name"]
+    if not re.fullmatch(
+        r"sova-journey-b0be270e62-r-[a-f0-9]{12}-265233844540", bucket
+    ) or not re.fullmatch(
+        r"sova/qualification/b0be270e62/recovery-[a-f0-9]{12}", secret
+    ):
+        raise ValueError("Restored asset names must remain in personal Sova scope")
+    if state["steps"]["bucket"]["result"] != bucket:
+        raise ValueError("Restored bucket proof differs")
+    return bucket, secret
+
+
 INSTANCE, VPC = resolve()
+BUCKET, SECRET = asset_names()

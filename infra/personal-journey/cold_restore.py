@@ -17,12 +17,10 @@ import uuid
 
 from cold_backup import (
     ACCOUNT,
-    BUCKET,
     REPO,
     REGION,
     ROOT,
     RUN,
-    SECRET,
     client,
     session,
     wait_snapshot,
@@ -46,9 +44,7 @@ class Restore:
         if not self.archive.state.get("complete"):
             raise Refused("Completed verified archive required")
         if mode == "recovery" and not self.archive.state.get("cloud_deleted"):
-            raise Refused(
-                "Original AWS cleanup must complete before original-name recovery"
-            )
+            raise Refused("Original AWS cleanup must complete before recovery")
 
         self.root = private_directory(self.archive.root / mode)
         self.path = self.root / "journal.json"
@@ -78,14 +74,22 @@ class Restore:
         self.ecr = client(self.s, "ecr")
         self.sm = client(self.s, "secretsmanager")
         self.name = (
-            REPO if mode == "recovery" else "sova-cold-trial-" + self.state["id"][:12]
+            (REPO + "-r-" + self.state["id"][:12])
+            if mode == "recovery"
+            else "sova-cold-trial-" + self.state["id"][:12]
         )
-        self.bucket = BUCKET if mode == "recovery" else self.name + "-" + ACCOUNT
+        self.bucket = self.name + "-" + ACCOUNT
         self.secret_name = (
-            SECRET
+            ("sova/qualification/" + RUN + "/recovery-" + self.state["id"][:12])
             if mode == "recovery"
             else "sova/cold-trial/" + self.state["id"] + "/source"
         )
+        self.state["resources"] = {
+            "bucket": self.bucket,
+            "secret_name": self.secret_name,
+            "repository": self.name,
+        }
+        self.save()
         self.tags = [
             {"Key": "Project", "Value": "sova-user-journey"},
             {"Key": "RunId", "Value": RUN},
@@ -431,35 +435,244 @@ class Restore:
                     "Metadata",
                 )
                 extra = {k: metadata[k] for k in allowed if k in metadata}
-                with self.archive.stream(name) as stream:
-                    self.s3.upload_fileobj(
-                        stream,
-                        self.bucket,
-                        row["Key"],
-                        ExtraArgs={**extra, "ServerSideEncryption": "AES256"},
-                    )
+                self.upload_object(name, row["Key"], extra)
                 head = self.s3.head_object(Bucket=self.bucket, Key=row["Key"])
-                body = self.s3.get_object(
-                    Bucket=self.bucket, Key=row["Key"], VersionId=head["VersionId"]
-                )["Body"]
-                h = hashlib.sha256()
-                try:
-                    while data := body.read(1024 * 1024):
-                        h.update(data)
-                finally:
-                    body.close()
+                checksum = self.object_checksum(
+                    row["Key"], head["VersionId"], row["Size"]
+                )
                 if (
                     head["ContentLength"] != row["Size"]
-                    or h.hexdigest() != self.archive.state["entries"][name]["sha256"]
+                    or checksum != self.archive.state["entries"][name]["sha256"]
                 ):
                     raise Refused("Restored S3 object differs")
                 return {
                     "version": head["VersionId"],
-                    "sha256": h.hexdigest(),
+                    "sha256": checksum,
                     "bytes": row["Size"],
                 }
 
             self.effect(name, put)
+
+        observed = {
+            (kind, row["Key"], row["VersionId"])
+            for page in self.s3.get_paginator("list_object_versions").paginate(
+                Bucket=self.bucket
+            )
+            for kind in ("Versions", "DeleteMarkers")
+            for row in page.get(kind, [])
+        }
+        expected = set()
+        for row in rows:
+            name = (
+                "s3/"
+                + hashlib.sha256(
+                    (row["Key"] + "\0" + row["VersionId"]).encode()
+                ).hexdigest()
+            )
+            expected.add((row["type"], row["Key"], self.result(name)["version"]))
+        if observed != expected or self.s3.list_multipart_uploads(
+            Bucket=self.bucket
+        ).get("Uploads"):
+            raise Refused("Unexpected restored object versions or unfinished uploads")
+        self.state["objects_verified"] = {
+            "versions": len(expected),
+            "at": datetime.now(UTC).isoformat(),
+        }
+        self.save()
+
+    def object_io(self, value, expected_length=None):
+        body = json.dumps({"bucket": self.bucket, **value}).encode()
+        for attempt in range(3):
+            try:
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        str(ROOT / "infra/personal-journey/cold_object_io.py"),
+                    ],
+                    input=body,
+                    capture_output=True,
+                    timeout=45,
+                )
+                if result.returncode == 0:
+                    if expected_length is None:
+                        return json.loads(result.stdout)
+                    if len(result.stdout) == expected_length:
+                        return result.stdout
+            except subprocess.TimeoutExpired:
+                pass
+            if attempt == 2:
+                raise Refused("Bounded version read or identical multipart part failed")
+            time.sleep(1)
+
+    def object_checksum(self, key, version, size):
+        h = hashlib.sha256()
+        for offset in range(0, size, 8 * 1024 * 1024):
+            length = min(8 * 1024 * 1024, size - offset)
+            h.update(
+                self.object_io(
+                    {
+                        "operation": "read",
+                        "key": key,
+                        "version": version,
+                        "offset": offset,
+                        "length": length,
+                    },
+                    expected_length=length,
+                )
+            )
+        return h.hexdigest()
+
+    def upload_object(self, name, key, extra):
+        import base64
+
+        uid = self.effect(
+            name + "/multipart",
+            lambda: self.s3.create_multipart_upload(
+                Bucket=self.bucket,
+                Key=key,
+                ServerSideEncryption="AES256",
+                ChecksumAlgorithm="SHA256",
+                **extra,
+            )["UploadId"],
+        )
+        parts = []
+        h, size = hashlib.sha256(), 0
+        with self.archive.stream(name) as stream:
+            while True:
+                data = stream.read(8 * 1024 * 1024)
+                if not data:
+                    break
+                h.update(data)
+                size += len(data)
+                checksum = base64.b64encode(hashlib.sha256(data).digest()).decode()
+                value = self.object_io(
+                    {
+                        "operation": "part",
+                        "key": key,
+                        "upload": uid,
+                        "part": len(parts) + 1,
+                        "data": base64.b64encode(data).decode(),
+                        "checksum": checksum,
+                    }
+                )
+                if value["ChecksumSHA256"] != checksum:
+                    raise Refused("Multipart checksum changed")
+                parts.append({"PartNumber": len(parts) + 1, **value})
+        entry = self.archive.state["entries"][name]
+        if size != entry["bytes"] or h.hexdigest() != entry["sha256"]:
+            raise Refused("Object archive stream differs before completion")
+        if not parts:
+            raise Refused("Empty-object multipart restore is unsupported")
+        self.effect(
+            name + "/complete",
+            lambda: self.s3.complete_multipart_upload(
+                Bucket=self.bucket,
+                Key=key,
+                UploadId=uid,
+                MultipartUpload={"Parts": parts},
+            )["VersionId"],
+        )
+
+    def reconcile_uploaded_object(self, *, allow_absent=False):
+        pending = [
+            name
+            for name, value in self.state["steps"].items()
+            if name.startswith("s3/")
+            and name.count("/") == 1
+            and value["state"] == "IN_FLIGHT"
+        ]
+        if len(pending) != 1:
+            raise Refused("One interrupted object required for explicit reconciliation")
+        name = pending[0]
+        rows = [
+            row
+            for row in self.definition["s3_versions"]
+            if "s3/"
+            + hashlib.sha256(
+                (row["Key"] + "\0" + row["VersionId"]).encode()
+            ).hexdigest()
+            == name
+        ]
+        if len(rows) != 1 or rows[0]["type"] != "Versions":
+            raise Refused("Exact archived object required")
+        row = rows[0]
+        tags = {
+            t["Key"]: t["Value"]
+            for t in self.s3.get_bucket_tagging(Bucket=self.bucket)["TagSet"]
+        }
+        if tags.get("ColdRestore") != self.state[
+            "id"
+        ] or self.s3.list_multipart_uploads(Bucket=self.bucket).get("Uploads"):
+            raise Refused("Owned settled object upload required")
+        versions = [
+            v
+            for p in self.s3.get_paginator("list_object_versions").paginate(
+                Bucket=self.bucket, Prefix=row["Key"]
+            )
+            for v in p.get("Versions", [])
+            if v["Key"] == row["Key"]
+        ]
+        previous = {
+            v["result"]["version"]
+            for k, v in self.state["steps"].items()
+            if k.startswith("s3/") and k.count("/") == 1 and v["state"] == "CONFIRMED"
+        }
+        candidates = [v for v in versions if v["VersionId"] not in previous]
+        if not candidates and allow_absent:
+            old = self.state["steps"][name]
+            if (
+                datetime.now(UTC) - datetime.fromisoformat(old["at"])
+            ).total_seconds() < 120:
+                raise Refused("Interrupted upload needs a settled observation window")
+            self.state.setdefault("reconciliations", []).append(
+                {
+                    "operation": name,
+                    "previous": old,
+                    "object_and_multipart_absent": True,
+                    "explicit_operator_reconciliation": True,
+                    "at": datetime.now(UTC).isoformat(),
+                }
+            )
+            del self.state["steps"][name]
+            self.save()
+            return
+        if len(candidates) != 1 or not candidates[0]["IsLatest"]:
+            raise Refused("Ambiguous object version; never repeat upload blindly")
+        version = candidates[0]["VersionId"]
+        head = self.s3.head_object(
+            Bucket=self.bucket, Key=row["Key"], VersionId=version
+        )
+        metadata = json.loads(self.archive.read(name + "/metadata"))
+        for key in (
+            "ContentType",
+            "ContentEncoding",
+            "ContentDisposition",
+            "ContentLanguage",
+            "CacheControl",
+            "Metadata",
+        ):
+            if head.get(key) != metadata.get(key):
+                raise Refused("Object metadata differs")
+        checksum = self.object_checksum(row["Key"], version, row["Size"])
+        if (
+            head["ContentLength"] != row["Size"]
+            or checksum != self.archive.state["entries"][name]["sha256"]
+        ):
+            raise Refused("Object content differs")
+        self.state.setdefault("reconciliations", []).append(
+            {
+                "operation": name,
+                "previous": self.state["steps"][name],
+                "read_only_repeated": True,
+                "at": datetime.now(UTC).isoformat(),
+            }
+        )
+        self.state["steps"][name] = {
+            "state": "CONFIRMED",
+            "at": datetime.now(UTC).isoformat(),
+            "result": {"version": version, "bytes": row["Size"], "sha256": checksum},
+        }
+        self.save()
 
     def restore_secret(self):
         current = [
@@ -891,9 +1104,7 @@ class Restore:
                 ClientRequestToken=token,
             )["VersionId"],
         )
-        command = script(version, expires).replace(
-            "--secret-id " + SECRET, "--secret-id " + self.secret_name
-        )
+        command = script(version, expires, secret_name=self.secret_name)
         # The same fixed application health probe as source-workload.sh; no bypass.
         probe = """import http.client,json,socket,ssl
 from pathlib import Path
@@ -1029,6 +1240,8 @@ if __name__ == "__main__":
     p.add_argument("--mode", choices=["trial", "recovery"], default="trial")
     p.add_argument("--reconcile-pending-upload", action="store_true")
     p.add_argument("--reconcile-disk-verification", action="store_true")
+    p.add_argument("--reconcile-uploaded-object", action="store_true")
+    p.add_argument("--reconcile-absent-object", action="store_true")
     a = p.parse_args()
     os.umask(0o077)
     try:
@@ -1037,6 +1250,10 @@ if __name__ == "__main__":
             operation.reconcile_pending_disk_upload()
         if a.reconcile_disk_verification:
             operation.reconcile_disk_verification()
+        if a.reconcile_uploaded_object:
+            operation.reconcile_uploaded_object()
+        if a.reconcile_absent_object:
+            operation.reconcile_uploaded_object(allow_absent=True)
         operation.launch()
     except Exception as error:
         import traceback

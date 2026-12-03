@@ -25,7 +25,7 @@ from import_target_images import VM, guest, identity
 from prepare_canary import artifact
 
 
-from personal_source import INSTANCE
+from personal_source import BUCKET, INSTANCE
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -110,7 +110,7 @@ def main():
             raise ValueError("Never stage a proxy with unresolved findings")
         # This helper is not an artifact upload endpoint: both paths belong to
         # this trusted operator qualification, and the archive is content-bound.
-        bucket = "sova-journey-b0be270e62-265233844540"
+        bucket = BUCKET
         tags = {t["Key"]: t["Value"] for t in s3.get_bucket_tagging(Bucket=bucket)["TagSet"]}
         if tags.get("RunId") != inputs["run_id"]:
             raise ValueError("Wrong artifact bucket")
