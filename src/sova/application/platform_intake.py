@@ -7,6 +7,7 @@ from sova.application.platform_forecast import MAX_FORECAST_BYTES, _fields, _tab
 from sova.domain.contracts import ContractError, ResourceScope, canonical_json, digest, identifier, utc
 from sova.domain.evidence import Gate, RevisionSet
 from sova.domain.migration_program import six_area_program
+from sova_security.contracts.authority import require_accept
 
 
 def _time(value):
@@ -118,3 +119,45 @@ def _requirements(areas, requirements):
         }
         for area in areas
     ]
+
+
+class PlacementIntakeApprovalCheck:
+    """Check one intake unit against the host's registered phase, evidence and approval."""
+
+    def __init__(self, *, phases, authorize, authenticate_intake, evidence_provider, clock):
+        self.phases = phases
+        self.authorize = authorize
+        self.authenticate_intake = authenticate_intake
+        self.evidence_provider = evidence_provider
+        self.clock = clock
+
+    def check(self, actor, scenario, binding, *, scenario_digest, unit_id, plan_id, approval_id):
+        intake = build_placement_intake(
+            scenario, binding, expect_digest=scenario_digest, now=self.clock(),
+        )
+        unit = next((row for row in intake["units"] if row["id"] == unit_id), None)
+        if unit is None:
+            raise ContractError("Unknown placement intake unit")
+        source = ResourceScope(**unit["source_scope"])
+        target = ResourceScope(**unit["target_scope"])
+        for scope in (source, target):
+            require_accept(self.authorize, actor, scope, "migration:assess")
+        require_accept(
+            self.authenticate_intake, target, plan_id, unit_id, intake["binding_digest"],
+        )
+        evidence = self.evidence_provider(target, unit["program_digest"])
+        if type(evidence) is not tuple or len(evidence) > 4096:
+            raise ContractError("Immutable evidence snapshot required")
+        checked = self.phases.check_plan(
+            target.application_id, plan_id, approval_id,
+            evidence=evidence, expected_program_digest=unit["program_digest"],
+        )
+        return {
+            "unit_id": unit_id,
+            "binding_digest": intake["binding_digest"],
+            "program_digest": unit["program_digest"],
+            "checked_gate": checked.gate.gate.name,
+            "gate_accepted": checked.gate.accepted,
+            "unsettled_write_boundaries": intake["unsettled_write_boundaries"],
+            "authorizes_execution": False,
+        }

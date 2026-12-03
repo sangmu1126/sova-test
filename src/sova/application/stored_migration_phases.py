@@ -8,8 +8,9 @@ program authenticator are trusted services, not fields supplied in a request.
 from sova.application.migration_phases import phase_action_digest
 from sova.application.plans import ApprovedPlanExecutor
 from sova.application.stored_plans import StoredPlanExecutor
-from sova.domain.contracts import ContractError
+from sova.domain.contracts import ContractError, digest
 from sova.domain.evidence import VerificationObligation
+from sova_security.contracts.authority import require_accept, require_authentication
 
 
 class StoredMigrationPhaseExecutor:
@@ -29,7 +30,10 @@ class StoredMigrationPhaseExecutor:
         self.authenticate_registry = authenticate_registry
         self.authenticate_program = authenticate_program
 
-    def _runner(self, application_id, plan_id):
+    def _runner(self, application_id, plan_id, *, expected_program_digest=None):
+        if expected_program_digest is not None:
+            digest(expected_program_digest)
+
         def current_binding(plan, now):
             if (plan.tenant_id, plan.application_id, plan.plan_id) != (
                 self.repository.tenant_id,
@@ -40,12 +44,14 @@ class StoredMigrationPhaseExecutor:
             registry = self.action_registry_provider(
                 self.repository.tenant_id, application_id
             )
-            self.authenticate_registry(registry)
+            require_accept(self.authenticate_registry, registry)
             phase_action_digest(registry)
             binding = self.repository.get_binding(
                 application_id, plan_id, action_registry=registry
             )
-            self.authenticate_program(binding.program)
+            require_authentication(self.authenticate_program, binding.program)
+            if expected_program_digest is not None and binding.program.fingerprint != expected_program_digest:
+                raise ContractError("Stored plan belongs to a different intake program")
             binding.execution_gate(plan, now)
             return binding
 
@@ -86,8 +92,10 @@ class StoredMigrationPhaseExecutor:
         )
         return StoredPlanExecutor(self.repository.lifecycle, guarded)
 
-    def check_plan(self, application_id, plan_id, approval_id, *, evidence):
-        return self._runner(application_id, plan_id).check_plan(
+    def check_plan(self, application_id, plan_id, approval_id, *, evidence, expected_program_digest=None):
+        return self._runner(
+            application_id, plan_id, expected_program_digest=expected_program_digest,
+        ).check_plan(
             application_id, plan_id, approval_id, evidence=evidence
         )
 

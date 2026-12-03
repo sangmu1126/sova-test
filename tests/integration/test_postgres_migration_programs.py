@@ -1,14 +1,18 @@
 """Real immutable program storage and reload-before-dispatch policy tests."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import timedelta
+import json
+from pathlib import Path
 import sqlite3
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import psycopg
 from psycopg import sql
 import pytest
 from uuid import uuid4
 
+from sova.adapters.ed25519_evidence import Ed25519EvidenceSigner, Ed25519EvidenceVerifier
 from sova.adapters.postgres_migration_programs import PostgresMigrationProgramRepository
 from sova.adapters.postgres_plans import PostgresLifecycleRepository
 from sova.adapters.sqlite_effects import SQLiteEffectJournal
@@ -19,11 +23,14 @@ from sova.application.migration_phases import (
     compile_migration_phase,
 )
 from sova.application.plans import ApprovedPlanExecutor
+from sova.application.platform_forecast import forecast_platform
+from sova.application.platform_intake import PlacementIntakeApprovalCheck, build_placement_intake
 from sova.application.stored_migration_phases import StoredMigrationPhaseExecutor
 from sova.domain.contracts import ContractError, EffectStatus
 from sova.domain.evidence import EvidenceRecord, Gate, VerificationResult
 from sova.domain.migration_program import six_area_program
 from sova.domain.plans import PlanApproval
+from sova.domain.signed_evidence import VerifierTrust
 from sova.ports.plans import RecordNotFound, RepositoryConflict
 
 pytestmark = pytest.mark.postgres
@@ -83,7 +90,7 @@ def saved(postgres_bundle, now):
     return repository, binding, registry, evidence
 
 
-def runner(saved, connection, now, **changes):
+def runner(saved, connection, now, *, authenticate_evidence=lambda _: None, **changes):
     repository, binding, registry, _ = saved
     ownership = next(
         o for o in binding.plan.obligations if o.due_gate == Gate.REGISTRATION
@@ -96,7 +103,7 @@ def runner(saved, connection, now, **changes):
         ),
         required_obligations=lambda _: (ownership,),
         authenticate_approval=lambda *_: None,
-        authenticate_evidence=lambda _: None,
+        authenticate_evidence=authenticate_evidence,
         clock=lambda: now,
     )
     args = dict(
@@ -135,9 +142,17 @@ def test_stored_phase_dispatch_reloads_policy_and_does_not_drop_future_checks(
     _, binding, _, evidence = saved
     with sqlite3.connect(":memory:") as connection:
         engine = runner(saved, connection, now)
-        checked = engine.check_plan("app", "prepare", "approved", evidence=evidence)
+        checked = engine.check_plan(
+            "app", "prepare", "approved", evidence=evidence,
+            expected_program_digest=binding.program.fingerprint,
+        )
         assert checked.gate.gate == Gate.CHANGE
         assert "migration:single-writer" in checked.gate.carry_forward
+        with pytest.raises(ContractError, match="different intake program"):
+            engine.check_plan(
+                "app", "prepare", "approved", evidence=evidence,
+                expected_program_digest="0" * 64,
+            )
         assert (
             engine.execute_step(
                 "app",
@@ -151,6 +166,58 @@ def test_stored_phase_dispatch_reloads_policy_and_does_not_drop_future_checks(
             ).status
             == EffectStatus.APPLIED
         )
+
+
+def test_placement_intake_reaches_real_stored_approval_with_signed_evidence(saved, now):
+    _, phase, _, evidence = saved
+    source, target = phase.program.source_scope, phase.program.target_scope
+    examples = Path(__file__).resolve().parents[2] / "examples/platform"
+    scenario = json.loads((examples / "order-summary-forecast.json").read_text())
+    draft = json.loads((examples / "order-summary-intake.json").read_text())
+    scenario["application"] = target.application_id
+    renamed = {"aws-kr-scenario": source.environment_id, "rke2-kr-scenario": target.environment_id}
+    for row in scenario["offers"]:
+        row["environment"] = renamed.get(row["environment"], row["environment"])
+    scenario["capacities"] = {renamed.get(key, key): value for key, value in scenario["capacities"].items()}
+    scenario_digest = forecast_platform(scenario)["scenario_digest"]
+    draft.update(
+        tenant=target.tenant_id, scenario_digest=scenario_digest,
+        issued_at=phase.program.issued_at.isoformat(), valid_until=phase.program.valid_until.isoformat(),
+    )
+    draft["units"][0].update(
+        source_resource=source.resource_id, target_resource=target.resource_id,
+        revisions=asdict(phase.program.revisions),
+    )
+    report = build_placement_intake(scenario, draft, expect_digest=scenario_digest, now=now)
+    signer = Ed25519EvidenceSigner(Ed25519PrivateKey.generate(), issuer_id="local-verifier", key_id="one")
+    trust = VerifierTrust(
+        signer.issuer_id, signer.key_id, signer.public_key_hex, (target,),
+        tuple(sorted({record.verifier_version for record in evidence})),
+        now - timedelta(minutes=1), now + timedelta(minutes=5),
+    )
+    verifier = Ed25519EvidenceVerifier(lambda *_: trust)
+    envelopes = {record.evidence_id: signer.sign(record, issued_at=now) for record in evidence}
+    with sqlite3.connect(":memory:") as connection:
+        phases = runner(
+            saved, connection, now, authenticate_evidence=lambda record: verifier.verify(
+                envelopes[record.evidence_id], expected_record=record, now=now,
+            ),
+        )
+        checker = PlacementIntakeApprovalCheck(
+            phases=phases, clock=lambda: now,
+            authorize=lambda actor, scope, action: actor == "operator"
+            and scope in {source, target} and action == "migration:assess",
+            authenticate_intake=lambda scope, plan, unit, digest: (scope, plan, unit, digest)
+            == (target, "prepare", "orders-service", report["binding_digest"]),
+            evidence_provider=lambda scope, digest: evidence if (scope, digest)
+            == (target, phase.program.fingerprint) else (),
+        )
+        result = checker.check(
+            "operator", scenario, draft, scenario_digest=scenario_digest, unit_id="orders-service",
+            plan_id="prepare", approval_id="approved",
+        )
+        assert result["gate_accepted"] and result["checked_gate"] == "CHANGE"
+        assert not result["authorizes_execution"]
 
 
 def test_changed_registry_requires_new_binding_and_approval(saved, now, adapter):
