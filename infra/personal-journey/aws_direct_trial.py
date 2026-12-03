@@ -87,11 +87,24 @@ class AWSPeer:
             if role_id:
                 raise RuntimeError("Refusing to delete the replaced service role")
             return
-        task = self.iam.delete_service_linked_role(RoleName=EICE_ROLE)["DeletionTaskId"]
-        result = wait_for(lambda: self.iam.get_service_linked_role_deletion_status(DeletionTaskId=task),
-                          lambda item: item["Status"] in ("SUCCEEDED", "FAILED"), seconds=180)
-        if result["Status"] != "SUCCEEDED" or self.get_eice_role() is not None:
-            raise RuntimeError("Temporary IAM role deletion was not confirmed")
+        try:
+            task = self.iam.delete_service_linked_role(RoleName=EICE_ROLE)["DeletionTaskId"]
+        except self.iam.exceptions.NoSuchEntityException:
+            if self.get_eice_role() is None:
+                return
+            raise
+
+        def deletion_status():
+            try:
+                return self.iam.get_service_linked_role_deletion_status(DeletionTaskId=task)["Status"]
+            except self.iam.exceptions.NoSuchEntityException:
+                # IAM may remove the role before the deletion task can be read.
+                return "SUCCEEDED" if self.get_eice_role() is None else "IN_PROGRESS"
+
+        result = wait_for(deletion_status, lambda state: state in ("SUCCEEDED", "FAILED"), seconds=180)
+        if result != "SUCCEEDED":
+            raise RuntimeError("Temporary IAM role deletion did not succeed")
+        wait_for(self.get_eice_role, lambda current: current is None, seconds=30)
 
     def preflight(self):
         images = self.ec2.describe_images(Owners=[DEBIAN_OWNER], Filters=[

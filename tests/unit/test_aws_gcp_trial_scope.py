@@ -85,3 +85,25 @@ def test_cleanup_verifies_its_temporary_service_role_was_deleted(runner):
     )
 
     peer.remove_temporary_role("ours")
+
+
+
+def test_cleanup_accepts_missing_deletion_task_only_with_role_absence(runner):
+    class MissingRole(Exception):
+        pass
+
+    peer = object.__new__(runner.AWSPeer)
+    peer.role_description = "Disposable Sova direct cloud trial 123456789abc"
+    roles = iter(({"RoleId": "ours", "Description": peer.role_description}, None, None))
+    peer.get_eice_role = lambda: next(roles)
+
+    def missing_task(**_):
+        raise MissingRole()
+
+    peer.iam = SimpleNamespace(
+        delete_service_linked_role=lambda **_: {"DeletionTaskId": "test-delete"},
+        get_service_linked_role_deletion_status=missing_task,
+        exceptions=SimpleNamespace(NoSuchEntityException=MissingRole),
+    )
+
+    peer.remove_temporary_role("ours")
