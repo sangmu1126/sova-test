@@ -130,9 +130,18 @@ def main():
     archive.initialize()
     if a.operation == "status":
         from environment_lifecycle import read_private
+
         latest_path = ROOT / ".local-notes/environment/cold-state.json"
         latest = read_private(latest_path) if latest_path.exists() else None
-        print(json.dumps({"last_local_environment_record": latest,"live_AWS_inventory_checked":False},ensure_ascii=False))
+        print(
+            json.dumps(
+                {
+                    "last_local_environment_record": latest,
+                    "live_AWS_inventory_checked": False,
+                },
+                ensure_ascii=False,
+            )
+        )
         print(
             json.dumps(
                 {
@@ -174,6 +183,13 @@ def main():
 
         Restore(a.archive, "trial").launch()
     elif a.operation in ("cleanup-trial", "delete"):
+        if a.operation == "delete":
+            from personal_source import ORIGINAL_INSTANCE
+
+            if config["source_instance"] != ORIGINAL_INSTANCE:
+                raise ValueError(
+                    "Recreated source needs a fresh archive and cleanup scope; original deletion receipt cannot cover it"
+                )
         from cold_cleanup import Cleanup
 
         Cleanup(
