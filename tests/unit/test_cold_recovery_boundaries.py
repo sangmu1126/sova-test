@@ -452,6 +452,41 @@ def test_partial_recovery_is_not_hidden_by_old_deletion_receipt(
         controller.main()
 
 
+def test_disposed_recovery_releases_slot_only_after_aws_readback(modules, tmp_path, monkeypatch):
+    source, restore, _ = modules
+    controller = importlib.import_module("cold_controller")
+    monkeypatch.setattr(controller, "ROOT", tmp_path)
+    private = tmp_path / ".local-notes/environment"
+    state_path = private / "state"
+    archive = tmp_path / "archive"
+    archive.mkdir(mode=0o700)
+    state_path.mkdir(parents=True, mode=0o700)
+    recovery = archive / "recovery"
+    recovery.mkdir(mode=0o700)
+    old_binding, value, journal = binding(source, recovery)
+    old_binding.rename(private / "source-binding.json")
+    active = {"state": "DOWN", "instance": value["source_instance"], "generation": 5}
+    restore.atomic_json(private / "config.json", {"workspace": str(state_path), "source_instance": value["source_instance"]})
+    restore.atomic_json(state_path / "active.json", active)
+    inventory = {"snapshots": ["one remaining item"]}
+    restore_id = "d" * 32
+    cleanup = SimpleNamespace(
+        archive=SimpleNamespace(root=archive, state={"retained_legacy_security_groups": ["permitted"]}),
+        state={"completed": True}, recovery_scope=lambda: (restore_id, "name", "bucket", "secret"),
+        recovery_inventory=lambda *_: inventory,
+    )
+    with pytest.raises(ValueError, match="empty recovery inventory"):
+        controller.finalize_disposed_recovery(cleanup)
+    assert journal.is_file()
+    inventory["snapshots"].clear()
+    controller.finalize_disposed_recovery(cleanup)
+    preserved = archive / "retired-recoveries" / restore_id
+    assert (preserved / "journal.json").is_file()
+    assert (preserved / "retired-source-binding.json").is_file()
+    assert not recovery.exists() and not (private / "source-binding.json").exists()
+    assert json.loads((state_path / "active.json").read_text()) == {**active, "instance": source.ORIGINAL_INSTANCE}
+
+
 def test_existing_trial_vpc_prevents_quota_reinterpretation(modules):
     _, restore, _ = modules
     runner = object.__new__(restore.Restore)

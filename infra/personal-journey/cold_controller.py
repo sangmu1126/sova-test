@@ -80,6 +80,53 @@ def _activate_restored_source_locked(restore):
     )
 
 
+def finalize_disposed_recovery(cleanup):
+    """Keep completed recovery evidence and release the next recovery slot."""
+    from environment_lifecycle import atomic_json, exclusive, private_directory, read_private
+    from personal_source import ORIGINAL_INSTANCE
+
+    private = ROOT / ".local-notes/environment"
+    with exclusive(private / "state"):
+        scope = cleanup.recovery_scope()
+        if not cleanup.state.get("completed") or any(cleanup.recovery_inventory(*scope).values()):
+            raise ValueError("Independent empty recovery inventory required")
+        journal = read_private(cleanup.archive.root / "recovery/journal.json")
+        config_path = private / "config.json"
+        config = read_private(config_path)
+        active_path = Path(config["workspace"]) / "active.json"
+        if active_path != private / "state/active.json":
+            raise ValueError("Control workspace changed")
+        active = read_private(active_path)
+        if active["state"] != "DOWN" or active["instance"] not in (ORIGINAL_INSTANCE, journal.get("instance")):
+            raise ValueError("Local maintenance still needs reconciliation")
+        if config["source_instance"] not in (ORIGINAL_INSTANCE, journal.get("instance")):
+            raise ValueError("Configured source differs from the disposed recovery")
+        destination = private_directory(cleanup.archive.root / "retired-recoveries") / scope[0]
+        if destination.exists():
+            raise ValueError("Retired recovery evidence already exists")
+        binding_path = private / "source-binding.json"
+        binding = read_private(binding_path) if binding_path.exists() else None
+        if binding is not None and (
+            binding["source_instance"] != journal.get("instance")
+            or binding["archive_id"] != journal["archive_id"]
+            or Path(binding["restore_journal"]) != cleanup.archive.root / "recovery/journal.json"
+        ):
+            raise ValueError("A different source binding cannot be retired")
+        if binding is not None:
+            atomic_json(cleanup.archive.root / "recovery/retired-source-binding.json", binding)
+        atomic_json(config_path, {**config, "source_instance": ORIGINAL_INSTANCE})
+        atomic_json(active_path, {**active, "instance": ORIGINAL_INSTANCE})
+        if binding is not None:
+            binding_path.unlink()
+        atomic_json(private / "cold-state.json", {
+            "state": "AWS_DELETED" if cleanup.archive.state.get("cloud_deleted") else "PRIMARY_AWS_DELETED_LEGACY_RETAINED",
+            "archive": str(cleanup.archive.root), "local_VM_preserved": True,
+            "retained_legacy_security_groups": cleanup.archive.state.get("retained_legacy_security_groups", []),
+        })
+        (cleanup.archive.root / "recovery").rename(destination)
+    print(json.dumps({"recovery_retired": True, "next_recovery_slot_available": True}))
+
+
 def main():
     os.umask(0o077)
     p = argparse.ArgumentParser(description=__doc__)
@@ -93,6 +140,7 @@ def main():
             "trial",
             "cleanup-trial",
             "cleanup-recovery",
+            "finalize-recovery",
             "delete",
             "restore",
             "up",
@@ -202,7 +250,7 @@ def main():
         from cold_restore import Restore
 
         Restore(a.archive, "trial").launch()
-    elif a.operation in ("cleanup-trial", "cleanup-recovery", "delete"):
+    elif a.operation in ("cleanup-trial", "cleanup-recovery", "finalize-recovery", "delete"):
         if a.operation == "delete":
             from personal_source import ORIGINAL_INSTANCE
 
@@ -222,8 +270,11 @@ def main():
         from cold_cleanup import Cleanup
 
         cleanup = Cleanup(a.archive, {
-            "cleanup-trial": "trial", "cleanup-recovery": "recovery", "delete": "original",
+            "cleanup-trial": "trial", "cleanup-recovery": "recovery", "finalize-recovery": "recovery", "delete": "original",
         }[a.operation])
+        if a.operation == "finalize-recovery":
+            finalize_disposed_recovery(cleanup)
+            return 0
         cleanup.run(retain_legacy_groups=a.retain_legacy_groups)
         if a.operation == "delete":
             from environment_lifecycle import atomic_json
