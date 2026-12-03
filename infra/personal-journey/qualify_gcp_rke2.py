@@ -263,9 +263,16 @@ def perform(config, bound_target, report):
             looked_up = observe_http(report, "precutover_order_found_on_target", entry, config, "gcp-before", side="target", lookup=True)
             if looked_up and looked_up["order_id"] != original_id:
                 report["http_checks"]["precutover_order_found_on_target"] = False
+            # An idempotent ON CONFLICT replay can consume a sequence value.
+            # Compare against what PostgreSQL will issue, not the last row ID.
+            with pool(config.names["tgt"]) as target:
+                last, called = target.execute("SELECT last_value, is_called FROM order_number_seq").fetchone()
+                increment = target.execute("SELECT seqincrement FROM pg_sequence WHERE seqrelid='order_number_seq'::regclass").fetchone()[0]
+            next_order = last + increment if called else last
+            report["target_next_order_before_write"] = next_order
             created = observe_http(report, "new_order_written_through_rke2_app", entry, config, "rke2-after", side="target")
             created_id = database_order(config, "target", "rke2-after", create=created is None)
-            if created_id != original_id + 1:
+            if created_id != next_order or created_id <= original_id:
                 raise RuntimeError("Sequence did not preserve the next business ID on RKE2")
             report["checks"]["new_order_written_by_registered_rke2_writer"] = True
             for action in REVERSE:
