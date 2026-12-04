@@ -34,7 +34,8 @@ SOCKET = os.environ.get("SOVA_TEST_LINUX_OCI_SOCKET")
 IMAGE = os.environ.get("SOVA_TEST_LINUX_OCI_IMAGE")
 EDGE = os.environ.get("SOVA_TEST_LINUX_EDGE_IMAGE")
 AWS_ARTIFACTS = os.environ.get("SOVA_TEST_AWS_NATIVE_ARTIFACTS")
-CUTOVER = os.environ.get("SOVA_TEST_LINUX_CUTOVER") == "1" or bool(AWS_ARTIFACTS)
+CAPABILITY_REPORT = os.environ.get("SOVA_TEST_DESTINATION_COMPARISON_DIR")
+CUTOVER = os.environ.get("SOVA_TEST_LINUX_CUTOVER") == "1" or bool(AWS_ARTIFACTS or CAPABILITY_REPORT)
 pytestmark = pytest.mark.skipif(
     not CUTOVER and (not SOCKET or not IMAGE),
     reason="Opt-in local Linux runtime and order image required",
@@ -42,6 +43,8 @@ pytestmark = pytest.mark.skipif(
 
 
 def test_native_vm_prepares_real_order_app_and_keeps_authority_outside_runtime(tmp_path):
+    if CAPABILITY_REPORT and AWS_ARTIFACTS:
+        pytest.fail("Native comparison evidence must be collected in its own local trial")
     if CUTOVER and not (SOCKET and IMAGE and EDGE):
         pytest.fail("Cutover requires the local OCI socket plus the order and Edge image IDs")
     run_id = "vm-test-" + uuid4().hex[:10]
@@ -67,8 +70,8 @@ def test_native_vm_prepares_real_order_app_and_keeps_authority_outside_runtime(t
         assert result.returncode == 0, f"Isolated docker {args[:2]} failed"
         return result.stdout.strip()
 
-    def wait_for(check):
-        deadline = time.monotonic() + 60
+    def wait_for(check, *, timeout=60):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if check():
                 return
@@ -111,7 +114,7 @@ if sys.argv[2] == "True":
                     "-subj", "/CN=orders-db", "-addext", "subjectAltName=DNS:orders-db",
                     "-keyout", str(key), "-out", str(cert)], check=True, capture_output=True, timeout=10)
     profile_file, registration_file = tmp_path / "profile.json", tmp_path / "runtime.json"
-    owned = []
+    owned, capability_facts = [], {}
     try:
         network = docker("network", "create", "--driver", "bridge", "--opt",
                          "com.docker.network.bridge.enable_ip_masquerade=false", *label_args, run_id)
@@ -182,7 +185,20 @@ if sys.argv[2] == "True":
         assert cli("onprem-vm-inspect", {1})["container_state"] == "absent"
         started = cli("onprem-vm-prepare", {0, 1})
         assert started["container_state"] == "running"
-        wait_for(lambda: runtime.inspect()["runtime_healthy"])
+        last_observation = {}
+
+        def runtime_ready():
+            last_observation.update(runtime.inspect())
+            return last_observation["runtime_healthy"]
+
+        try:
+            wait_for(runtime_ready, timeout=120 if CAPABILITY_REPORT else 60)
+        except pytest.fail.Exception:
+            pytest.fail(
+                f"Order trial state: {last_observation.get('container_state')} / "
+                f"engine {last_observation.get('engine_health')} / "
+                f"HTTP {last_observation.get('runtime_healthy')}"
+            )
         healthy = cli("onprem-vm-prepare", {0})
         assert healthy["image_id"] == IMAGE and healthy["authorizes_execution"] is False
         assert healthy["engine_health"] == "healthy"
@@ -208,8 +224,26 @@ if sys.argv[2] == "True":
                     client_token=client_token, admin_password=admin_password, expires=expires,
                     owned=owned, label_args=label_args,
                 )
+        if CAPABILITY_REPORT:
+            capability_facts["tls-peer-verification"] = {
+                "current_ca_success": True, "client_certificate_required": True,
+                "wrong_server_hostname_denied": True,
+            }
+            capability_facts["backup-restore-and-integrity"] = prove_native_backup(
+                docker, wait_for, db, run_id, owned, label_args,
+            )
         docker("container", "stop", runtime.name)
         assert cli("onprem-vm-inspect", {1})["container_state"] == "exited"
+        if CAPABILITY_REPORT:
+            docker("container", "start", runtime.name)
+            wait_for(lambda: runtime.inspect()["runtime_healthy"])
+            assert request("GET", "/orders?customer=demo&idempotency_key=after-return")[0] == 503
+            # Final copy restored the source authority; a restarted VM may
+            # answer liveness but its own former writer stays fenced.
+            capability_facts["availability-recovery"] = {
+                "runtime_restarted": True, "application_liveness_recovered": True,
+                "old_writer_still_denied": True,
+            }
     finally:
         for kind, name in reversed(owned):
             options = ("-f", "-v") if kind == "container" else ()
@@ -222,6 +256,45 @@ if sys.argv[2] == "True":
         assert not any(remaining.values())
         assert not docker("volume", "ls", "--filter", f"label=io.sova.environment_id={env_id}",
                           "--format", "{{.Name}}")
+
+
+    if CAPABILITY_REPORT:
+        from native_destination_evidence import write_report
+
+        write_report(CAPABILITY_REPORT, tenant=tenant, app=app_id, target=profile,
+                     observations=capability_facts)
+
+
+def prove_native_backup(docker, wait_for, source, run_id, owned, label_args):
+    name = run_id + "-restore"
+    docker("run", "-d", "--pull", "never", "--name", name, "--network", "none",
+           *label_args, "-e", "POSTGRES_HOST_AUTH_METHOD=trust", "postgres:17")
+    owned.append(("container", name))
+    wait_for(lambda: docker("exec", "-u", "postgres", name, "pg_isready",
+                            cleanup=True).returncode == 0)
+    dump = docker("exec", "-u", "postgres", source, "pg_dump", "--no-owner",
+                  "--no-acl", "--dbname", "postgres")
+    docker("exec", "-i", "-u", "postgres", name, "psql", "-q", "-v", "ON_ERROR_STOP=1",
+           data=dump + "\n")
+    compare_sql = (
+        "SELECT coalesce(jsonb_agg(to_jsonb(row) ORDER BY to_jsonb(row)), '[]') "
+        "FROM {table} AS row"
+    )
+    tables = ("orders", "work_items", "idempotency_results")
+    for table in tables:
+        command = ("psql", "-At", "-c", compare_sql.format(table=table))
+        before = docker("exec", "-u", "postgres", source, *command)
+        after = docker("exec", "-u", "postgres", name, *command)
+        assert before == after and json.loads(after)
+    sequence = ("psql", "-At", "-c", "SELECT last_value,is_called FROM order_number_seq")
+    assert (docker("exec", "-u", "postgres", source, *sequence)
+            == docker("exec", "-u", "postgres", name, *sequence))
+    assert docker("exec", "-u", "postgres", name, "psql", "-At", "-c",
+                  "SELECT count(*) FROM pg_roles WHERE rolname='orders_user'") == "0"
+    assert docker("inspect", name, "--format", "{{.HostConfig.NetworkMode}}") == "none"
+    return {"tables_matched": list(tables), "sequence_matched": True,
+            "restored_network": "none", "application_role_restored": False,
+            "restore_type": "logical_snapshot"}
 
 def prove_private_edge(path, *, docker, fill, profile, runtime, network, edge_volume, edge_container,
                        owned, label_args, read_report):
@@ -314,6 +387,18 @@ def prove_private_edge(path, *, docker, fill, profile, runtime, network, edge_vo
         finally:
             no_token.close()
 
+        if CAPABILITY_REPORT:
+            wrong_hostname_tls = ssl.create_default_context(cafile=ca)
+            wrong_hostname_tls.load_cert_chain(client, client_key)
+            rejected = http.client.HTTPSConnection(
+                "127.0.0.1", edge_port, timeout=3, context=wrong_hostname_tls,
+            )
+            try:
+                with pytest.raises(ssl.SSLCertVerificationError):
+                    rejected.request("GET", "/healthz")
+                    rejected.getresponse()
+            finally:
+                rejected.close()
         report.write_text(json.dumps(read_report() | {"profile_digest": "f" * 64}))
         assert execution.measure(obligations[1], {}) == (False, {
             "probe": VM_READINESS, "environment_id": profile.profile_id,
