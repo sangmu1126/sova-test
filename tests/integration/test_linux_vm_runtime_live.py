@@ -1,25 +1,37 @@
 """Opt-in, isolated native Linux Engine qualification for the order canary."""
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import http.client
 import json
+from pathlib import Path
 import os
 import secrets
 import socket
+import ssl
 import subprocess
 import sys
 import time
 from uuid import uuid4
 
+from contract_world import build_world
 import pytest
 
 from sova.adapters.linux_vm_runtime import BACKEND, LinuxVmOciRuntime
 from sova.adapters.registration.registry_codec import encode
+from sova.application.service_contracts import example_service_contract
 from sova.domain.capability_catalog import EnvironmentProfile
+from sova.domain.environments import VM_READINESS
+from sova.domain.plan_compiler import compile_revision
+from sova.domain.plan_lowering import lower_plan
+from sova.domain.service_contracts import ServiceContract
 from sova.qualification.order_schema import SCHEMA
+from sova.service.directional_catalog import catalog_v2, source_identity
+from sova.service.worker import AdapterCatalog, Execution
 
 SOCKET = os.environ.get("SOVA_TEST_LINUX_OCI_SOCKET")
 IMAGE = os.environ.get("SOVA_TEST_LINUX_OCI_IMAGE")
+EDGE = os.environ.get("SOVA_TEST_LINUX_EDGE_IMAGE")
 pytestmark = pytest.mark.skipif(not SOCKET or not IMAGE, reason="Opt-in local Linux runtime and order image required")
 
 
@@ -97,7 +109,7 @@ for name,value in json.load(sys.stdin).items():
         architecture = {"aarch64": "arm64", "x86_64": "amd64"}[info["Architecture"]]
         profile = EnvironmentProfile(
             env_id, 1, "on_prem", BACKEND, "postgresql", "customer-owned", "app-private-bridge",
-            architecture, (("docker", info["ServerVersion"]),),
+            architecture, (("docker", info["ServerVersion"]), ("oci-image", IMAGE)),
         )
         document = {
             "version": 1, **dict(zip(("tenant_id", "application_id", "environment_id"), (tenant, app_id, env_id))),
@@ -168,6 +180,14 @@ for name,value in json.load(sys.stdin).items():
         assert request("GET", "/orders?customer=demo&idempotency_key=order-key") == order
         assert docker("exec", "-u", "postgres", db, "psql", "-At", "-c", "SELECT count(*) FROM orders") == "1"
 
+        if EDGE:
+            edge_volume, edge_container = run_id + "-edgecfg", run_id + "-edge"
+            docker("volume", "create", *label_args, edge_volume)
+            owned.append(("volume", edge_volume))
+            prove_private_edge(tmp_path, docker=docker, fill=fill, profile=profile, runtime=runtime,
+                               network=network, edge_volume=edge_volume, edge_container=edge_container,
+                               owned=owned, label_args=label_args,
+                               read_report=lambda: cli("onprem-vm-inspect", {0}))
         docker("container", "stop", runtime.name)
         assert cli("onprem-vm-inspect", {1})["container_state"] == "exited"
     finally:
@@ -182,3 +202,106 @@ for name,value in json.load(sys.stdin).items():
         assert not any(remaining.values())
         assert not docker("volume", "ls", "--filter", f"label=io.sova.environment_id={env_id}",
                           "--format", "{{.Name}}")
+
+def prove_private_edge(path, *, docker, fill, profile, runtime, network, edge_volume, edge_container,
+                       owned, label_args, read_report):
+    """Real HAProxy mTLS plus worker catalog and compiled obligation; no production credentials."""
+    def openssl(*args):
+        subprocess.run(["openssl", *args], check=True, capture_output=True, timeout=10)
+
+    ca, ca_key = path / "edge-ca.pem", path / "edge-ca.key"
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-subj", "/CN=ephemeral-edge-ca", "-addext", "basicConstraints=critical,CA:TRUE",
+            "-keyout", str(ca_key), "-out", str(ca))
+
+    def leaf(name, extensions):
+        cert, key, csr, ext = (path / (name + suffix) for suffix in (".pem", ".key", ".csr", ".ext"))
+        ext.write_text(extensions)
+        openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=" + name,
+                "-keyout", str(key), "-out", str(csr))
+        openssl("x509", "-req", "-days", "1", "-in", str(csr), "-CA", str(ca),
+                "-CAkey", str(ca_key), "-set_serial", "1" if name == "localhost" else "2",
+                "-extfile", str(ext), "-out", str(cert))
+        key.chmod(0o600)
+        return cert, key
+
+    server, server_key = leaf("localhost", "extendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost\n")
+    client, client_key = leaf("sova-worker", "extendedKeyUsage=clientAuth\n")
+    config = (Path(__file__).parents[2] / "infra/linux-vm/haproxy.cfg").read_text()
+    # Inside the test container the proxy listens on the bridge, and Docker
+    # publishes the test listener only on the host loopback.
+    config = config.replace("127.0.0.1:8443", "0.0.0.0:8443").replace(
+        "127.0.0.1:8080", runtime.name + ":8080"
+    )
+    fill(edge_volume, {"haproxy.cfg": config, "server.pem": server.read_text() + server_key.read_text(),
+                       "client-ca.pem": ca.read_text()}, 10001)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        edge_port = listener.getsockname()[1]
+    docker("run", "-d", "--pull", "never", "--name", edge_container, "--network", network,
+           "--user", "10001:10001", "--read-only", "--cap-drop", "ALL",
+           "--security-opt", "no-new-privileges", *label_args,
+           "--mount", f"type=volume,src={edge_volume},dst=/run/sova-edge,readonly",
+           "--publish", f"127.0.0.1:{edge_port}:8443", EDGE,
+           "haproxy", "-db", "-f", "/run/sova-edge/haproxy.cfg")
+    owned.append(("container", edge_container))
+
+    report = path / "vm-observation.json"
+    report.touch(mode=0o600)
+    readiness = {"observation_file": str(report), "url": f"https://localhost:{edge_port}/healthz",
+                 "ca_file": str(ca), "client_cert_file": str(client), "client_key_file": str(client_key)}
+    tenant, app = runtime.scope["tenant_id"], runtime.scope["application_id"]
+    contract = example_service_contract().document
+    contract["metadata"].update(tenant_id=tenant, id=app)
+    contract = ServiceContract.from_document(contract)
+    now = datetime.now(UTC)
+    world = build_world(now, contract=contract)
+    code = source_identity()["digest"]
+    manifest = replace(world["manifest"], adapter_digest=code)
+    qualification = replace(world["qualification"], manifest_digest=manifest.fingerprint,
+                            target_profile_digest=profile.fingerprint)
+    for item in (contract, world["snapshot"], qualification):
+        world["sign"](item)
+    revision, compilation = compile_revision(
+        contract, world["snapshot"], requested_nodes=("api-a", "api-b", "database"),
+        expected_tenant=tenant, source=world["source"], target=profile, manifest=manifest,
+        qualification=qualification, rows=1, authenticate=world["auth"], clock=lambda: now,
+    )
+    assert compilation["status"] == "COMPILED", compilation["blockers"]
+    lowered = lower_plan(revision, created_by="local-planner", verifiers={
+        o["kind"]: "local-worker" for o in compilation["plan"]["obligations"]
+    })
+    assert lowered.origin_plan_digest == revision.digest
+    obligations = [o for o in compilation["plan"]["obligations"] if o["kind"] == VM_READINESS]
+    assert len(obligations) == 2
+    configured = {"version": 2, "implementation_digest": code, "applications": [{
+        "tenant_id": tenant, "application_id": app, "adapter_id": manifest.adapter_id,
+        "environment_pair": compilation["plan"]["environments"], "target_runtime": readiness,
+    }]}
+    base = AdapterCatalog({manifest.adapter_id: lambda *a: Execution(object(), lambda *_: (False, {}))})
+    catalog, close = catalog_v2(configured, catalog_builder=lambda _: (base, lambda: None))
+    try:
+        execution = catalog.build(tenant, app, manifest.adapter_id, revision)
+        report.write_text(json.dumps(read_report()))
+        assert all(execution.measure(o, {})[0] for o in obligations)
+
+        no_token = http.client.HTTPSConnection("localhost", edge_port, timeout=3,
+                                              context=ssl.create_default_context(cafile=ca))
+        try:
+            with pytest.raises((ssl.SSLError, http.client.RemoteDisconnected, ConnectionResetError)):
+                no_token.request("GET", "/healthz")
+                no_token.getresponse()
+        finally:
+            no_token.close()
+
+        report.write_text(json.dumps(read_report() | {"profile_digest": "f" * 64}))
+        assert execution.measure(obligations[1], {}) == (False, {
+            "probe": VM_READINESS, "environment_id": profile.profile_id,
+            "reason": "vm_observation_missing_invalid_or_stale",
+        })
+        report.write_text(json.dumps(read_report()))
+        docker("container", "stop", edge_container)
+        passed, evidence = execution.measure(obligations[1], {})
+        assert not passed and evidence["reason"] == "private_edge_unavailable_or_mismatched"
+    finally:
+        close()
