@@ -81,6 +81,8 @@ class SignedObligationEvidence:
                 obligation_id=obligation.obligation_id,
                 issuer_id=issuer,
             )
+            if envelope.issuer_id != issuer:
+                return ()
             record = self.verifier.verify(
                 envelope, expected_record=envelope.evidence, now=self.clock()
             )
@@ -91,10 +93,11 @@ class SignedObligationEvidence:
 
 
 class HandoffCoordinator:
-    def __init__(self, *, store, evidence, changes, clock):
+    def __init__(self, *, store, evidence, changes, clock, protection=None):
         if not all(callable(f) for f in (evidence, changes, clock)):
             raise ContractError("Evidence source, change impact source, and clock required")
         self.store, self.evidence, self.changes, self.clock = store, evidence, changes, clock
+        self.protection = protection
 
     @staticmethod
     def _check(revision, plan):
@@ -306,6 +309,11 @@ class HandoffCoordinator:
         missing = sorted(required - self.satisfied(plan, required, impact))
         if missing:
             raise ContractError("Current prerequisite evidence required: " + ",".join(missing))
+        if self.protection is not None:
+            self.protection(doc)
+            self.store.require_no_hold(plan.application_id)
+        elif "protection_policy_digest" in doc["inputs"]:
+            raise ContractError("Independent protection evidence issuer is not configured")
 
     def advance_from_ledger(self, revision, plan, *, effect, actor_id):
         """Advance the next step from its effect-ledger record (None for platform steps)."""

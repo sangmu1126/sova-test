@@ -63,7 +63,8 @@ def _settings(config):
     return Settings(registry_verifier_version=config.registry_verifier_version,
                     evidence_verifier=config.evidence_verifier,
                     evidence_issuer=config.evidence_issuer,
-                    witness_for=config.witness_for())
+                    witness_for=config.witness_for(),
+                    protection_evidence_issuer=config.protection_evidence_issuer)
 
 
 def schema_ready(connect):

@@ -11,11 +11,17 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from contract_world import build_world
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from handoff_support import COLLECTOR
 import psycopg
 import pytest
+from sova_security.domain.protection_parity import (
+    Availability, ProtectionEndpoint, ProtectionPolicy, ProtectionRequirement,
+)
+from sova_security.domain.protection_profiles import production_protection_profile
 from witness_support import MemoryAuthorityWitness
 
+from sova.adapters.ed25519_evidence import Ed25519EvidenceSigner
 from sova.adapters.postgres_change_feed import PostgresChangeFeed
 from sova.adapters.postgres_compiled_plans import PostgresCompiledPlans
 from sova.adapters.postgres_plans import PostgresLifecycleRepository
@@ -23,8 +29,10 @@ from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
 from sova.adapters.registration import registry_codec as codecs
 from sova.application.service_contracts import example_service_contract
 from sova.domain.change_impact import ImpactIndex
-from sova.domain.contracts import ContractError
+from sova.domain.contracts import ContractError, ResourceScope
+from sova.domain.evidence import EvidenceRecord, VerificationResult
 from sova.domain.service_contracts import ServiceContract
+from sova.domain.signed_evidence import VerifierTrust
 from sova.domain.verifier_registry import VerifierTrustChange
 from sova.service.control_plane import ControlPlane, Forbidden, PlanRequest, Principal, Role, \
     Settings
@@ -104,6 +112,79 @@ def test_a_handoff_goes_from_registration_to_admission_through_the_service(servi
                                admitted["unit_digest"])
     assert status["state"] == "SOURCE_ACTIVE" and status["next_operation"] == 0
     assert [h["actor"] for h in status["history"]] == [p[Role.OPERATOR].subject]
+
+
+def test_independent_protection_publication_and_signed_evidence_use_real_database(service):
+    s, people = service, service["people"]
+    register_everything(s)
+    tenant, app = s["tenant"], s["app"]
+    plane = ControlPlane(s["connect"], clock=s["plane"].clock, settings=replace(
+        s["plane"].settings, protection_evidence_issuer="protection-verifier",
+    ))
+    assert plane.compile(people[Role.PLANNER], request_of(s["world"])) == {
+        "status": "NEEDS_EVIDENCE",
+        "blockers": [{"stage": "C4", "code": "DIRECTIONAL_PROTECTION_POLICY_REQUIRED"}],
+    }
+    source, target = (s["world"][side] for side in ("source", "target"))
+    baseline = production_protection_profile()
+    now = plane.clock()
+
+    def endpoint(environment, objective):
+        return ProtectionEndpoint(
+            ResourceScope(tenant, app, environment.profile_id,
+                          f"{environment.profile_id}.{objective.objective_id}"),
+            str(environment.provider), "access-policy", Availability.AVAILABLE,
+            Availability.AVAILABLE, "a" * 64, "b" * 64, environment.fingerprint,
+            objective.accepted_verifiers[0],
+        )
+
+    policy = ProtectionPolicy(
+        tenant, app, 1,
+        tuple(ProtectionRequirement(o.objective_id, o.family, o.objective_id,
+                                    endpoint(source, o), endpoint(target, o))
+              for o in baseline.objectives),
+        now - timedelta(seconds=3), now + timedelta(minutes=5), baseline.fingerprint,
+    )
+    with pytest.raises(Forbidden):
+        plane.publish_protection_policy(people[Role.OPERATOR], app, policy.document,
+                                        expected_revision=0)
+    actor = people[Role.PROTECTION_PUBLISHER]
+    saved = plane.publish_protection_policy(actor, app, policy.document, expected_revision=0)
+    assert saved == {"revision": 1, "digest": policy.fingerprint}
+    signer = Ed25519EvidenceSigner(Ed25519PrivateKey.generate(), issuer_id="protection-verifier",
+                                   key_id="first")
+    rows = [(row.obligation(side), getattr(row, side))
+            for row in policy.requirements for side in ("source", "target")]
+    trust = VerifierTrust(signer.issuer_id, signer.key_id, signer.public_key_hex,
+                          tuple(item.scope for item, _ in rows),
+                          tuple(sorted({item.verifier_version for item, _ in rows})),
+                          now - timedelta(minutes=1), now + timedelta(minutes=5))
+    PostgresVerifierRegistry(s["connect"], tenant_id=tenant, application_id=app).publish(
+        VerifierTrustChange(tenant, app, 1, trust, "security-requester", "security-approver",
+                            "Independent protection verifier", now, now + timedelta(minutes=1)))
+    frozen = {"tenant_id": tenant, "service_id": app,
+              "environments": {"source": source.profile_id, "target": target.profile_id},
+              "inputs": {"protection_policy_digest": policy.fingerprint,
+                         "source_profile_digest": source.fingerprint,
+                         "target_profile_digest": target.fingerprint}}
+    for index, (item, bound_endpoint) in enumerate(rows, 1):
+        observation = EvidenceRecord(
+            f"observation-{index}", item.obligation_id, item.scope,
+            bound_endpoint.revisions(policy.fingerprint), item.verifier_version,
+            now, now + timedelta(minutes=2), VerificationResult.PASS, "observation", "c" * 64,
+        )
+        if index == len(rows):
+            coordinator, _ = plane._coordinator(tenant, app)
+            with pytest.raises(ContractError, match="Current protection evidence required"):
+                coordinator.protection(frozen)
+        envelope = signer.sign(observation, issued_at=now)
+        plane.attest(people[Role.ATTESTOR], envelope.document)
+    restarted, _ = plane._coordinator(tenant, app)
+    restarted.protection(frozen)
+    plane.publish_protection_policy(actor, app, replace(policy, revision=2).document,
+                                    expected_revision=1)
+    with pytest.raises(ContractError, match="differs from approval"):
+        restarted.protection(frozen)
 
 
 def test_each_operation_needs_its_role(service):

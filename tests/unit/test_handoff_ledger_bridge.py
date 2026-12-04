@@ -192,6 +192,24 @@ def test_dispatch_rechecks_expired_previous_prerequisite(setup, step):
         coordinator.require_current_dispatch(revision, plan, command)
 
 
+@pytest.mark.parametrize("step", ["pause_admission", "activate_target", "commit_route"])
+def test_dispatch_honors_independent_protection_failure(setup, step):
+    coordinator, revision, plan = (setup[key] for key in ("coordinator", "revision", "plan"))
+    for op in setup["ops"]:
+        if op["kind"] == step:
+            break
+        advance(setup, None if op["adapter"] is None else ledger(setup, op, EffectStatus.APPLIED))
+    command = coordinator.next_command(revision, plan, operation_id="exec-1", epoch=1)
+
+    def reject(document):
+        assert document == json.loads(revision.canonical)
+        raise ContractError("Independent protection evidence expired")
+
+    coordinator.protection = reject
+    with pytest.raises(ContractError, match="Independent protection evidence expired"):
+        coordinator.require_current_dispatch(revision, plan, command)
+
+
 def test_dispatch_rejects_hold_added_after_the_command_was_issued(setup):
     coordinator, revision, plan = (setup[key] for key in ("coordinator", "revision", "plan"))
     command = coordinator.next_command(revision, plan, operation_id="exec-1", epoch=1)

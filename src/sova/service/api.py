@@ -164,6 +164,13 @@ def create_app(plane, authenticate, *, ready=lambda: True, operational_reads=Non
     def attest(body: dict = Body(...), who=Depends(principal)):
         return plane.attest(who, body)
 
+    @app.put("/v1/tenants/{tenant}/applications/{application}/protection-policy")
+    def publish_protection(application: str, body: dict = Body(...), who=Depends(principal)):
+        if set(body) != {"document", "expected_revision"}:
+            raise ContractError("Body is {document, expected_revision}")
+        return plane.publish_protection_policy(who, application, body["document"],
+                                               expected_revision=body["expected_revision"])
+
     @app.post("/v1/tenants/{tenant}/plans", status_code=201)
     def compile_plan(body: dict = Body(...), who=Depends(principal)):
         result = plane.compile(who, PlanRequest.from_document(body))

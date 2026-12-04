@@ -20,6 +20,9 @@ from datetime import timedelta
 from enum import StrEnum
 import json
 
+from sova_security.adapters.protection_codec import decode_protection_policy
+from sova_security.domain.protection_profiles import production_protection_profile
+
 from sova.adapters.ed25519_evidence import Ed25519EvidenceVerifier
 from sova.adapters.postgres_change_feed import PostgresChangeFeed
 from sova.adapters.postgres_compiled_plans import PostgresCompiledPlans
@@ -28,6 +31,7 @@ from sova.adapters.postgres_handoff_authority import PostgresHandoffAuthority
 from sova.adapters.postgres_handoff_claims import PostgresHandoffClaims
 from sova.adapters.postgres_operations import PostgresOperationRepository
 from sova.adapters.postgres_plans import PostgresLifecycleRepository
+from sova.adapters.postgres_protection_parity import PostgresProtectionParity
 from sova.adapters.postgres_registrations import PostgresRegistrations
 from sova.adapters.postgres_signed_evidence import PostgresSignedEvidence
 from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
@@ -36,6 +40,7 @@ from sova.adapters.signed_evidence_codec import decode_envelope
 from sova.application.change_monitor import ChangeImpactSource
 from sova.application.handoff_admission import HandoffAdmission
 from sova.application.handoff_coordinator import HandoffCoordinator, SignedObligationEvidence
+from sova.application.migration_protection import MigrationProtection
 from sova.application.registry_authentication import postgres_registry_authenticator
 from sova.application.signed_evidence import SignedEvidenceAuthority
 from sova.domain.contracts import ContractError, identifier, utc
@@ -56,6 +61,7 @@ class Role(StrEnum):
     AUDITOR = "auditor"
     TRUST_REQUESTER = "trust_requester"
     TRUST_APPROVER = "trust_approver"
+    PROTECTION_PUBLISHER = "protection_publisher"
 
 
 class Forbidden(ContractError):
@@ -141,6 +147,13 @@ class Settings:
     evidence_issuer: str            # the issuer whose signatures that verifier stands for
     witness_for: object             # tenant_id -> authority witness
     max_approval: timedelta = timedelta(hours=4)
+    protection_evidence_issuer: str | None = None
+
+    def __post_init__(self):
+        if self.protection_evidence_issuer is not None:
+            identifier(self.protection_evidence_issuer, "protection evidence issuer")
+            if self.protection_evidence_issuer == self.evidence_issuer:
+                raise ContractError("Protection issuer must be independent of the worker issuer")
 
 
 class ControlPlane:
@@ -181,13 +194,21 @@ class ControlPlane:
                                             application_id=application_id)
         store = PostgresHandoffAuthority(connect, tenant_id=tenant,
                                          witness=self.settings.witness_for(tenant))
+        signed = PostgresSignedEvidence(connect, tenant_id=tenant)
         evidence = SignedObligationEvidence(
-            current_envelope=PostgresSignedEvidence(connect, tenant_id=tenant).current_envelope,
+            current_envelope=signed.current_envelope,
             resolve_trust=registry.resolve,
             issuers={self.settings.evidence_verifier: self.settings.evidence_issuer},
             clock=self.clock)
+        protection = None
+        if self.settings.protection_evidence_issuer is not None:
+            protection = MigrationProtection(
+                latest_policy=PostgresProtectionParity(connect, tenant_id=tenant).latest_policy,
+                current_envelope=signed.current_envelope,
+                resolve_trust=registry.resolve, issuer=self.settings.protection_evidence_issuer,
+                clock=self.clock)
         return HandoffCoordinator(store=store, evidence=evidence,
-                                  changes=changes, clock=self.clock), store
+                                  changes=changes, clock=self.clock, protection=protection), store
 
     # -- registry ------------------------------------------------------------------
     def identity(self, principal):
@@ -236,6 +257,36 @@ class ControlPlane:
     def registration(self, principal, kind, subject_id):
         tenant = self._require(principal, *Role)
         return self._registrations(tenant).current(kind, subject_id)
+
+    def publish_protection_policy(self, principal, application, document, *, expected_revision):
+        tenant = self._require(principal, Role.PROTECTION_PUBLISHER)
+        policy = decode_protection_policy(document)
+        if (policy.tenant_id, policy.application_id) != (tenant, application):
+            raise Forbidden("Protection policy belongs to another application or tenant")
+        registrations = self._registrations(tenant)
+        if registrations.current("service_contract", application) is None:
+            raise NotFound("Register this application before publishing a protection policy")
+        production_protection_profile().require_policy(policy)
+        environments = {}
+        directions = set()
+        for requirement in policy.requirements:
+            directions.add((requirement.source.scope.environment_id,
+                            requirement.target.scope.environment_id))
+            for endpoint in (requirement.source, requirement.target):
+                environment = endpoint.scope.environment_id
+                if environment not in environments:
+                    environments[environment] = registrations.current("environment_profile", environment)
+                registered = environments[environment]
+                if registered is None or (registered.value.fingerprint, str(registered.value.provider)) != (
+                    endpoint.environment_digest, endpoint.provider
+                ):
+                    raise ContractError("Protection policy must name a current registered environment")
+        if len(directions) != 1:
+            raise ContractError("Protection policy must cover one migration direction")
+        saved = PostgresProtectionParity(self.connect, tenant_id=tenant).publish_policy(
+            policy, actor=principal.subject, expected_revision=expected_revision,
+        )
+        return {"revision": saved.revision, "digest": saved.fingerprint}
 
     def _trust_requests(self, tenant, application):
         from sova.adapters.postgres_trust_requests import PostgresTrustRequests
@@ -306,6 +357,8 @@ class ControlPlane:
             manifest=current("capability_manifest", request.manifest),
             qualification=current("strategy_qualification", request.qualification),
             rows=request.rows, authenticate=authenticate, clock=self.clock)
+        subjects = (current("service_contract", request.service_id),
+                    current("dependency_snapshot", request.snapshot_id))
         if forward:
             original, digest = self._request(tenant, request.service_id, forward.forward_plan_id)
             if isinstance(original, FailbackPlanRequest):
@@ -313,14 +366,23 @@ class ControlPlane:
             revision = PostgresCompiledPlans(self.connect, tenant_id=tenant).load(digest)
             _, store = self._coordinator(tenant, request.service_id)
             unit = json.loads(revision.canonical)["unit"]["unit_digest"]
-            return compile_failback(
+            candidate = compile_failback(
                 revision, store.current(request.service_id, unit),
-                current("service_contract", request.service_id),
-                current("dependency_snapshot", request.snapshot_id), **inputs)
-        return compile_revision(
-            current("service_contract", request.service_id),
-            current("dependency_snapshot", request.snapshot_id),
-            **inputs)
+                *subjects, **inputs)
+        else:
+            candidate = compile_revision(*subjects, **inputs)
+        revision, report = candidate
+        if revision is None:
+            return candidate
+        pinned = "protection_policy_digest" in report["inputs"]
+        configured = self.settings.protection_evidence_issuer is not None
+        if pinned != configured:
+            code = ("INDEPENDENT_PROTECTION_ISSUER_REQUIRED" if pinned
+                    else "DIRECTIONAL_PROTECTION_POLICY_REQUIRED")
+            return None, report | {"status": "NEEDS_EVIDENCE", "plan": None,
+                                   "plan_digest": None, "approval_available": False,
+                                   "blockers": [{"stage": "C4", "code": code}]}
+        return candidate
 
     def compile(self, principal, request):
         tenant = self._require(principal, Role.PLANNER)

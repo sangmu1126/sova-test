@@ -456,6 +456,14 @@ def compile_revision(
         "source_profile_digest": source.fingerprint,
         "target_profile_digest": target.fingerprint,
     }
+    if "protection_policies" in spec["security"]:
+        policy = next((entry["policy_sha256"] for entry in spec["security"]["protection_policies"]
+                       if (entry["source_environment"], entry["target_environment"])
+                       == (source.profile_id, target.profile_id)), None)
+        if policy is None:
+            blockers.append(_blocker("C4", "DIRECTIONAL_PROTECTION_POLICY_REQUIRED"))
+        else:
+            inputs["protection_policy_digest"] = policy
     if unsupported:
         status = "UNSUPPORTED"
     elif remediation:

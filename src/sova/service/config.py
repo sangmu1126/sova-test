@@ -9,6 +9,7 @@ file (a mounted Kubernetes Secret) that holds a DSN, a key or credentials.
     SOVA_OIDC_ISSUER, SOVA_OIDC_AUDIENCE, SOVA_OIDC_JWKS_URL
     SOVA_TENANT_CLAIM, SOVA_ROLES_CLAIM, SOVA_ROLE_PREFIX   (defaults below)
     SOVA_REGISTRY_VERIFIER_VERSION, SOVA_EVIDENCE_VERIFIER, SOVA_EVIDENCE_ISSUER
+    SOVA_PROTECTION_EVIDENCE_ISSUER  independent issuer; requires a policy at dispatch
     SOVA_WITNESS                   file:<path> | s3://<bucket> | ssh-file:<config path>
     SOVA_WITNESS_S3_FILE           endpoint, region and credentials for s3://
     SOVA_TENANTS                   comma-separated tenants a worker serves
@@ -25,7 +26,7 @@ test issuer (``http://127.0.0.1...``), the one exception the authenticator
 itself makes.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 import json
 import os
@@ -75,6 +76,7 @@ class LedgerConfig:
     evidence_issuer: str
     witness: str
     witness_s3: dict
+    protection_evidence_issuer: str | None = field(default=None, kw_only=True)
 
     @classmethod
     def from_env(cls, env=os.environ):
@@ -86,7 +88,8 @@ class LedgerConfig:
             evidence_issuer=_required("SOVA_EVIDENCE_ISSUER", env),
             witness=witness,
             witness_s3=(json.loads(_secret("SOVA_WITNESS_S3_FILE", env))
-                        if witness.startswith("s3://") else {}))
+                        if witness.startswith("s3://") else {}),
+            protection_evidence_issuer=env.get("SOVA_PROTECTION_EVIDENCE_ISSUER"))
 
     def witness_for(self):
         """tenant -> the authority witness every process of this deployment shares."""

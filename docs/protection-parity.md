@@ -41,6 +41,15 @@ IAM과 Kubernetes RBAC를 같은 설정으로 취급하지 않는다. 공통 보
 
 정책과 판정 이력은 `postgres_protection_parity_v1.sql`로 저장한다. 정책 revision은 불변이며, 판정은 계획·정책·근거 digest에 연결된다. 오래된 PASS 보고서는 이력이며 새 실행 허가가 아니다.
 
+### 이전 워커의 보호 확인 활성화
+
+1. 서비스 계약과 출발지·목적지 환경 프로필을 등록한다. `protection_publisher` 권한을 가진 담당자가 `PUT /v1/tenants/{tenant}/applications/{application}/protection-policy`에 `{document, expected_revision}`으로 보호 정책을 발행한다. 발행 API는 현재 환경 프로필 식별자·해시·공급자와 최소 보호 프로필을 확인한다.
+2. 계약의 `spec.security.protection_policies`에 `{source_environment, target_environment, policy_sha256}`을 방향별로 추가하고, 변경된 계약과 방향별 적격성을 다시 검증한다. 정책은 앱의 현재 revision 하나를 사용하므로 역방향 실행은 별도 승인과 당시의 활성 정책 발행이 필요하다.
+3. API와 이전 워커에 같은 `SOVA_PROTECTION_EVIDENCE_ISSUER`를 설정한다. 독립 발행자의 공개키를 앱·시험 자원·검증기 버전 범위로 승인하고, 실제 검사기가 서명한 증거를 인증된 `/attestations` 경로로 수신한다. 워커의 업무 단계 증거 발행자를 같은 신원으로 사용할 수 없다.
+4. 계획의 정책과 배포 설정 중 하나만 있으면 계획 컴파일과 실행 접수에서 거부된다. 둘 다 갖춘 계획은 승인 뒤에도 쓰기 정지·목적지 쓰기 활성화·경로 전환 직전에 동일 정책과 최신 서명 증거를 재검사한다. 두 설정이 모두 없는 기존 배포는 기존 실행 계약을 따른다.
+
+독립 검증 키의 물리적 분리, 실환경 검사기 배포, 자원별 관측 운영은 별도 인수한다. [검증 기록](development/gateway-and-failover-2026-12-05.md)
+
 ## 발행자 신뢰
 
 Ed25519 공개키 등록·폐기 이력을 PostgreSQL에 추가 전용으로 저장한다. tenant/app 범위·허용 자원·verifier 버전·신뢰 기한을 매번 확인한다. 같은 key ID의 키 교체와 폐기한 key ID의 재활성화를 막는다. 새 키는 새 ID로 등록한다.

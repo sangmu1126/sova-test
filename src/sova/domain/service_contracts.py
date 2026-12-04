@@ -10,7 +10,7 @@ from enum import StrEnum
 import hashlib
 
 from sova.domain.json_documents import json_document
-from sova.domain.contracts import ContractError, canonical_json, identifier
+from sova.domain.contracts import ContractError, canonical_json, digest, identifier
 
 
 MAX_CONTRACT_BYTES = 65536
@@ -93,6 +93,20 @@ def _json_numbers(value):
     elif type(value) is list:
         for item in value:
             _json_numbers(item)
+
+
+def _protection_policies(policies):
+    if type(policies) is not list or not 1 <= len(policies) <= 64:
+        raise ContractError("Bounded directional protection policy list required")
+    directions = set()
+    for policy in policies:
+        _object(policy, ("source_environment", "target_environment", "policy_sha256"))
+        source = _text(policy["source_environment"])
+        target = _text(policy["target_environment"])
+        digest(policy["policy_sha256"])
+        if source == target or (source, target) in directions:
+            raise ContractError("Unique directional protection policy required")
+        directions.add((source, target))
 
 
 def _validate(data):
@@ -187,8 +201,11 @@ def _validate(data):
         _integer(availability[key])
     _text(availability["latency_budget_ref"])
     _text(availability["read_consistency_during_handoff"])
-    _object(spec["security"], ("required_controls",))
-    _texts(spec["security"]["required_controls"])
+    security = spec["security"]
+    _object(security, ("required_controls",), ("protection_policies",))
+    _texts(security["required_controls"])
+    if "protection_policies" in security:
+        _protection_policies(security["protection_policies"])
     _object(spec["residency"], ("business_data", "backups", "audit", "ai_inputs"))
     for key, value in spec["residency"].items():
         _texts(value, minimum=0 if key == "ai_inputs" else 1)
