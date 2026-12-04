@@ -106,12 +106,19 @@ class PostgresOfflineCopyAdapter:
     def _can_write(self, which, roles=None):
         roles = roles or self.writer_roles
         with self.connect(self._db(which)) as conn:
-            return {
-                f"{role}:{table}": any(conn.execute(
-                    "SELECT has_table_privilege(%s, %s, %s)",
-                    (role, table, privilege)).fetchone()[0] for privilege in _WRITE)
-                for role in roles for table, _ in self.tables
-            }
+            return self._table_write_access(conn, roles)
+
+    def _table_write_access(self, conn, roles):
+        # One statement for all roles and protected tables. PostgreSQL's
+        # table privilege probe does not include column-level grants.
+        return {f"{role}:{table}": allowed for role, table, allowed in conn.execute(
+            """SELECT role, name,
+                      has_table_privilege(role::name, relation, %s)
+                      OR has_any_column_privilege(role::name, relation, 'INSERT, UPDATE')
+               FROM unnest(%s::text[]) AS roles(role)
+               CROSS JOIN unnest(%s::text[]) AS tables(name)
+               CROSS JOIN LATERAL (SELECT to_regclass(name)::oid AS relation) AS resolved""",
+            (", ".join(_WRITE), list(roles), [t for t, _ in self.tables]))}
 
     def _can_connect(self, which, roles=None):
         roles = roles or self.writer_roles
@@ -125,12 +132,6 @@ class PostgresOfflineCopyAdapter:
             return conn.execute(
                 "SELECT count(*) FROM pg_stat_activity WHERE usename = ANY(%s) "
                 "AND datname=%s", (list(self.writer_roles), self._db(which))).fetchone()[0]
-
-    def _prepared(self, which):
-        with self.connect(self._db(which)) as conn:
-            return [gid for (gid,) in conn.execute(
-                "SELECT gid FROM pg_prepared_xacts WHERE database=%s ORDER BY gid",
-                (self._db(which),))]
 
     def _digests(self, which):
         out = {}
@@ -194,7 +195,7 @@ class PostgresOfflineCopyAdapter:
         same_columns = source_cols == target_cols
         missing_extensions = sorted(set(source_ext) - set(target_ext))
         return (present and same_columns and not missing_extensions
-                and not any(writable.values()) and not any(connect.values())), {
+                and all(value is False for value in writable.values()) and not any(connect.values())), {
             "tables_present": present, "same_columns": same_columns,
             "missing_extensions": missing_extensions, "target_writable": writable,
             "target_connectable": connect}
@@ -219,13 +220,36 @@ class PostgresOfflineCopyAdapter:
             time.sleep(0.05)
 
     def _check_fence_source_writes(self):
-        writable = self._can_write("source")
-        sessions = self._sessions("source")
-        # A prepared transaction survives its session and can still commit.
-        prepared = self._prepared("source")
-        return not any(writable.values()) and sessions == 0 and not prepared, {
-            "source_writable": writable, "source_sessions": sessions,
+        with self.connect(self.source_db) as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            writable = self._table_write_access(conn, self.writer_roles)
+            connectable, sequences, sessions, prepared = conn.execute(
+                """SELECT ARRAY(
+                       SELECT role FROM unnest(%s::text[]) AS roles(role)
+                       WHERE has_database_privilege(role::name, current_database(), 'CONNECT')
+                   ), EXISTS (
+                       SELECT 1 FROM unnest(%s::text[]) AS roles(role)
+                       CROSS JOIN pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                       WHERE n.nspname = 'public' AND c.relkind = 'S'
+                         AND has_sequence_privilege(role::name, c.oid, 'USAGE, UPDATE')
+                   ), (
+                       SELECT count(*) FROM pg_stat_activity
+                       WHERE usename = ANY(%s) AND datname = current_database()
+                   ), ARRAY(
+                       SELECT gid FROM pg_prepared_xacts WHERE database = current_database() ORDER BY gid
+                   )""",
+                (list(self.writer_roles), list(self.writer_roles), list(self.writer_roles)),
+            ).fetchone()
+        return (all(value is False for value in writable.values())
+                and not (connectable or sequences or sessions or prepared)), {
+            "source_writable": writable, "source_connectable_writers": connectable,
+            "source_sequence_writes": sequences, "source_sessions": sessions,
             "prepared_transactions": prepared}
+
+    def _require_source_fenced(self):
+        fenced, _ = self._check_fence_source_writes()
+        if not fenced:
+            raise ContractError("Source write fence could not be confirmed")
 
     def _verify_return_target(self):
         return None  # verification only: the readback is the check
@@ -300,6 +324,7 @@ class PostgresOfflineCopyAdapter:
             "sequences": {"source": sequences[0], "target": sequences[1]}}
 
     def _activate_target(self):
+        self._require_source_fenced()
         self._execute("target", [
             sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
                 sql.Identifier(self.target_db), self._role()),
@@ -311,7 +336,7 @@ class PostgresOfflineCopyAdapter:
 
     def _check_activate_target(self):
         target = self._can_write("target", (self.app_role,))
-        source = self._can_write("source")
+        fenced, source = self._check_fence_source_writes()
         connect = self._can_connect("target", (self.app_role,))[self.app_role]
         # A database grant does not override a cluster role's NOLOGIN. Never
         # change that global role attribute here: it may affect other databases.
@@ -319,11 +344,14 @@ class PostgresOfflineCopyAdapter:
             role = conn.execute("SELECT rolcanlogin FROM pg_roles WHERE rolname=%s",
                                 (self.app_role,)).fetchone()
         login = role is not None and role[0] is True
-        return connect and login and all(target.values()) and not any(source.values()), {
-            "target_writable": target, "source_writable": source,
+        return connect and login and all(target.values()) and fenced, {
+            **source, "target_writable": target,
             "target_connectable": connect, "target_role_login": login}
 
     def _commit_route(self):
+        ready, _ = self._check_activate_target()
+        if not ready:
+            raise ContractError("Single writer could not be confirmed before route change")
         self.route.set(self.target_db)
 
     def _check_commit_route(self):
