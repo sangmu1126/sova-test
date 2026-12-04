@@ -1,4 +1,4 @@
-"""Independent read-only graph/portability CLI. No sibling imports or keys."""
+"""Sova operator CLI for registration, portability and scoped runtime tasks."""
 
 import argparse
 from datetime import datetime, timezone, timedelta
@@ -93,9 +93,28 @@ def main(argv=None):
         "--aws-profile",
         help="Existing operator AWS profile; credentials are never accepted in registration JSON",
     )
+    for command, action in (("onprem-vm-inspect", "Inspect"),
+                            ("onprem-vm-prepare", "Prepare and inspect")):
+        vm = commands.add_parser(
+            command, help=f"{action} one registered app on the VM-local OCI runtime"
+        )
+        vm.add_argument("--registration", required=True, help="Private VM registration JSON")
+        vm.add_argument("--profile", required=True, help="Registered environment profile JSON")
     args = parser.parse_args(argv)
     try:
         now = datetime.now(timezone.utc)
+        if args.command in {"onprem-vm-inspect", "onprem-vm-prepare"}:
+            from sova.adapters.linux_vm_runtime import LinuxVmOciRuntime
+            from sova.adapters.registration.registry_codec import decode
+
+            vm = LinuxVmOciRuntime(
+                json_document(private_text(args.registration)),
+                decode("environment_profile", read_document(args.profile, limit=65536)),
+                clock=lambda: datetime.now(timezone.utc),
+            )
+            result = vm.prepare() if args.command == "onprem-vm-prepare" else vm.inspect()
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result["runtime_healthy"] else 1
         if args.command == "plan-explain":
             from sova.application.plan_explanation import (
                 MAX_PLAN_BYTES,
