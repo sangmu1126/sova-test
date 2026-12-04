@@ -5,6 +5,7 @@ import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import secrets
 from pathlib import Path
 import socket
 import ssl
@@ -226,6 +227,77 @@ def transit(tmp_path):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
+
+
+def test_openbao_kv_rotation_revocation_and_audit(transit):
+    endpoint, tls, _, _, _, audit, admin, _ = transit
+    mount, policy = "trial-kv", "order-app"
+    own_path = mount + "/data/orders"
+    sibling_path = mount + "/data/sibling"
+    previous, replacement, sibling_value = (secrets.token_hex(24) for _ in range(3))
+    assert admin(f"sys/mounts/{mount}", {"type": "kv-v2"})[0] == 204
+    # The newly mounted engine initializes versioned storage asynchronously.
+    deadline = time.monotonic() + 20
+    while admin(f"{mount}/config")[0] != 200:
+        if time.monotonic() >= deadline:
+            pytest.fail("Isolated OpenBao KV did not become ready")
+        time.sleep(0.2)
+    assert admin(
+        f"sys/policies/acl/{policy}",
+        {"policy": f'path "{own_path}" {{ capabilities = ["read"] }}'},
+    )[0] == 204
+
+    def issue():
+        status, result = admin(
+            "auth/token/create", {"policies": [policy], "no_default_policy": True, "ttl": "5m"}
+        )
+        assert status == 200
+        assert 0 < result["auth"]["lease_duration"] <= 300
+        return result["auth"]["client_token"]
+
+    def update(path, version, value):
+        return admin(path, {"options": {"cas": version}, "data": {"value": value}})
+
+    def read(path, token, *, version=None):
+        path = path if version is None else f"{path}?version={version}"
+        return gateway_call(endpoint, tls, path, token=token)
+
+    status, initial_write = update(own_path, 0, previous)
+    assert status == 200, initial_write.get("errors")
+    assert update(sibling_path, 0, sibling_value)[0] == 200
+    assert admin(sibling_path)[0] == 200
+    first = issue()
+    status, response = read(own_path, first)
+    assert status == 200 and response["data"]["metadata"]["version"] == 1
+    assert response["data"]["data"]["value"] == previous
+    assert read(sibling_path, first)[0] == 403
+
+    assert update(own_path, 1, replacement)[0] == 200
+    assert update(own_path, 1, previous)[0] == 400
+    status, response = read(own_path, first)
+    assert status == 200 and response["data"]["metadata"]["version"] == 2
+    assert response["data"]["data"]["value"] == replacement
+    assert read(own_path, first, version=1)[0] == 200
+    destroy = f"{mount}/destroy/orders"
+    assert gateway_call(endpoint, tls, destroy, {"versions": [1]}, token=first, method="PUT")[0] == 403
+    assert admin(destroy, {"versions": [1]}, method="PUT")[0] == 204
+    assert read(own_path, first, version=1)[0] == 404
+    status, metadata = admin(mount + "/metadata/orders")
+    assert status == 200 and metadata["data"]["versions"]["1"]["destroyed"] is True
+    second = issue()
+    assert admin("auth/token/revoke", {"token": first})[0] == 204
+    assert read(own_path, first)[0] == 403
+    status, response = read(own_path, second)
+    assert status == 200 and response["data"]["data"]["value"] == replacement
+
+    raw_audit = audit.read_text()
+    for material in (previous, replacement, sibling_value, first, second):
+        assert material not in raw_audit, "Sensitive material appeared in the audit sink"
+    audit_records = [json.loads(raw) for raw in raw_audit.splitlines()]
+    receipts = [item for item in audit_records if item.get("type") == "response"]
+    assert any(item["request"]["path"] == sibling_path and item.get("error") for item in receipts)
+    assert any(item["request"]["path"] == destroy and not item.get("error") for item in receipts)
+    assert any(item["request"]["path"] == "auth/token/revoke" for item in receipts)
 
 
 class Relay(BaseHTTPRequestHandler):
