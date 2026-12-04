@@ -5,6 +5,7 @@ import http.client
 import json
 from pathlib import Path
 import ssl
+import socket
 import sys
 import time
 
@@ -20,16 +21,23 @@ def main(inputs):
     app, tenant, run = "orders", inputs["tenant"], inputs["run"]
     route_root = Path("/run/sova-route")
     entry_ca = str(route_root / "edge-ca.pem")
+    remote = inputs.get("aws_source")
 
     def request(path, *, site="localhost", method="GET", key=None, data=None):
         if site == "localhost":
             conn = http.client.HTTPSConnection(site, 9443, timeout=4,
                                                context=ssl.create_default_context(cafile=entry_ca))
         elif site == inputs["source_app"]:
-            conn = http.client.HTTPSConnection(
-                site, 8080, timeout=4,
-                context=ssl.create_default_context(cafile=route_root / "source-ca.pem"),
-            )
+            context = ssl.create_default_context(cafile=route_root / "source-ca.pem")
+            hostname = remote["app_name"] if remote is not None else site
+            conn = http.client.HTTPSConnection(hostname, 8080, timeout=4, context=context)
+            if remote is not None:
+                raw = socket.create_connection((site, remote["app_port"]), timeout=5)
+                try:
+                    conn.sock = context.wrap_socket(raw, server_hostname=hostname)
+                except BaseException:
+                    raw.close()
+                    raise
         else:
             conn = http.client.HTTPConnection(site, 8080, timeout=4)
         headers = {"Authorization": "Bearer " + inputs["client_token"],
@@ -41,7 +49,11 @@ def main(inputs):
         try:
             conn.request(method, path, json.dumps(data) if data is not None else None, headers)
             response = conn.getresponse()
-            return response.status, response.getheader("X-Sova-Side"), json.loads(response.read(4096))
+            side = response.getheader("X-Sova-Side")
+            if remote is not None and side in {"source", "target"}:
+                expected = remote["source_digest"] if side == "source" else inputs["target_digest"]
+                assert response.getheader("X-Sova-Deployment") == expected
+            return response.status, side, json.loads(response.read(4096))
         finally:
             conn.close()
 
@@ -70,14 +82,30 @@ def main(inputs):
 
     def connect(db):
         source = db == source_db
+        settings = (
+            {"host": remote["db_name"], "hostaddr": socket.gethostbyname("host.docker.internal"),
+             "port": remote["db_port"]}
+            if source and remote is not None else {"host": "source-orders-db" if source else "orders-db"}
+        )
         return psycopg.connect(
-            host="source-orders-db" if source else "orders-db", dbname=db, user="postgres",
+            **settings, dbname=db, user="postgres",
             password=inputs["source_admin_password"] if source else inputs["admin_password"],
             sslmode="verify-full",
             sslrootcert=str(route_root / ("source-db-ca.pem" if source else "db-ca.pem")),
             connect_timeout=4,
-            options="-c statement_timeout=5000 -c lock_timeout=3000",
+            options="-c statement_timeout=10000 -c lock_timeout=3000",
         )
+
+    def database_identity(db):
+        with connect(db) as conn:
+            identity, enc = conn.execute(
+                "SELECT (SELECT system_identifier FROM pg_control_system()),"
+                " (SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid())"
+            ).fetchone()
+        assert enc is True
+        return identity
+
+    assert database_identity(source_db) != database_identity(target_db)
 
     def handoff(before, after, stale_site, *, epoch, return_path=False):
         adapter = PostgresOfflineCopyAdapter(
@@ -113,7 +141,8 @@ def main(inputs):
         assert request("/orders?customer=demo&idempotency_key=source-only")[0:2] == (200, "target")
         new_order = submit("target-only")
         assert new_order[0:2] == (200, "target") and submit("target-only") == new_order
-        print(json.dumps({"forward_pause_ms": forward_ms, "active_side": "target"}))
+        print(json.dumps({"forward_pause_ms": forward_ms, "active_side": "target",
+                          "independent_database_tls_verified": True}))
         return
 
     assert inputs["action"] == "return" and current == target_db

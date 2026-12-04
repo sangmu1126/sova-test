@@ -33,7 +33,8 @@ from sova.service.worker import AdapterCatalog, Execution
 SOCKET = os.environ.get("SOVA_TEST_LINUX_OCI_SOCKET")
 IMAGE = os.environ.get("SOVA_TEST_LINUX_OCI_IMAGE")
 EDGE = os.environ.get("SOVA_TEST_LINUX_EDGE_IMAGE")
-CUTOVER = os.environ.get("SOVA_TEST_LINUX_CUTOVER") == "1"
+AWS_ARTIFACTS = os.environ.get("SOVA_TEST_AWS_NATIVE_ARTIFACTS")
+CUTOVER = os.environ.get("SOVA_TEST_LINUX_CUTOVER") == "1" or bool(AWS_ARTIFACTS)
 pytestmark = pytest.mark.skipif(
     not CUTOVER and (not SOCKET or not IMAGE),
     reason="Opt-in local Linux runtime and order image required",
@@ -44,13 +45,13 @@ def test_native_vm_prepares_real_order_app_and_keeps_authority_outside_runtime(t
     if CUTOVER and not (SOCKET and IMAGE and EDGE):
         pytest.fail("Cutover requires the local OCI socket plus the order and Edge image IDs")
     run_id = "vm-test-" + uuid4().hex[:10]
-    env_id, tenant, app_id = run_id, "tenant", "orders"
+    env_id, tenant, app_id = run_id, "personal" if AWS_ARTIFACTS else "tenant", "orders"
     db, app_volume, db_volume = (run_id + suffix for suffix in ("-db", "-appcfg", "-dbcfg"))
     db_password, client_token = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
     labels = {"io.sova.tenant_id": tenant, "io.sova.application_id": app_id,
               "io.sova.environment_id": env_id}
     label_args = [word for key, value in labels.items() for word in ("--label", f"{key}={value}")]
-    expires = datetime.now(UTC) + timedelta(minutes=10)
+    expires = datetime.now(UTC) + timedelta(minutes=35 if AWS_ARTIFACTS else 10)
     with socket.socket() as server:
         server.bind(("127.0.0.1", 0))
         port = server.getsockname()[1]
@@ -330,8 +331,38 @@ def prove_private_edge(path, *, docker, fill, profile, runtime, network, edge_vo
 def prove_cutover(path, *, docker, fill, wait_for, network, runtime, db_ca, edge_certs,
                   client_token, admin_password, expires, owned, label_args):
     tenant, run = runtime.scope["tenant_id"], runtime.scope["environment_id"]
-    source, volume, edge, route_volume, source_db, db_volume = (
-        run + suffix for suffix in ("-source", "-srccfg", "-stable", "-route", "-srcdb", "-srcdbcfg")
+    settings = dict(docker=docker, fill=fill, network=network, runtime=runtime, db_ca=db_ca,
+                    edge_certs=edge_certs, client_token=client_token, admin_password=admin_password,
+                    owned=owned, label_args=label_args)
+    if AWS_ARTIFACTS:
+        from aws_native_trial import aws_order_source
+
+        with aws_order_source(
+            AWS_ARTIFACTS, run=run, tenant=tenant, token=client_token,
+            allow_temporary_role=os.environ.get("SOVA_TEST_AWS_NATIVE_ALLOW_TEMPORARY_EICE_ROLE") == "1",
+        ) as (aws, record):
+            remote = {
+                "app_name": aws.certs["source", "app"][0], "db_name": aws.certs["source", "db"][0],
+                "app_port": aws.ports["source", "app"], "db_port": aws.ports["source", "db"],
+                "admin_password": aws.admin["source"], "source_digest": aws.source_digest,
+            }
+            record["handoff"] = exercise_cutover(
+                source="host.docker.internal", app_ca=aws.ca_pem.decode(), source_ca=aws.ca_pem.decode(),
+                source_admin=aws.admin["source"], remote=remote, **settings,
+            )
+        return
+    source, app_ca, source_ca, source_admin = prepare_local_source(
+        path, tenant=tenant, run=run, token=client_token, expires=expires, wait_for=wait_for,
+        docker=docker, fill=fill, network=network, owned=owned, label_args=label_args,
+    )
+    exercise_cutover(source=source, app_ca=app_ca, source_ca=source_ca, source_admin=source_admin,
+                     remote=None, **settings)
+
+
+def prepare_local_source(path, *, tenant, run, token, expires, docker, fill, wait_for, network,
+                         owned, label_args):
+    source, volume, source_db, db_volume = (
+        run + suffix for suffix in ("-source", "-srccfg", "-srcdb", "-srcdbcfg")
     )
     source_password, source_admin = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
     ca_file, key_file = path / "source-db-ca.pem", path / "source-db.key"
@@ -346,7 +377,7 @@ def prove_cutover(path, *, docker, fill, wait_for, network, runtime, db_ca, edge
                     "-keyout", str(source_app_key), "-out", str(source_app_cert)], check=True,
                    capture_output=True, timeout=10)
     app_ca = source_app_cert.read_text()
-    for name in (volume, route_volume, db_volume):
+    for name in (volume, db_volume):
         docker("volume", "create", *label_args, name)
         owned.append(("volume", name))
     fill(db_volume, {"cert.pem": source_ca, "key.pem": key_file.read_text(),
@@ -372,7 +403,7 @@ GRANT USAGE, SELECT ON SEQUENCE order_number_seq TO orders_user;
         "database-ca.pem": source_ca, "server.pem": app_ca, "server-key.pem": source_app_key.read_text(),
         "database.dsn": f"host=source-orders-db dbname=source_orders user=orders_user password={source_password} "
                         "sslmode=verify-full sslrootcert=/run/sova/database-ca.pem connect_timeout=3",
-        "client.token": client_token,
+        "client.token": token,
     }, 10001)
     docker("run", "-d", "--pull", "never", "--name", source, "--network", network,
            "--user", "10001:10001", "--read-only", "--cap-drop", "ALL", *label_args,
@@ -381,10 +412,21 @@ GRANT USAGE, SELECT ON SEQUENCE order_number_seq TO orders_user;
            "--host", "0.0.0.0", "--port", "8080", "--no-access-log", "--no-proxy-headers",
            "--ssl-certfile", "/run/sova/server.pem", "--ssl-keyfile", "/run/sova/server-key.pem")
     owned.append(("container", source))
+    return source, app_ca, source_ca, source_admin
+
+
+def exercise_cutover(*, source, app_ca, source_ca, source_admin, remote, docker, fill,
+                     network, runtime, db_ca, edge_certs, client_token, admin_password, owned, label_args):
+    tenant, run = runtime.scope["tenant_id"], runtime.scope["environment_id"]
+    edge, route_volume = run + "-stable", run + "-route"
+    docker("volume", "create", *label_args, route_volume)
+    owned.append(("volume", route_volume))
     config = (Path(__file__).parents[2] / "infra/linux-vm/haproxy-cutover.cfg").read_text()
-    config = config.replace("127.0.0.1:8081", source + ":8080").replace(
+    source_address = f'{source}:{remote["app_port"] if remote is not None else 8080}'
+    source_name = remote["app_name"] if remote is not None else source
+    config = config.replace("127.0.0.1:8081", source_address).replace(
         "127.0.0.1:8082", runtime.name + ":8080"
-    ).replace("/run/sova-edge/", "/run/sova-route/").replace("source-app.sova.invalid", source)
+    ).replace("/run/sova-edge/", "/run/sova-route/").replace("source-app.sova.invalid", source_name)
     fill(route_volume, {"edge-ca.pem": edge_certs[0], "server.pem": edge_certs[1],
                         "db-ca.pem": db_ca, "source-db-ca.pem": source_ca, "source-ca.pem": app_ca,
                         "stable.cfg": config,
@@ -400,7 +442,8 @@ GRANT USAGE, SELECT ON SEQUENCE order_number_seq TO orders_user;
     driver = Path(__file__).with_name("linux_vm_cutover_driver.py")
     inputs = {"tenant": tenant, "run": run, "client_token": client_token,
               "admin_password": admin_password, "source_admin_password": source_admin,
-              "source_app": source, "target_app": runtime.name}
+              "source_app": source, "target_app": runtime.name, "aws_source": remote,
+              "target_digest": IMAGE}
 
     def run_driver(action):
         result = docker(
@@ -426,4 +469,6 @@ GRANT USAGE, SELECT ON SEQUENCE order_number_seq TO orders_user;
     docker("container", "restart", edge, timeout=45)
     restarted = run_driver("after-restart")
     assert restarted["source_route_survived_restart"]
-    print(json.dumps(forward | returned | restarted))
+    evidence = forward | returned | restarted
+    print(json.dumps(evidence), flush=True)
+    return evidence
