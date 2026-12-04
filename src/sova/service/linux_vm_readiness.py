@@ -21,7 +21,7 @@ from sova.service.worker import Execution
 _FIELDS = {"observation_file", "url", "ca_file", "client_cert_file", "client_key_file"}
 _SCOPE = ("tenant_id", "application_id", "environment_id")
 _REPORT = {*_SCOPE, "compute_backend", "profile_digest", "image_id",
-           "container_state", "health_status", "runtime_healthy", "observed_at",
+           "container_state", "health_status", "engine_health", "runtime_healthy", "observed_at",
            "authorizes_execution"}
 _MAX_AGE = timedelta(seconds=60)
 
@@ -72,6 +72,7 @@ class LinuxVmReadiness:
                 or report["compute_backend"] != LINUX_VM_OCI
                 or report["image_id"] != obligation["image_id"]
                 or report["container_state"] != "running"
+                or report["engine_health"] not in ("healthy", "not_configured")
                 or report["runtime_healthy"] is not True
                 or report["authorizes_execution"] is not False
                 or type(report["health_status"]) is not int

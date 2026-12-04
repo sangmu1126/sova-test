@@ -18,7 +18,7 @@ def runtime(tmp_path, monkeypatch):
     binding = {"environment_id": "vm", "profile_digest": "d" * 64, "image_id": "sha256:" + "a" * 64}
     doc = {**binding, "tenant_id": "tenant", "application_id": "orders",
            "compute_backend": LINUX_VM_OCI, "container_state": "running",
-           "health_status": 200, "runtime_healthy": True, "observed_at": now.isoformat(),
+           "health_status": 200, "engine_health": "healthy", "runtime_healthy": True, "observed_at": now.isoformat(),
            "authorizes_execution": False}
     observer = LinuxVmReadiness({
         "observation_file": str(report), "url": "https://localhost:9443/healthz",
@@ -33,7 +33,7 @@ def runtime(tmp_path, monkeypatch):
 @pytest.mark.parametrize("field,value", [
     ("environment_id", "other"), ("application_id", "other"), ("profile_digest", "c" * 64),
     ("image_id", "sha256:" + "b" * 64), ("runtime_healthy", 1), ("authorizes_execution", True),
-    ("container_state", "exited"), ("health_status", 503),
+    ("container_state", "exited"), ("health_status", 503), ("engine_health", "unhealthy"),
 ])
 def test_readiness_rejects_different_runtime_before_network(runtime, field, value):
     doc, report, observer, binding, _, seen = runtime

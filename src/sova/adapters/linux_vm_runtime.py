@@ -27,6 +27,12 @@ _IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
 _DAEMON_ID = re.compile(r"[A-Za-z0-9:_-]{1,128}")
 _HEALTH_PATH = re.compile(r"/[A-Za-z0-9/_-]{1,63}")
 _MEMORY = 256 * 1024 * 1024
+_HEALTH_TIMEOUT_NS = 10**10
+
+
+def _has_engine_healthcheck(config):
+    tokens = (config.get("Healthcheck") or {}).get("Test") or ()
+    return bool(tokens and tokens[0] != "NONE")
 
 
 class LinuxVmOciRuntime:
@@ -175,6 +181,9 @@ class LinuxVmOciRuntime:
         else:
             mounts_match = not mounts
         state = observed["State"]
+        if (_has_engine_healthcheck(config)
+                and config["Healthcheck"].get("Timeout", 0) < _HEALTH_TIMEOUT_NS):
+            raise ContractError("VM workload engine health deadline differs")
         if (observed.get("Name") != "/" + self.name or not _ID.fullmatch(observed["Id"])
                 or observed.get("Image") != spec["image_id"]
                 or any((config.get("Labels") or {}).get(key) != val for key, val in self.labels.items())):
@@ -222,6 +231,10 @@ class LinuxVmOciRuntime:
                 "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m",
                 "--publish", f'127.0.0.1:{spec["host_port"]}:{spec["container_port"]}/tcp',
             ]
+            if _has_engine_healthcheck(image["Config"]):
+                # Docker's outer deadline includes spawning the probe. The
+                # image's HTTP timeout remains in effect inside that process.
+                args.extend(("--health-timeout", "10s", "--health-start-period", "20s"))
             for key, value in self.labels.items():
                 args.extend(("--label", f"{key}={value}"))
             if config_volume is not None:
@@ -248,6 +261,7 @@ class LinuxVmOciRuntime:
             self._validate_container(observed, network_name)
             current = observed["State"]["Status"]
         health_status = None
+        engine_health = "not_observed"
         if current == "running":
             connection = http.client.HTTPConnection("127.0.0.1", self.registration["host_port"], timeout=2)
             try:
@@ -264,11 +278,18 @@ class LinuxVmOciRuntime:
             ):
                 raise ContractError("VM workload changed during observation")
             self._validate_container(after, network_name)
+            if _has_engine_healthcheck(after["Config"]):
+                engine_health = (after["State"].get("Health") or {}).get("Status", "unknown")
+            else:
+                engine_health = "not_configured"
         self._current()
         return {
             **self.scope, "compute_backend": BACKEND, "profile_digest": self.profile.fingerprint,
             "image_id": observed["Image"] if observed else None,
-            "container_state": current, "health_status": health_status,
-            "runtime_healthy": current == "running" and health_status is not None and 200 <= health_status < 300,
+            "container_state": current, "health_status": health_status, "engine_health": engine_health,
+            "runtime_healthy": (
+                current == "running" and engine_health in {"healthy", "not_configured"}
+                and health_status is not None and 200 <= health_status < 300
+            ),
             "observed_at": utc(self.clock()).isoformat(), "authorizes_execution": False,
         }
