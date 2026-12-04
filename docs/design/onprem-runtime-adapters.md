@@ -53,3 +53,26 @@ VM의 루프백 HTTP 포트는 같은 VM의 신뢰된 프록시가 받아 사설
 재현에는 사전 반입한 앱·HAProxy 이미지와 전용 Docker 엔진을 사용한다. `SOVA_TEST_LINUX_OCI_SOCKET`, `SOVA_TEST_LINUX_OCI_IMAGE`, `SOVA_TEST_LINUX_EDGE_IMAGE`를 지정하고 `pytest tests/integration/test_linux_vm_runtime_live.py`를 실행한다. 시험에서 사용하는 PostgreSQL 이미지 `postgres:17`도 미리 적재한다.
 
 2026-12-05 후속 검증에서 전체 단위 시험 1,578개와 최종 mTLS 통합을 포함한 시험 32개가 통과했다. 요청 경로의 실제 HTTP와 계획 판정은 정상 동작했다. 시험용 이미지의 Docker 내장 헬스체크는 일부 관측에서 3초 시간 초과로 `unhealthy`였다. Docker 내장 헬스체크 실패 원인의 운영 자격 검증 및 클라우드 컷오버는 남아 있다.
+
+## 고정 진입점 전환
+
+[HAProxy 전환 설정](../../infra/linux-vm/haproxy-cutover.cfg)은 사설 준비 확인 포트와 별도로 고정 HTTPS 사용자 진입점을 둔다. 실행 설정의 `route.kind`로 `haproxy_map`을 고르면 기존 PostgreSQL 실행기가 동일한 `commit_route` 단계에서 이 진입점을 사용한다. 등록 필드는 `map_file`, `runtime_map`, `socket_path`, 정확히 두 업무 경로와 HAProxy backend 이름을 연결하는 `sides`, 실제 HTTPS 응답의 앱 표지를 확인하는 `probe`다. 디스크와 HAProxy가 같은 map 파일을 보도록 한다. 초기 파일은 `active source_app` 한 줄과 줄바꿈을 포함한다.
+
+관리 소켓은 전용 프로세스의 Unix 소켓이며, 네트워크에 게시하지 않는다. 디스크 map을 내구성 있게 교체한 뒤 HAProxy 메모리에 적용한다. 디스크 값, 런타임 값, 실제 사용자 URL에서 새로 받은 두 응답이 일치할 때만 전환을 확인한다. 두 값이 갈리면 어떤 경로가 활성인지 미확인으로 기록하고, 자동 요청으로 선택을 다시 덮어쓰지 않는다. 운영자는 기존 단일 writer와 승인된 방향을 재검증한 뒤 호스트에서 복구한다. HAProxy Runtime API 변경 자체는 메모리에만 반영되므로, 재시작 이후에도 읽을 디스크 map이 필요하다. [HAProxy Runtime API](https://www.haproxy.com/documentation/haproxy-runtime-api/)
+
+Linux VM 등록에 이미지 내장 헬스체크가 있으면 실제 엔진 상태와 독립 HTTP 응답이 둘 다 통과해야 준비 완료로 판정한다. 실행 프로세스 시작 시간을 포함하는 Docker 외부 헬스체크 제한을 10초로 늘렸고, 컨테이너 내부 애플리케이션의 HTTP 제한은 이미지 설정대로 유지했다. 새 작업자용 최신 VM 관측에는 `engine_health` 상태가 포함된다.
+
+`SOVA_TEST_LINUX_CUTOVER=1`을 추가하면 두 독립 PostgreSQL 서버와 두 주문 앱에 실제 쓰기를 발생시킨다. 원본 쓰기를 차단하고 데이터·시퀀스를 비교한 뒤 대상 writer를 열고 실제 URL을 전환한다. 프록시를 재시작해 대상이 유지되는지 확인하고, 대상에서 생긴 주문을 원본에 복사하여 복귀한 뒤 프록시를 다시 재시작한다. 실습 드라이버의 효과 관측과 제품의 운영 승인 실행은 별도로 기록한다. 샘플에서 AWS 쪽 원본은 승인된 TLS 터널의 로컬 주소로 들어오며, HAProxy가 원본 인증서의 CA와 호스트명을 확인한다.
+
+### 개인 AWS 인수 준비
+
+개인 계정과 서울 리전에서 재사용 가능한 Sova 이전·자격 시험 EC2가 없는 것을 조회했다. AWS 공식 ARM64 AMI 조회와 개인 출발지 Terraform 사전 계획은 통과했다. 계획은 새 자원 18개를 제안하며 EC2 1개가 포함된다. 기존 자원 변경·삭제는 0개다. 계획은 적용하지 않았다.
+
+다음 AWS 시험은 해당 실행의 전용 SSM 역할과 제한된 터널로 원본 앱·DB를 연결한다. 기존 EC2 Instance Connect 역할은 없는 상태다. AWS 앱 인증서 CA·호스트명과 DB `verify-full` 확인, 두 방향의 업무 쓰기 시험, 시험 자원 정리를 같은 실행 기록에 묶어야 한다. 이 문서의 로컬 전환 실측은 AWS 통합 자격에 합산하지 않는다.
+
+### 2026-12-05 로컬 전환 실측
+
+- 개인 Linux arm64 엔진에서 서로 다른 두 PostgreSQL 서버와 서로 다른 DB TLS 인증서를 사용했다. HAProxy는 원본 앱 TLS를 확인했고, 사용자 요청은 같은 HTTPS 진입점으로 전환·복귀했다.
+- 전환·복귀에서 이전 writer를 우회해 보내는 시험 주문 두 건은 모두 거부됐다. 목적지의 새 주문과 멱등 키가 복귀한 원본에서 보존됐고, 최종 주문은 고유 키 4개였다. HAProxy를 목적지 상태와 복귀 상태에서 각각 재시작해 같은 경로가 유지되는 것을 확인했다.
+- 단일 실측의 쓰기 정지 시작부터 경로 확인까지 정방향 1,148ms, 복귀 392ms였다. 이 수치는 로컬 stop-and-copy 시험의 관측값이며 운영 트래픽에서 측정한 중단율과는 별개다.
+- Docker 내장 헬스 및 HTTP 검사, 사설 mTLS, 실제 전환과 복귀를 포함한 통합 시험이 통과했다. 최종 단위 시험 1,582개가 통과했고, 실행이 만든 앱·DB·HAProxy·볼륨·네트워크가 제거됨을 확인했다.

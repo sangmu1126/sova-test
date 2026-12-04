@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from contract_world import build_world
 import pytest
+import sova_security
 
 from sova.adapters.linux_vm_runtime import BACKEND, LinuxVmOciRuntime
 from sova.adapters.registration.registry_codec import encode
@@ -32,10 +33,16 @@ from sova.service.worker import AdapterCatalog, Execution
 SOCKET = os.environ.get("SOVA_TEST_LINUX_OCI_SOCKET")
 IMAGE = os.environ.get("SOVA_TEST_LINUX_OCI_IMAGE")
 EDGE = os.environ.get("SOVA_TEST_LINUX_EDGE_IMAGE")
-pytestmark = pytest.mark.skipif(not SOCKET or not IMAGE, reason="Opt-in local Linux runtime and order image required")
+CUTOVER = os.environ.get("SOVA_TEST_LINUX_CUTOVER") == "1"
+pytestmark = pytest.mark.skipif(
+    not CUTOVER and (not SOCKET or not IMAGE),
+    reason="Opt-in local Linux runtime and order image required",
+)
 
 
 def test_native_vm_prepares_real_order_app_and_keeps_authority_outside_runtime(tmp_path):
+    if CUTOVER and not (SOCKET and IMAGE and EDGE):
+        pytest.fail("Cutover requires the local OCI socket plus the order and Edge image IDs")
     run_id = "vm-test-" + uuid4().hex[:10]
     env_id, tenant, app_id = run_id, "tenant", "orders"
     db, app_volume, db_volume = (run_id + suffix for suffix in ("-db", "-appcfg", "-dbcfg"))
@@ -48,10 +55,10 @@ def test_native_vm_prepares_real_order_app_and_keeps_authority_outside_runtime(t
         server.bind(("127.0.0.1", 0))
         port = server.getsockname()[1]
 
-    def docker(*args, data=None, cleanup=False):
+    def docker(*args, data=None, cleanup=False, timeout=35):
         result = subprocess.run(
             ["docker", "--host", f"unix://{SOCKET}", *args], input=data,
-            capture_output=True, text=True, timeout=35,
+            capture_output=True, text=True, timeout=timeout,
             env={key: val for key, val in os.environ.items() if not key.startswith("DOCKER_")},
         )
         if cleanup:
@@ -60,25 +67,28 @@ def test_native_vm_prepares_real_order_app_and_keeps_authority_outside_runtime(t
         return result.stdout.strip()
 
     def wait_for(check):
-        deadline = time.monotonic() + 35
+        deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             if check():
                 return
             time.sleep(0.3)
         pytest.fail("Isolated Linux runtime did not become ready")
 
-    def fill(volume, files, uid):
+    def fill(volume, files, uid, *, writable=False):
         writer = """import json,os,pathlib,sys
 for name,value in json.load(sys.stdin).items():
  path=pathlib.Path('/fixture')/name
  path.write_text(value)
  path.chmod(0o400)
  os.chown(path,int(sys.argv[1]),int(sys.argv[1]))
+if sys.argv[2] == "True":
+ os.chmod("/fixture",0o700)
+ os.chown("/fixture",int(sys.argv[1]),int(sys.argv[1]))
 """
         docker("run", "--rm", "--pull", "never", "--network", "none", "--read-only", "--user", "0:0",
                "--cap-drop", "ALL", "--cap-add", "CHOWN",
                "--security-opt", "no-new-privileges", "--mount", f"type=volume,src={volume},dst=/fixture",
-               "--entrypoint", "python", "-i", IMAGE, "-c", writer, str(uid), data=json.dumps(files))
+               "--entrypoint", "python", "-i", IMAGE, "-c", writer, str(uid), str(writable), data=json.dumps(files))
 
     def request(method, path, *, authorized=True, payload=None):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
@@ -121,8 +131,9 @@ for name,value in json.load(sys.stdin).items():
         for volume in (app_volume, db_volume):
             docker("volume", "create", *label_args, volume)
             owned.append(("volume", volume))
+        admin_password = secrets.token_urlsafe(32)
         fill(db_volume, {"cert.pem": cert.read_text(), "key.pem": key.read_text(),
-                         "admin-password": secrets.token_urlsafe(32)}, 999)
+                         "admin-password": admin_password}, 999)
         fill(app_volume, {
             "config.json": json.dumps({"version": 1, "tenant_id": tenant, "application_id": app_id,
                 "run_id": run_id, "side": "target", "deployment_digest": IMAGE, "expires_at": expires.isoformat()}),
@@ -173,6 +184,7 @@ for name,value in json.load(sys.stdin).items():
         wait_for(lambda: runtime.inspect()["runtime_healthy"])
         healthy = cli("onprem-vm-prepare", {0})
         assert healthy["image_id"] == IMAGE and healthy["authorizes_execution"] is False
+        assert healthy["engine_health"] == "healthy"
         assert request("POST", "/orders", authorized=False, payload='{"customer":"demo","amount":"1"}')[0] == 401
         order = request("POST", "/orders", payload='{"customer":"demo","amount":"1"}')
         assert order[0] == 200 and order[2] == "target"
@@ -184,10 +196,17 @@ for name,value in json.load(sys.stdin).items():
             edge_volume, edge_container = run_id + "-edgecfg", run_id + "-edge"
             docker("volume", "create", *label_args, edge_volume)
             owned.append(("volume", edge_volume))
-            prove_private_edge(tmp_path, docker=docker, fill=fill, profile=profile, runtime=runtime,
+            edge_certs = prove_private_edge(tmp_path, docker=docker, fill=fill, profile=profile, runtime=runtime,
                                network=network, edge_volume=edge_volume, edge_container=edge_container,
                                owned=owned, label_args=label_args,
                                read_report=lambda: cli("onprem-vm-inspect", {0}))
+            if CUTOVER:
+                prove_cutover(
+                    tmp_path, docker=docker, fill=fill, wait_for=wait_for, network=network,
+                    runtime=runtime, db_ca=cert.read_text(), edge_certs=edge_certs,
+                    client_token=client_token, admin_password=admin_password, expires=expires,
+                    owned=owned, label_args=label_args,
+                )
         docker("container", "stop", runtime.name)
         assert cli("onprem-vm-inspect", {1})["container_state"] == "exited"
     finally:
@@ -305,3 +324,106 @@ def prove_private_edge(path, *, docker, fill, profile, runtime, network, edge_vo
         assert not passed and evidence["reason"] == "private_edge_unavailable_or_mismatched"
     finally:
         close()
+    return ca.read_text(), server.read_text() + server_key.read_text()
+
+
+def prove_cutover(path, *, docker, fill, wait_for, network, runtime, db_ca, edge_certs,
+                  client_token, admin_password, expires, owned, label_args):
+    tenant, run = runtime.scope["tenant_id"], runtime.scope["environment_id"]
+    source, volume, edge, route_volume, source_db, db_volume = (
+        run + suffix for suffix in ("-source", "-srccfg", "-stable", "-route", "-srcdb", "-srcdbcfg")
+    )
+    source_password, source_admin = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    ca_file, key_file = path / "source-db-ca.pem", path / "source-db.key"
+    subprocess.run(["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-x509", "-days", "1",
+                    "-subj", "/CN=source-orders-db", "-addext", "subjectAltName=DNS:source-orders-db",
+                    "-keyout", str(key_file), "-out", str(ca_file)], check=True,
+                   capture_output=True, timeout=10)
+    source_ca = ca_file.read_text()
+    source_app_cert, source_app_key = path / "source-app.pem", path / "source-app.key"
+    subprocess.run(["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-x509", "-days", "1",
+                    "-subj", f"/CN={source}", "-addext", f"subjectAltName=DNS:{source}",
+                    "-keyout", str(source_app_key), "-out", str(source_app_cert)], check=True,
+                   capture_output=True, timeout=10)
+    app_ca = source_app_cert.read_text()
+    for name in (volume, route_volume, db_volume):
+        docker("volume", "create", *label_args, name)
+        owned.append(("volume", name))
+    fill(db_volume, {"cert.pem": source_ca, "key.pem": key_file.read_text(),
+                     "admin-password": source_admin}, 999)
+    docker("run", "-d", "--pull", "never", "--name", source_db, "--network", network,
+           "--network-alias", "source-orders-db", "-e", "POSTGRES_HOST_AUTH_METHOD=scram-sha-256",
+           "-e", "POSTGRES_PASSWORD_FILE=/fixture/admin-password", "-e", "POSTGRES_DB=source_orders",
+           "--mount", f"type=volume,src={db_volume},dst=/fixture,readonly", *label_args,
+           "postgres:17", "-c", "ssl=on", "-c", "ssl_cert_file=/fixture/cert.pem",
+           "-c", "ssl_key_file=/fixture/key.pem")
+    owned.append(("container", source_db))
+    wait_for(lambda: docker("exec", "-u", "postgres", source_db, "pg_isready", "-h", "127.0.0.1",
+                           cleanup=True).returncode == 0)
+    docker("exec", "-i", "-u", "postgres", source_db, "psql", "-q",
+           "-v", "ON_ERROR_STOP=1", "-d", "source_orders",
+           data=f"CREATE ROLE orders_user LOGIN PASSWORD '{source_password}';\n" + SCHEMA + """
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO orders_user;
+GRANT USAGE, SELECT ON SEQUENCE order_number_seq TO orders_user;
+""")
+    fill(volume, {
+        "config.json": json.dumps({"version": 1, "tenant_id": tenant, "application_id": "orders",
+            "run_id": run, "side": "source", "deployment_digest": IMAGE, "expires_at": expires.isoformat()}),
+        "database-ca.pem": source_ca, "server.pem": app_ca, "server-key.pem": source_app_key.read_text(),
+        "database.dsn": f"host=source-orders-db dbname=source_orders user=orders_user password={source_password} "
+                        "sslmode=verify-full sslrootcert=/run/sova/database-ca.pem connect_timeout=3",
+        "client.token": client_token,
+    }, 10001)
+    docker("run", "-d", "--pull", "never", "--name", source, "--network", network,
+           "--user", "10001:10001", "--read-only", "--cap-drop", "ALL", *label_args,
+           "--mount", f"type=volume,src={volume},dst=/run/sova,readonly", IMAGE,
+           "python", "-m", "uvicorn", "sova.qualification.order_runtime:create_app", "--factory",
+           "--host", "0.0.0.0", "--port", "8080", "--no-access-log", "--no-proxy-headers",
+           "--ssl-certfile", "/run/sova/server.pem", "--ssl-keyfile", "/run/sova/server-key.pem")
+    owned.append(("container", source))
+    config = (Path(__file__).parents[2] / "infra/linux-vm/haproxy-cutover.cfg").read_text()
+    config = config.replace("127.0.0.1:8081", source + ":8080").replace(
+        "127.0.0.1:8082", runtime.name + ":8080"
+    ).replace("/run/sova-edge/", "/run/sova-route/").replace("source-app.sova.invalid", source)
+    fill(route_volume, {"edge-ca.pem": edge_certs[0], "server.pem": edge_certs[1],
+                        "db-ca.pem": db_ca, "source-db-ca.pem": source_ca, "source-ca.pem": app_ca,
+                        "stable.cfg": config,
+                        "active.map": "active source_app\n"}, 10001, writable=True)
+    docker("run", "-d", "--pull", "never", "--name", edge, "--network", network,
+           "--user", "10001:10001", "--read-only", "--cap-drop", "ALL",
+           "--security-opt", "no-new-privileges", *label_args,
+           "--mount", f"type=volume,src={route_volume},dst=/run/sova-route",
+           EDGE, "haproxy", "-db", "-f", "/run/sova-route/stable.cfg")
+    owned.append(("container", edge))
+    security_src = Path(sova_security.__file__).resolve().parent
+    source_src = Path(__file__).parents[2] / "src/sova"
+    driver = Path(__file__).with_name("linux_vm_cutover_driver.py")
+    inputs = {"tenant": tenant, "run": run, "client_token": client_token,
+              "admin_password": admin_password, "source_admin_password": source_admin,
+              "source_app": source, "target_app": runtime.name}
+
+    def run_driver(action):
+        result = docker(
+            "run", "--rm", "--pull", "never", "-i", "--network", "container:" + edge,
+            "--user", "10001:10001", "--read-only", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges", "--env", "PYTHONPATH=/work",
+            "--mount", f"type=volume,src={route_volume},dst=/run/sova-route",
+            "--mount", f"type=bind,src={source_src},dst=/work/sova,readonly",
+            "--mount", f"type=bind,src={security_src},dst=/work/sova_security,readonly",
+            "--mount", f"type=bind,src={driver},dst=/work/driver.py,readonly",
+            "--entrypoint", "python", IMAGE, "-B", "/work/driver.py",
+            data=json.dumps(inputs | {"action": action}), timeout=90, cleanup=True,
+        )
+        # Driver messages contain only fixed test diagnostics and numeric observations.
+        assert result.returncode == 0, result.stderr[-3500:]
+        return json.loads(result.stdout)
+
+    forward = run_driver("forward")
+    assert forward["active_side"] == "target"
+    docker("container", "restart", edge, timeout=45)
+    returned = run_driver("return")
+    assert returned["target_route_survived_restart"] and returned["inserted_on_target_preserved"]
+    docker("container", "restart", edge, timeout=45)
+    restarted = run_driver("after-restart")
+    assert restarted["source_route_survived_restart"]
+    print(json.dumps(forward | returned | restarted))

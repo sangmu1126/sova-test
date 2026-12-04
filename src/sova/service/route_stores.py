@@ -1,7 +1,7 @@
 """Route stores from the worker's execution file.
 
 A route store is where a unit's traffic is switched and read back; it lives
-outside the worker (several workers, restarts). Two kinds:
+outside the worker (several workers, restarts).
 
 ``kubernetes_service``
     a Service selector, read back from the endpoints traffic reaches::
@@ -20,13 +20,14 @@ outside the worker (several workers, restarts). Two kinds:
                    "values": {"<side>": "<marker>", ...}, "ca_file": null},
          "samples": 6, "converge_seconds": 60}
 
-Each is reached with this Pod's own service account through the pinned
+Kubernetes routes use the Pod service account through the pinned
 transport of a Kubernetes registration; a route in another cluster names that
 cluster's ``token_file`` and ``ca_file``.
 """
 
 from pathlib import Path
 
+from sova.adapters.haproxy_map_route import HAProxyMapRoute
 from sova.adapters.kubernetes.gateway_route import GatewayHttpRoute, http_side_observer
 from sova.adapters.kubernetes.handoff_controls import (
     KubernetesHandoffControls,
@@ -42,6 +43,8 @@ _SERVICE_KEYS = {"kind", "registration_file", "token_file", "ca_file", "service"
 _GATEWAY_KEYS = {"kind", "registration_file", "token_file", "ca_file", "route", "rule",
                  "parents", "sides", "probe", "samples", "converge_seconds"}
 _PROBE_KEYS = {"url", "header", "values", "ca_file"}
+_HAPROXY_KEYS = {"kind", "map_file", "runtime_map", "socket_path", "sides", "probe"}
+ROUTE_KINDS = {"kubernetes_service", "gateway_httproute", "haproxy_map"}
 
 
 def _read(path, limit=1 << 20):
@@ -76,6 +79,12 @@ def route_from(spec, *, controls_for=handoff_controls):
     if type(spec) is not dict:
         raise ContractError("A route store entry required")
     kind = spec.get("kind")
+    if kind == "haproxy_map":
+        if spec.keys() != _HAPROXY_KEYS or type(spec["sides"]) is not dict:
+            raise ContractError("Exact HAProxy route registration required")
+        return HAProxyMapRoute(map_file=spec["map_file"], runtime_map=spec["runtime_map"],
+                               socket_path=spec["socket_path"], sides=spec["sides"],
+                               observe=_probe_observer(spec))
     if kind == "kubernetes_service":
         if set(spec) - _SERVICE_KEYS:
             raise ContractError("Unknown route keys")
@@ -112,4 +121,4 @@ def route_from(spec, *, controls_for=handoff_controls):
             sides={k: tuple(v) for k, v in sides.items()}, observe=observe,
             samples=spec.get("samples", 6),
             converge_seconds=float(spec.get("converge_seconds", 60)))
-    raise ContractError("Route kind is kubernetes_service or gateway_httproute")
+    raise ContractError("Unregistered route kind")

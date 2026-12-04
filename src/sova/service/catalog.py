@@ -123,8 +123,10 @@ def application_resolver(app, *, route_for=kubernetes_route):
     tables = tuple(tuple(_strings(t, "table and key")) for t in app["tables"])
     if not tables or not all(len(t) == 2 for t in tables):
         raise ContractError("tables: [table, key column] pairs required")
-    if app["route"].get("kind") not in ("kubernetes_service", "gateway_httproute"):
-        raise ContractError("The route store is a Kubernetes Service or a Gateway API route")
+    from sova.service.route_stores import ROUTE_KINDS
+
+    if type(app["route"]) is not dict or app["route"].get("kind") not in ROUTE_KINDS:
+        raise ContractError("The application needs a registered route store")
     if app["mode"] not in ENGINES[engine]:
         raise ContractError(f"mode {app['mode']} is not supported for {engine}")
     zones = app.get("zone_of") or {}
