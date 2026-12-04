@@ -31,7 +31,7 @@ const providers = {
   local: "로컬",
 } as const;
 type Observation = {
-  status: "verified" | "failed" | "unverified";
+  status: "verified" | "failed" | "partial" | "unverified";
   state: "fresh" | "historical" | "unverified";
   evidence_sha256: string | null;
   observed_at: string | null;
@@ -103,7 +103,7 @@ function validObservation(value: Observation) {
       value.evidence_sha256 === null
     );
   return (
-    ["verified", "failed"].includes(value.status) &&
+    ["verified", "failed", "partial"].includes(value.status) &&
     ["fresh", "historical"].includes(value.state) &&
     sha(value.evidence_sha256) &&
     date(value.observed_at) &&
@@ -183,6 +183,7 @@ function current(value: Observation | undefined, tick: number) {
 const status = {
   verified: "실측 확인",
   failed: "기준 미충족",
+  partial: "일부 확인",
   unverified: "미검증",
   historical: "과거 기록",
 } as const;
@@ -191,13 +192,20 @@ export function DestinationControlComparison({
   data,
   tick,
 }: {
-  data: DestinationComparison;
+  data?: DestinationComparison;
   tick: number;
 }) {
-  const frame = data.state === "unavailable" ? undefined : data;
+  const frame = data?.state === "unavailable" ? undefined : data;
   return (
     <section aria-label="목적지 기능 재현">
       <h3>목적지 기능 재현</h3>
+      {!frame && (
+        <p>
+          {data
+            ? "등록된 비교 기록을 확인하지 못했습니다."
+            : "이 앱에 등록된 비교 기록이 없습니다."}
+        </p>
+      )}
       {frame?.assessment_scope === "fixture_runtime" && (
         <p>격리된 시험 환경의 실측 기록</p>
       )}

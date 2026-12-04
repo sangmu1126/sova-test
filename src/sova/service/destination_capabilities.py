@@ -9,6 +9,7 @@ from sova.domain.protection_profiles import production_protection_profile
 CHECKS = ("current_value", "sibling_denied", "rotation_readback", "old_version_denied")
 PROVIDERS = ("aws", "gcp")
 STATUSES = {"verified", "failed", "unverified"}
+COMPARISON_STATUSES = STATUSES | {"partial"}
 COMPARISON_SCOPE = "destination_control_comparison"
 ASSESSMENT_SCOPES = ("fixture_runtime", "registered_runtime")
 SIDES = ("source", "target")
@@ -54,7 +55,7 @@ def check_capability_registration(spec):
 
 
 def _observation(raw, report_time, now):
-    if not _exact(raw, _UNKNOWN) or type(raw["status"]) is not str or raw["status"] not in STATUSES:
+    if not _exact(raw, _UNKNOWN) or type(raw["status"]) is not str or raw["status"] not in COMPARISON_STATUSES:
         raise ContractError("Invalid destination observation")
     if raw["status"] == "unverified":
         if raw != _UNKNOWN:
@@ -73,7 +74,8 @@ def _comparison(row):
     source, target = (row[key] for key in SIDES)
     if target["state"] == "fresh" and target["status"] == "failed":
         return "failed"
-    if any(side["state"] != "fresh" for side in (source, target)):
+    if (source["state"] != "fresh" or source["status"] not in {"verified", "failed"}
+            or target["state"] != "fresh" or target["status"] != "verified"):
         return "unverified"
     return "improved" if source["status"] == "failed" else "maintained"
 

@@ -113,3 +113,16 @@ def test_runtime_registration_requires_distinct_profiles(comparison):
     binding["target"]["profile_sha256"] = binding["source"]["profile_sha256"]
     with pytest.raises(ContractError, match="Distinct source and target"):
         OperationalReadModels([entry])
+
+
+def test_partial_evidence_cannot_maintain_control_or_make_candidate_reviewable(comparison):
+    _, doc, measured, load, _ = comparison
+    partial = measured | {"status": "partial"}
+    doc["controls"]["availability-recovery"] = {"source": measured, "target": partial}
+    option = doc["options"]["managed_database"]
+    option["profile_sha256"] = "d" * 64
+    option["checks"] = dict.fromkeys(OPTION_CHECKS, measured) | {"recovery": partial}
+    frame = load(doc)
+    assert frame["controls"]["availability-recovery"]["target"]["status"] == "partial"
+    assert frame["controls"]["availability-recovery"]["comparison"] == "unverified"
+    assert frame["options"]["managed_database"]["state"] == "needs_evidence"

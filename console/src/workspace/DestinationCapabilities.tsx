@@ -69,9 +69,10 @@ export function DestinationCapabilities({
   data,
   tick,
 }: {
-  data: CapabilityFrame;
+  data?: CapabilityFrame;
   tick: number;
 }) {
+  if (!data) return <DestinationControlComparison tick={tick} />;
   if ("scope" in data && data.scope === comparisonScope)
     return <DestinationControlComparison data={data} tick={tick} />;
   const available = data.state === "unavailable" ? null : data;

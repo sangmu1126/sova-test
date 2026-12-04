@@ -172,12 +172,10 @@ export function OperationalPanel({
       {error && <p role="alert">{error}</p>}
       {value && (
         <>
-          {value.destination_capabilities && (
-            <DestinationCapabilities
-              data={value.destination_capabilities}
-              tick={tick}
-            />
-          )}
+          <DestinationCapabilities
+            data={value.destination_capabilities}
+            tick={tick}
+          />
           {value.cross_cloud && (
             <DirectCloudPanel data={value.cross_cloud} tick={tick} />
           )}

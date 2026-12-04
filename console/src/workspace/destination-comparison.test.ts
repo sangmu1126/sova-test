@@ -7,6 +7,7 @@ import {
   validateComparison,
 } from "./DestinationControlComparison";
 import type { DestinationComparison } from "./DestinationControlComparison";
+import { DestinationCapabilities } from "./DestinationCapabilities";
 
 test("renders all parity families and candidates when the record is unavailable", () => {
   const data = {
@@ -56,4 +57,13 @@ test("rejects claims with incomplete control data or an execution grant", () => 
       validateComparison(incomplete as DestinationComparison),
     ).toThrow();
   }
+});
+
+test("shows the destination checklist on an app without a registered report", () => {
+  const view = renderToStaticMarkup(
+    createElement(DestinationCapabilities, { tick: Date.now() }),
+  );
+  expect(view).toContain("이 앱에 등록된 비교 기록이 없습니다.");
+  expect(view).toContain("백업 복원·데이터 무결성");
+  expect(view).not.toContain("유지 확인");
 });
