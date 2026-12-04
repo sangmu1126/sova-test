@@ -9,6 +9,7 @@
 ## 먼저 볼 문서
 
 - [AWS 삭제·암호화 백업·재생성](docs/personal-cold-recovery.md): 개인 Sova AWS만 정리하는 별도 도구. 실제 복원 인수와 원본 삭제의 완료 여부는 연결된 증거를 확인한다.
+- [목적지 기능 재현 · AWS → GCP](docs/development/destination-capability-parity-2026-12-04.md)에서 두 환경의 시크릿 읽기·격리·회전을 시험하고 앱별 콘솔에서 확인하는 방법을 설명한다.
 - [개인 AWS/VM 환경 재개·중지 자동화](docs/personal-environment-lifecycle.md): `bin/sova-env up/down`의 실제 앱 데이터 경로 기동·중지 검증. 클라우드 보관 비용과 키체인·닫힌 볼륨의 미검증 범위를 구분한다.
 
 - [네이티브 사용자 흐름·실제 로그인 E2E](docs/user-journey-workspace.md): 등록 → 계획 → 독립 승인 → 실행 → 검증·보류·별도 승인 복귀. 로컬 실제 IdP·HTTP·PostgreSQL 검증과 AWS→VM 운영 인수의 차이를 명시한다.
