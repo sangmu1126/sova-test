@@ -6,7 +6,8 @@ let proof = sessionStorage.getItem("consultation-proof") || "",
   cursor = 0,
   generation = 0;
 const messages = new Map(),
-  outbox = new Map();
+  outbox = new Map(),
+  pendingAttachments = new Map();
 function status(text) {
   $("status").textContent = text;
 }
@@ -90,6 +91,7 @@ async function choose(id) {
   messages.clear();
   $("messages").replaceChildren();
   $("attachment").replaceChildren();
+  showAttachmentRetry(pendingAttachments.get(room));
   $("room-title").textContent = "상담 " + id.slice(0, 8);
   $("summary-result").textContent = "";
   stream();
@@ -202,46 +204,115 @@ $("message-form").onsubmit = async (event) => {
       console.info("Message acknowledgement unverified; no success claim.");
   }
 };
+function showAttachmentRetry(job) {
+  if (!job?.request || job.busy || job.sessionProof !== proof || job.target !== room) return;
+  const retry = document.createElement("button");
+  retry.textContent = job.file.name + " 저장 다시 확인";
+  retry.onclick = () => void uploadAttachment(job);
+  job.retry?.remove();
+  job.retry = retry;
+  $("attachment").append(retry);
+}
+
+function showDownload(job) {
+  const button = document.createElement("button");
+  button.textContent = job.file.name + " 다운로드";
+  button.onclick = async () => {
+    try {
+      const response = await api(job.path);
+      const blob = await response.blob(),
+        url = URL.createObjectURL(blob),
+        link = document.createElement("a");
+      link.href = url;
+      link.download = job.file.name;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+      status(error.message);
+    }
+  };
+  $("attachment").append(button);
+}
+
+async function uploadAttachment(job) {
+  if (job.busy || job.sessionProof !== proof) return;
+  job.busy = true;
+  job.retry?.remove();
+  const current = () => job.target === room && job.sessionProof === proof;
+  const ownJob = () => pendingAttachments.get(job.target) === job;
+  let unconfirmed = false;
+  try {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      if (job.sessionProof !== proof) {
+        if (ownJob()) pendingAttachments.delete(job.target);
+        return;
+      }
+      try {
+        await api(job.path, undefined, job.request);
+        if (ownJob()) pendingAttachments.delete(job.target);
+        job.retry?.remove();
+        if (current()) {
+          showDownload(job);
+          status("첨부 저장·메타데이터 확인 완료");
+        }
+        return;
+      } catch (error) {
+        if (error.status && error.status < 500 && error.status !== 408) {
+          if (ownJob()) pendingAttachments.delete(job.target);
+          throw error;
+        }
+        if ((error.status && ![408, 503].includes(error.status)) ||
+            attempt === 4 || job.sessionProof !== proof) throw error;
+        if (current()) status("첨부 저장 결과 확인 중 · 같은 첨부 ID로 재확인");
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+      }
+    }
+  } catch (error) {
+    unconfirmed = ownJob();
+    if (current())
+      status((unconfirmed ? "첨부 저장 미확정: " : "첨부 요청 거부: ") + error.message);
+  } finally {
+    job.busy = false;
+    if (unconfirmed) showAttachmentRetry(job);
+  }
+}
+
 $("file").onchange = async () => {
-  const file = $("file").files[0];
-  if (!file || !room) return;
-  if (file.size > 1048576) {
-    status("첨부는 1MB 이하로 제한합니다.");
+  const input = $("file"),
+    file = input.files[0],
+    target = room,
+    sessionProof = proof;
+  if (!file || !target) return;
+  input.value = "";
+  if (!file.size || file.size > 1048576) {
+    status("첨부는 1바이트 이상, 1MB 이하로 제한합니다.");
     return;
   }
-  const target = room,
-    id = crypto.randomUUID();
+  for (const [id, job] of pendingAttachments)
+    if (job.sessionProof !== sessionProof) pendingAttachments.delete(id);
+  if (pendingAttachments.has(target) || pendingAttachments.size >= 8) {
+    status("저장이 미확정인 첨부를 먼저 확인하세요.");
+    return;
+  }
+  const id = crypto.randomUUID();
+  const job = { file, target, sessionProof, path: `/api/rooms/${target}/attachments/${id}` };
+  pendingAttachments.set(target, job);
   try {
-    await api(`/api/rooms/${target}/attachments/${id}`, undefined, {
+    job.request = {
       method: "PUT",
       headers: {
-        "X-Consultation-CSRF": proof,
+        "X-Consultation-CSRF": sessionProof,
         "Content-Type": "application/octet-stream",
         "X-Filename-Encoded": encodeURIComponent(file.name),
       },
       body: await file.arrayBuffer(),
-    });
-    const b = document.createElement("button");
-    b.textContent = file.name + " 다운로드";
-    b.onclick = async () => {
-      try {
-        const response = await api(`/api/rooms/${target}/attachments/${id}`);
-        const blob = await response.blob(),
-          url = URL.createObjectURL(blob),
-          a = document.createElement("a");
-        a.href = url;
-        a.download = file.name;
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-      } catch (e) {
-        status(e.message);
-      }
     };
-    $("attachment").append(b);
-    status("첨부 저장·메타데이터 확인 완료");
-  } catch (e) {
-    status("첨부 저장 미확정: " + e.message);
+  } catch (error) {
+    if (pendingAttachments.get(target) === job) pendingAttachments.delete(target);
+    if (room === target && proof === sessionProof) status("첨부 파일을 읽을 수 없습니다.");
+    return;
   }
+  await uploadAttachment(job);
 };
 $("summary").onclick = async () => {
   if (!room) return;
