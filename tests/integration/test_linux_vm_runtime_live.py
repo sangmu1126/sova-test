@@ -1,5 +1,6 @@
 """Opt-in, isolated native Linux Engine qualification for the order canary."""
 
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import http.client
@@ -36,6 +37,7 @@ EDGE = os.environ.get("SOVA_TEST_LINUX_EDGE_IMAGE")
 AWS_ARTIFACTS = os.environ.get("SOVA_TEST_AWS_NATIVE_ARTIFACTS")
 CAPABILITY_REPORT = os.environ.get("SOVA_TEST_DESTINATION_COMPARISON_DIR")
 CONTINUITY_REPORT = os.environ.get("SOVA_TEST_NATIVE_CONTINUITY_DIR")
+GATEWAY = os.environ.get("SOVA_TEST_NATIVE_ORDER_GATEWAY") == "1"
 CUTOVER = os.environ.get("SOVA_TEST_LINUX_CUTOVER") == "1" or bool(AWS_ARTIFACTS or CAPABILITY_REPORT or CONTINUITY_REPORT)
 pytestmark = pytest.mark.skipif(
     not CUTOVER and (not SOCKET or not IMAGE),
@@ -44,6 +46,8 @@ pytestmark = pytest.mark.skipif(
 
 
 def test_native_vm_prepares_real_order_app_and_keeps_authority_outside_runtime(tmp_path):
+    if GATEWAY and not CONTINUITY_REPORT:
+        pytest.fail("Gateway qualification requires the independent client journal")
     if CAPABILITY_REPORT and AWS_ARTIFACTS:
         pytest.fail("Native comparison evidence must be collected in its own local trial")
     if CUTOVER and not (SOCKET and IMAGE and EDGE):
@@ -417,7 +421,7 @@ def prove_private_edge(path, *, docker, fill, profile, runtime, network, edge_vo
 def prove_cutover(path, *, docker, fill, wait_for, network, runtime, db_ca, edge_certs,
                   client_token, admin_password, expires, owned, label_args):
     tenant, run = runtime.scope["tenant_id"], runtime.scope["environment_id"]
-    settings = dict(docker=docker, fill=fill, network=network, runtime=runtime, db_ca=db_ca,
+    settings = dict(fixture_path=path, docker=docker, fill=fill, network=network, runtime=runtime, db_ca=db_ca,
                     edge_certs=edge_certs, client_token=client_token, admin_password=admin_password,
                     owned=owned, label_args=label_args)
     if AWS_ARTIFACTS:
@@ -501,7 +505,7 @@ GRANT USAGE, SELECT ON SEQUENCE order_number_seq TO orders_user;
     return source, app_ca, source_ca, source_admin
 
 
-def exercise_cutover(*, source, app_ca, source_ca, source_admin, remote, docker, fill,
+def exercise_cutover(*, fixture_path, source, app_ca, source_ca, source_admin, remote, docker, fill,
                      network, runtime, db_ca, edge_certs, client_token, admin_password, owned, label_args):
     tenant, run = runtime.scope["tenant_id"], runtime.scope["environment_id"]
     edge, route_volume = run + "-stable", run + "-route"
@@ -560,18 +564,24 @@ def exercise_cutover(*, source, app_ca, source_ca, source_admin, remote, docker,
         return json.loads(result.stdout)
 
     summaries, snapshots = {}, {}
+    origin = f"https://localhost:{port}"
+    entry = nullcontext(origin)
     if continuity_dir:
-        from native_order_continuity import CutoverTraffic, private_json
+        from native_order_continuity import CutoverTraffic, private_json, serve_order_gateway
 
-    def measured_phase(action, before, after):
+        if GATEWAY:
+            entry = serve_order_gateway(fixture_path, upstream=origin, tenant=tenant,
+                                        run=run, token=client_token)
+
+    def measured_phase(action, before, after, client_origin):
         if not continuity_dir:
             return run_driver(action)
         assert docker("port", edge, "9443/tcp") == f"127.0.0.1:{port}", (
             "The published origin must stay fixed through HAProxy restart"
         )
         with CutoverTraffic(
-            continuity_dir, origin=f"https://localhost:{port}", ca=edge_certs[0],
-            run=run, tenant=tenant, token=client_token, before=before, after=after,
+            continuity_dir, origin=client_origin, ca=edge_certs[0],
+            run=run, tenant=tenant, token=client_token, before=before, after=after, gateway=GATEWAY,
         ) as traffic:
             outcome = run_driver(action)
             assert traffic.switched.wait(15), "No client confirmation on the new route"
@@ -579,10 +589,11 @@ def exercise_cutover(*, source, app_ca, source_ca, source_admin, remote, docker,
         snapshots[before] = traffic.snapshot
         return outcome
 
-    forward = measured_phase("forward", "source", "target")
-    assert forward["active_side"] == "target"
-    docker("container", "restart", edge, timeout=45)
-    returned = measured_phase("return", "target", "source")
+    with entry as client_origin:
+        forward = measured_phase("forward", "source", "target", client_origin)
+        assert forward["active_side"] == "target"
+        docker("container", "restart", edge, timeout=45)
+        returned = measured_phase("return", "target", "source", client_origin)
     assert returned["target_route_survived_restart"] and returned["inserted_on_target_preserved"]
     docker("container", "restart", edge, timeout=45)
     restarted = run_driver("after-restart")
@@ -596,6 +607,8 @@ def exercise_cutover(*, source, app_ca, source_ca, source_admin, remote, docker,
         private_json(continuity_dir / "result.json", evidence)
         for side in summaries:
             assert summaries[side]["client_budget_met"], summaries[side]
+            if GATEWAY:
+                assert summaries[side]["initial_failures"] == 0, summaries[side]
             assert verified[side]["one_result_per_request"], verified[side]
     print(json.dumps(evidence), flush=True)
     return evidence
