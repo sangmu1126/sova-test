@@ -1,12 +1,13 @@
 """Private app-scoped projection of direct-cloud samples and public VM rates."""
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import math
 import re
 
 from sova.domain.contracts import ContractError, digest, utc
 from sova.domain.costs import CostItem
+from sova.service.direct_cloud_status import project_status
 
 PROFILES = {
     "aws": ("ap-northeast-2", "t3.small", "https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/price-changes.html"),
@@ -97,19 +98,72 @@ def _rates(raw):
             "missing_providers": sorted(PROFILES.keys() - found.keys()), "complete_tco": False}
 
 
+def _billing(raw, scope, run_id):
+    _keys(raw, "version tenant_id application_id run_id observed_at start end_exclusive providers")
+    if (raw["tenant_id"], raw["application_id"], raw["run_id"]) != (*scope, run_id):
+        raise ContractError("Billing observation scope differs")
+    first, last = (date.fromisoformat(raw[name]) for name in ("start", "end_exclusive"))
+    if not 1 <= (last - first).days <= 7 or last > utc(datetime.fromisoformat(raw["observed_at"])).date() + timedelta(days=1):
+        raise ContractError("Expected a bounded billing interval")
+
+    _keys(raw["providers"], "aws gcp")
+    sources = {"aws": "aws_cost_explorer", "gcp": "gcp_bigquery_export"}
+    reasons = {
+        "aws": {"allocation_tag_not_active", "billing_data_unavailable", "billing_interval_incomplete",
+                "estimated_zero_not_verified", "billing_query_unavailable"},
+        "gcp": {"no_visible_export_dataset", "export_binding_required", "export_visibility_unavailable"},
+    }
+    rows = {}
+    for provider, source in sources.items():
+        row = raw["providers"][provider]
+        _keys(row, "source status amount currency reason")
+        status, amount, currency, reason = (row[key] for key in ("status", "amount", "currency", "reason"))
+        if row["source"] != source:
+            raise ContractError("Billing source does not match its environment")
+        if status == "unavailable":
+            if amount is not None or currency is not None or reason not in reasons[provider]:
+                raise ContractError("Unavailable billing amount must remain unknown")
+        elif provider == "aws" and status in ("provisional", "reported"):
+            if (reason is not None or currency != "USD" or type(amount) is not str
+                    or not re.fullmatch(r"-?[0-9]{1,19}(?:\.[0-9]{1,18})?", amount)
+                    or abs(Decimal(amount)) > Decimal("1e18")
+                    or (status == "provisional" and Decimal(amount) == 0)):
+                raise ContractError("Invalid attributable billing amount")
+        else:
+            raise ContractError("Unknown billing availability")
+        rows[provider] = row
+    return {"start": first.isoformat(), "end_exclusive": last.isoformat(), "providers": rows,
+            "complete_tco": False}
+
+
 def read_cross_cloud(spec, scope, now, load):
     frames = {}
-    for kind, path, ttl in (("monitoring", spec["monitoring_file"], timedelta(minutes=5)),
-                            ("public_compute", spec["pricing_file"], timedelta(hours=24))):
-        if path is None:
-            frames[kind] = {"state": "unavailable", "reason": "collector_not_configured"}
-            continue
+    readers = {
+        "monitoring": (spec["monitoring_file"], timedelta(minutes=5),
+                       lambda raw: _monitoring(raw, scope, spec["run_id"])),
+        "public_compute": (spec["pricing_file"], timedelta(hours=24), _rates),
+    }
+    if "billing_file" in spec:
+        readers["billing"] = (spec["billing_file"], timedelta(hours=24),
+                              lambda raw: _billing(raw, scope, spec["run_id"]))
+    for kind, (path, ttl, reader) in readers.items():
+        frames[kind] = {"state": "unavailable", "reason": "collector_not_configured"}
+        if path is not None:
+            try:
+                raw, record_digest = load(path)
+                if type(raw["version"]) is not int or raw["version"] != 1:
+                    raise ContractError("Unsupported direct-cloud record")
+                body = reader(raw)
+                frames[kind] = {**_frame(raw, record_digest, now, ttl), **body}
+            except (OSError, ContractError, KeyError, TypeError, ValueError, OverflowError, InvalidOperation):
+                frames[kind] = {"state": "unavailable", "reason": "collector_record_invalid_or_unreadable"}
+
+    periodic = spec.get("periodic")
+    if periodic is not None:
         try:
-            raw, record_digest = load(path)
-            if type(raw["version"]) is not int or raw["version"] != 1:
-                raise ContractError("Unsupported direct-cloud record")
-            body = _monitoring(raw, scope, spec["run_id"]) if kind == "monitoring" else _rates(raw)
-            frames[kind] = {**_frame(raw, record_digest, now, ttl), **body}
-        except (OSError, ContractError, KeyError, TypeError, ValueError, OverflowError, InvalidOperation):
-            frames[kind] = {"state": "unavailable", "reason": "collector_record_invalid_or_unreadable"}
+            raw, record_digest = load(periodic["file"])
+            frames["periodic"] = {**project_status(raw, scope, spec["run_id"], periodic["profile_sha256"], now),
+                                  "record_sha256": record_digest}
+        except (OSError, ContractError, KeyError, TypeError, ValueError, OverflowError):
+            frames["periodic"] = {"state": "unavailable", "reason": "collector_record_invalid_or_unreadable"}
     return frames

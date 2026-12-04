@@ -13,7 +13,7 @@ import math
 from pathlib import Path
 
 from sova.adapters.kubernetes.https import private_text
-from sova.domain.contracts import ContractError, identifier, utc
+from sova.domain.contracts import ContractError, digest, identifier, utc
 from sova.domain.json_documents import json_document
 from sova.service.direct_cloud_reads import read_cross_cloud
 
@@ -51,8 +51,6 @@ class OperationalReadModels:
                         "Exact operator-selected observation binding required"
                     )
                 if kind == "health":
-                    from sova.domain.contracts import digest
-
                     digest(spec["producer_sha256"])
                 else:
                     if (
@@ -65,13 +63,21 @@ class OperationalReadModels:
                     identifier(spec["run_id"])
             cross_cloud = row.get("cross_cloud")
             if cross_cloud is not None:
-                if type(cross_cloud) is not dict or set(cross_cloud) != {"run_id", "monitoring_file", "pricing_file"}:
+                if type(cross_cloud) is not dict or set(cross_cloud) - {"periodic", "billing_file"} != {
+                    "run_id", "monitoring_file", "pricing_file"
+                }:
                     raise ContractError("Exact direct-cloud registration required")
                 identifier(cross_cloud["run_id"])
-                for field in ("monitoring_file", "pricing_file"):
-                    path = cross_cloud[field]
+                for field in ("monitoring_file", "pricing_file", "billing_file"):
+                    path = cross_cloud.get(field)
                     if path is not None and (type(path) is not str or not Path(path).is_absolute()):
                         raise ContractError("Operator-selected direct-cloud path required")
+                if "periodic" in cross_cloud:
+                    periodic = cross_cloud["periodic"]
+                    if (type(periodic) is not dict or set(periodic) != {"file", "profile_sha256"}
+                            or type(periodic["file"]) is not str or not Path(periodic["file"]).is_absolute()):
+                        raise ContractError("Operator-selected registered periodic observation required")
+                    digest(periodic["profile_sha256"])
             self.entries[key] = row
 
     @classmethod
