@@ -12,12 +12,15 @@ from sova.domain.contracts import ContractError, identifier
 
 
 class AWSRunCostObservation:
-    def __init__(self, client, *, run_id, account_id):
+    def __init__(self, client, *, run_id, account_id, tag_key="RunId"):
         self.client=client
         self.run_id=identifier(run_id)
         if not isinstance(account_id,str) or len(account_id)!=12 or not account_id.isdecimal():
             raise ContractError("Registered twelve-digit account required")
         self.account_id=account_id
+        if tag_key not in ("RunId", "sova-qualification"):
+            raise ContractError("Expected an approved allocation tag")
+        self.tag_key=tag_key
 
     def observe(self, *, start, end):
         if type(start) is not date or type(end) is not date or not start<end or (end-start).days>366:
@@ -29,7 +32,7 @@ class AWSRunCostObservation:
         token=None
         seen=set()
         for _ in range(4):
-            args={"TagKeys":["RunId"],"MaxResults":100}
+            args={"TagKeys":[self.tag_key],"MaxResults":100}
             if token:
                 args["NextToken"]=token
             response=self.client.list_cost_allocation_tags(**args)
@@ -42,7 +45,7 @@ class AWSRunCostObservation:
             seen.add(token)
         else:
             raise ContractError("Billing tag inventory exceeds its bound")
-        exact=[t for t in tags if t.get("TagKey")=="RunId"]
+        exact=[t for t in tags if t.get("TagKey")==self.tag_key]
         if len(exact)!=1 or exact[0].get("Status")!="Active":
             return {**base,"available":False,"reason":"allocation_tag_not_active","estimated":None}
         totals=[]
@@ -51,7 +54,7 @@ class AWSRunCostObservation:
         for _ in range(4):
             args={"TimePeriod":{"Start":start.isoformat(),"End":end.isoformat()},"Granularity":"DAILY",
                 "Metrics":["UnblendedCost"],"Filter":{"And":[{"Dimensions":{"Key":"LINKED_ACCOUNT","Values":[self.account_id]}},
-                    {"Tags":{"Key":"RunId","Values":[self.run_id],"MatchOptions":["EQUALS"]}}]}}
+                    {"Tags":{"Key":self.tag_key,"Values":[self.run_id],"MatchOptions":["EQUALS"]}}]}}
             if token:
                 args["NextPageToken"]=token
             response=self.client.get_cost_and_usage(**args)
@@ -92,4 +95,4 @@ class AWSRunCostObservation:
                 "provider_reported_currency":"USD","daily_intervals":len(periods)}
         return {**base,"available":True,"reason":None,"amount":str(amount),"currency":"USD",
             "estimated":any(r["Estimated"] for r in totals),"daily_intervals":len(periods),
-            "unattributed_cost_is_not_zero":True,"coverage":"Costs carrying this active RunId only; excludes unallocated/shared/local-VM TCO"}
+            "unattributed_cost_is_not_zero":True,"coverage":f"Costs carrying this active {self.tag_key} only; excludes unallocated/shared/local-VM TCO"}

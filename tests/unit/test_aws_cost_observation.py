@@ -74,3 +74,17 @@ def test_final_zero_is_preserved_as_a_scoped_final_billing_result():
     result=observer.observe(start=date(2026,11,18),end=date(2026,11,19))
     assert result['amount']=='0' and result['available'] is True
     assert result['estimated'] is False and result['complete_tco'] is False
+
+
+def test_only_the_direct_trial_tag_can_be_selected_on_a_known_cost_reader():
+    from datetime import date
+    from types import SimpleNamespace
+
+    calls = []
+    client = SimpleNamespace(list_cost_allocation_tags=lambda **args: calls.append(args) or {})
+    direct = AWSRunCostObservation(client, run_id="trial", account_id="123456789012", tag_key="sova-qualification")
+    result = direct.observe(start=date(2026, 12, 4), end=date(2026, 12, 5))
+    assert calls == [{"TagKeys": ["sova-qualification"], "MaxResults": 100}]
+    assert result["reason"] == "allocation_tag_not_active" and result["amount"] is None
+    with pytest.raises(ContractError):
+        AWSRunCostObservation(client, run_id="trial", account_id="123456789012", tag_key="Name")
