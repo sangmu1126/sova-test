@@ -3,6 +3,11 @@ import { api } from "./auth";
 import type { Identity } from "./auth";
 import { checkDirectCloud, DirectCloudPanel } from "./DirectCloudPanel";
 import type { DirectCloud } from "./DirectCloudPanel";
+import {
+  checkCapabilities,
+  DestinationCapabilities,
+} from "./DestinationCapabilities";
+import type { CapabilityFrame } from "./DestinationCapabilities";
 
 type Frame = {
   state: "fresh" | "historical" | "unavailable";
@@ -29,6 +34,7 @@ type Observations = {
   health: Frame;
   cost: Frame;
   cross_cloud?: DirectCloud;
+  destination_capabilities?: CapabilityFrame;
 };
 export function checkedObservations(
   raw: unknown,
@@ -85,6 +91,8 @@ export function checkedObservations(
   )
     throw new Error("확인되지 않은 비용입니다.");
   if (value.cross_cloud !== undefined) checkDirectCloud(value.cross_cloud);
+  if (value.destination_capabilities !== undefined)
+    checkCapabilities(value.destination_capabilities);
   return value;
 }
 
@@ -164,6 +172,12 @@ export function OperationalPanel({
       {error && <p role="alert">{error}</p>}
       {value && (
         <>
+          {value.destination_capabilities && (
+            <DestinationCapabilities
+              data={value.destination_capabilities}
+              tick={tick}
+            />
+          )}
           {value.cross_cloud && (
             <DirectCloudPanel data={value.cross_cloud} tick={tick} />
           )}

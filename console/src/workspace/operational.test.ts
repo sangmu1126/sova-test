@@ -1,4 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { DestinationCapabilities } from "./DestinationCapabilities";
 import { checkedObservations } from "./OperationalPanel";
 const make = () => ({
   version: 1,
@@ -144,4 +147,53 @@ it("validates recurring health and keeps absent cloud billing distinct from zero
     reason: null,
   });
   expect(() => checkedObservations(unverified, "t", "a")).toThrow();
+});
+
+it("renders a historical capability comparison without granting execution", () => {
+  const observed = {
+    current_value: "verified",
+    sibling_denied: "verified",
+    rotation_readback: "verified",
+    old_version_denied: "unverified",
+  };
+  const record = {
+    state: "fresh",
+    scope: "synthetic_managed_secret",
+    observed_at: "2026-12-04T09:00:00Z",
+    valid_until: "2026-12-04T10:00:00Z",
+    record_sha256: "f".repeat(64),
+    authorizes_execution: false,
+    cleanup_verified: false,
+    providers: { aws: observed, gcp: observed },
+  };
+  const entry = { ...make(), destination_capabilities: record };
+  const frame = checkedObservations(entry, "t", "a").destination_capabilities!;
+  const page = renderToStaticMarkup(
+    createElement(DestinationCapabilities, {
+      data: frame,
+      tick: Date.parse(record.valid_until),
+    }),
+  );
+  expect(page).toContain("과거 시험 기록");
+  expect(page).toContain("미검증");
+  expect(page).toContain("임시 자원 정리 미확인");
+  for (const invalid of [
+    { ...record, authorizes_execution: true },
+    { ...record, providers: { aws: observed } },
+    {
+      ...record,
+      providers: {
+        aws: observed,
+        gcp: { ...observed, old_version_denied: "PASS" },
+      },
+    },
+  ]) {
+    expect(() =>
+      checkedObservations(
+        { ...entry, destination_capabilities: invalid },
+        "t",
+        "a",
+      ),
+    ).toThrow();
+  }
 });
