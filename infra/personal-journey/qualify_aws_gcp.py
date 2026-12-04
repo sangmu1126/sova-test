@@ -11,7 +11,7 @@ import signal
 from uuid import uuid4
 
 from aws_direct_trial import ACCOUNT, REGION as AWS_REGION, AWSPeer
-from gcp_rke2_canary import TrialConfig, gce, reserve
+from gcp_rke2_canary import TENANT, TrialConfig, gce, reserve
 from gcp_trial_source import PROJECT, ZONE, Source, cloud, save
 from qualify_gcp_rke2 import interrupted, perform
 
@@ -40,7 +40,7 @@ def reconcile(make_aws, gcp, report):
 
 
 def run(directory, direction, profile, cleanup_only=False, preflight_only=False,
-        allow_temporary_eice_role=False):
+        allow_temporary_eice_role=False, measure=False):
     os.umask(0o077)
     path = directory / "result.json"
     if cleanup_only:
@@ -104,13 +104,24 @@ def run(directory, direction, profile, cleanup_only=False, preflight_only=False,
                 if aws_port in {config.iap_port, *config.ports.values()}:
                     raise RuntimeError("Loopback tunnel ports overlap")
                 providers = DIRECTIONS[direction]
+                monitor = None
+                if measure:
+                    from direct_cloud_monitor import DirectCloudMonitor
+
+                    monitor = DirectCloudMonitor(tenant=TENANT, application=config.application, run_id=config.run_id,
+                                                 providers=providers, bundle=config.source_digest)
                 with ExitStack() as stack:
                     for side, provider in zip(("source", "target"), providers):
                         if provider == "aws":
                             stack.enter_context(aws.workload(config, side, instance, endpoint, aws_port))
                         else:
                             stack.enter_context(gce(config, gcp_status, side=side, source=gcp))
-                    perform(config, config.source_digest, report, providers=providers, strict_http=True)
+                    try:
+                        perform(config, config.source_digest, report, providers=providers, strict_http=True,
+                                monitor=monitor)
+                    finally:
+                        if monitor is not None:
+                            save(directory / "monitoring.json", monitor.snapshot(report.get("observed_write_gate_window_ms", {})))
                 report["passed"] = True
     except Exception as error:
         report["error_type"] = type(error).__name__
@@ -137,6 +148,7 @@ def main():
     parser.add_argument("--aws-profile", required=True)
     parser.add_argument("--artifacts", type=Path, required=True)
     parser.add_argument("--allow-temporary-eice-role", action="store_true")
+    parser.add_argument("--measure", action="store_true", help="Capture private OTel client measurements")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--preflight-only", action="store_true")
     actions.add_argument("--cleanup-only", action="store_true")
@@ -146,7 +158,7 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
     report = run(args.artifacts, args.direction, args.aws_profile, args.cleanup_only, args.preflight_only,
-                 args.allow_temporary_eice_role)
+                 args.allow_temporary_eice_role, args.measure)
     print(json.dumps({key: report.get(key) for key in ("direction", "preflight_passed", "passed", "cleanup_verified")}),
           flush=True)
 

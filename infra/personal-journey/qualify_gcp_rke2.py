@@ -58,8 +58,8 @@ class Apps:
 class LocalEntry:
     """One loopback endpoint routing observed HTTPS responses to the current writer."""
 
-    def __init__(self, apps, names):
-        self.apps, self.names = apps, names
+    def __init__(self, apps, names, monitor=None):
+        self.apps, self.names, self.monitor = apps, names, monitor
         self.side = "source"
         self.lock = Lock()
         entry = self
@@ -82,7 +82,11 @@ class LocalEntry:
                 with entry.lock:
                     side = entry.side
                 try:
-                    status, body = entry.apps.request(side, self.command, self.path, payload, headers)
+                    if entry.monitor is not None and self.path.partition("?")[0] == "/orders" and "authorization" in headers:
+                        status, body = entry.monitor.request(entry.apps.request, side, self.command, self.path,
+                                                             kind="orders", data=payload, headers=headers)
+                    else:
+                        status, body = entry.apps.request(side, self.command, self.path, payload, headers)
                 except (OSError, RuntimeError, http.client.HTTPException):
                     self.send_error(502)
                     return
@@ -206,7 +210,7 @@ def observe_http(report, action, *args, **kwargs):
     return receipt
 
 
-def perform(config, target_digest, report, *, providers=("gcp", "rke2"), strict_http=False):
+def perform(config, target_digest, report, *, providers=("gcp", "rke2"), strict_http=False, monitor=None):
     apps = Apps(config, target_digest)
     origin, destination = providers
     original_key, new_key = f"{origin}-before", f"{destination}-after"
@@ -222,6 +226,15 @@ def perform(config, target_digest, report, *, providers=("gcp", "rke2"), strict_
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(1)
+    if monitor is not None:
+        from direct_cloud_monitor import PROBE_COUNT
+
+        for _ in range(PROBE_COUNT):
+            for side in ("source", "target"):
+                try:
+                    monitor.request(apps.request, side, "GET", "/healthz", kind="health")
+                except (OSError, RuntimeError, http.client.HTTPException):
+                    pass
     name_side = establish(config, report)
     pool = ReusedConnections(lambda db: reconnect(config, name_side[db], db))
     try:
@@ -230,7 +243,7 @@ def perform(config, target_digest, report, *, providers=("gcp", "rke2"), strict_
         prepare(config.names, config.app, config.batch, pool, business["connect_as"], schema_on=tuple(name_side))
         with pool(config.names["src"]) as source:
             source.execute("SELECT setval('order_number_seq', 50)")
-        with LocalEntry(apps, config.names) as entry:
+        with LocalEntry(apps, config.names, monitor) as entry:
             world = PostgresWorld(business)
             world._route = entry
             expected_start = config.names["src"]
@@ -262,6 +275,8 @@ def perform(config, target_digest, report, *, providers=("gcp", "rke2"), strict_
                 if readback(factory(), name) != EffectStatus.APPLIED:
                     raise RuntimeError(f"Independent {direction} {name} readback is missing")
                 if name == "commit_route":
+                    if monitor is not None:
+                        monitor.phase = "after_cutover" if direction == "forward" else "after_failback"
                     report["observed_write_gate_window_ms"][direction] = round(
                         (time.monotonic() - pause_started[direction]) * 1000, 3)
                 report["steps"].append({"direction": direction, "action": name, "readback": "APPLIED",
