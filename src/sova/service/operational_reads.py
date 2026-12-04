@@ -15,7 +15,10 @@ from pathlib import Path
 from sova.adapters.kubernetes.https import private_text
 from sova.domain.contracts import ContractError, digest, identifier, utc
 from sova.domain.json_documents import json_document
-from sova.service.destination_capabilities import read_destination_capabilities
+from sova.service.destination_capabilities import (
+    check_capability_registration,
+    read_destination_capabilities,
+)
 from sova.service.direct_cloud_reads import read_cross_cloud
 
 
@@ -81,10 +84,9 @@ class OperationalReadModels:
                     digest(periodic["profile_sha256"])
             capabilities = row.get("destination_capabilities")
             if capabilities is not None:
-                if (type(capabilities) is not dict or capabilities.keys() != {"file", "run_id"}
-                        or type(capabilities["file"]) is not str or not Path(capabilities["file"]).is_absolute()):
-                    raise ContractError("Operator-selected capability file and run required")
-                identifier(capabilities["run_id"])
+                check_capability_registration(capabilities)
+                if type(capabilities["file"]) is not str or not Path(capabilities["file"]).is_absolute():
+                    raise ContractError("Operator-selected capability path required")
             self.entries[key] = row
 
     @classmethod
