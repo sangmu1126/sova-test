@@ -46,7 +46,7 @@ def reconcile(make_aws, gcp, report):
 
 
 def run(directory, direction, profile, cleanup_only=False, preflight_only=False,
-        allow_temporary_eice_role=False, measure=False):
+        allow_temporary_eice_role=False, measure=False, periodic=False):
     os.umask(0o077)
     path = directory / "result.json"
     if cleanup_only:
@@ -77,6 +77,8 @@ def run(directory, direction, profile, cleanup_only=False, preflight_only=False,
         if not cleanup_only:
             if measure:
                 from direct_cloud_monitor import DirectCloudMonitor
+            if periodic:
+                from qualify_periodic_cloud_probes import periodic_trial
 
             aws = make_aws()
             image = aws.preflight()
@@ -123,6 +125,8 @@ def run(directory, direction, profile, cleanup_only=False, preflight_only=False,
                             stack.enter_context(aws.workload(config, side, instance, endpoint, aws_port))
                         else:
                             stack.enter_context(gce(config, gcp_status, side=side, source=gcp))
+                    if periodic:
+                        stack.enter_context(periodic_trial(config, providers, report))
                     try:
                         perform(config, config.source_digest, report, providers=providers, strict_http=True,
                                 monitor=monitor)
@@ -156,6 +160,7 @@ def main():
     parser.add_argument("--artifacts", type=Path, required=True)
     parser.add_argument("--allow-temporary-eice-role", action="store_true")
     parser.add_argument("--measure", action="store_true", help="Capture private OTel client measurements")
+    parser.add_argument("--observe-periodic", action="store_true", help="Qualify the recurring observer over the live peers")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--preflight-only", action="store_true")
     actions.add_argument("--cleanup-only", action="store_true")
@@ -165,7 +170,7 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
     report = run(args.artifacts, args.direction, args.aws_profile, args.cleanup_only, args.preflight_only,
-                 args.allow_temporary_eice_role, args.measure)
+                 args.allow_temporary_eice_role, args.measure, args.observe_periodic)
     print(json.dumps({key: report.get(key) for key in ("direction", "preflight_passed", "passed", "cleanup_verified")}),
           flush=True)
 
