@@ -224,6 +224,7 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path):
     configpath.write_text(json.dumps(config))
     name = "sova-otel-test-" + uuid4().hex[:12]
     common = [
+        "--pull", "never",
         "--user",
         str(os.getuid()),
         "--read-only",
@@ -245,7 +246,7 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path):
 
     def docker(*args, check=True):
         return subprocess.run(
-            ["docker", *args], capture_output=True, text=True, timeout=40, check=check
+            ["docker", *args], capture_output=True, text=True, timeout=120, check=check
         )
 
     session = requests.Session()
@@ -254,6 +255,7 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path):
         validation = docker(
             "run",
             "--rm",
+            "--name", name + "-validate",
             *common,
             candidate,
             "validate",
@@ -339,16 +341,15 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path):
             finally:
                 local.close()
 
-        for attempt in range(30):
+        # A published Docker port can accept TCP before the TLS receiver
+        # has initialized. Only the startup check retries connection failures.
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
             try:
                 response = send("source", values["target"])
                 break
-            except requests.exceptions.SSLError:
-                if attempt > 3:
-                    raise
-                time.sleep(0.2)
             except requests.ConnectionError:
-                time.sleep(0.2)
+                time.sleep(0.3)
         else:
             pytest.fail(
                 "Own Collector did not start: "
@@ -422,8 +423,10 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path):
         time.sleep(0.7)
         assert len(observations) == 3
     finally:
-        docker("rm", "-f", name, check=False)
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=3)
-        session.close()
+        try:
+            docker("rm", "-f", name, name + "-validate", check=False)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+            session.close()
