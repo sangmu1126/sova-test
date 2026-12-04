@@ -9,7 +9,7 @@ RUN python -m pip install --no-cache-dir --require-hashes -r requirements.lock \
     && mkdir -p /data/objects \
     && chown -R 10001:10001 /data \
     && chmod 700 /data /data/objects
-COPY --chown=10001:10001 __init__.py storage.py objects.py telemetry.py private_files.py service.py /app/consultation/
+COPY --chown=10001:10001 __init__.py storage.py objects.py onprem_objects.py telemetry.py private_files.py service.py /app/consultation/
 COPY --chown=10001:10001 web/index.html web/app.js web/style.css /app/consultation/web/
 USER 10001:10001
 EXPOSE 8080

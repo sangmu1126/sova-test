@@ -101,8 +101,12 @@ def configured_objects():
     backend = os.environ.get("CONSULTATION_OBJECT_BACKEND", "local")
     if backend == "local":
         return LocalObjects(os.environ.get("CONSULTATION_OBJECT_DIR", "/data/objects"))
+    if backend == "onprem-s3":
+        from .onprem_objects import configured_onprem_objects
+
+        return configured_onprem_objects()
     if backend != "s3":
-        raise ValueError("Explicit local or S3 object backend required")
+        raise ValueError("Explicit local, S3 or on-prem S3 object backend required")
     if any(
         key.startswith("AWS_ENDPOINT_URL") and value
         for key, value in os.environ.items()

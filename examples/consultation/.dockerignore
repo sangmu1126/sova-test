@@ -2,6 +2,7 @@
 !__init__.py
 !storage.py
 !objects.py
+!onprem_objects.py
 !telemetry.py
 !private_files.py
 !service.py
