@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ConnectionClosedError
 import pytest
 
 from examples.consultation.objects import ObjectUnavailable
@@ -31,7 +31,9 @@ KEY = "attachments"
 PREFIX = "attachments"
 
 
-def gateway_call(endpoint, tls, path, payload=None, token=None, *, timeout=3):
+def gateway_call(
+    endpoint, tls, path, payload=None, token=None, *, timeout=3, method=None
+):
     target = urlsplit(endpoint)
     headers = {"Content-Type": "application/json"}
     if token:
@@ -41,7 +43,7 @@ def gateway_call(endpoint, tls, path, payload=None, token=None, *, timeout=3):
     )
     try:
         with_closing.request(
-            "GET" if payload is None else "POST",
+            method or ("GET" if payload is None else "POST"),
             "/v1/" + path,
             json.dumps(payload).encode() if payload is not None else None,
             headers,
@@ -154,8 +156,10 @@ def transit(tmp_path):
             root_token = init["root_token"]
             del init
 
-            def admin(path, payload=None):
-                return gateway_call(endpoint, context, path, payload, root_token)
+            def admin(path, payload=None, *, method=None):
+                return gateway_call(
+                    endpoint, context, path, payload, root_token, method=method
+                )
 
             end = time.monotonic() + 25
             while time.monotonic() < end:
@@ -427,7 +431,7 @@ def consultation_objects(protected_store):
 
 @pytest.mark.postgres
 def test_consultation_http_uses_encrypted_destination_and_recovers_after_revocation(
-    consultation, protected_store, transit
+    consultation, protected_store, transit, monkeypatch
 ):
     app, neighbor, _ = consultation["clients"]
     room = consultation["users"][0]["room_id"]
@@ -438,7 +442,7 @@ def test_consultation_http_uses_encrypted_destination_and_recovers_after_revocat
         "Content-Type": "application/octet-stream",
         "X-Filename": "statement.txt",
     }
-    _, gateway, bucket = protected_store
+    objects, gateway, bucket = protected_store
     _, _, _, _, token_file, _, admin, app_token = transit
 
     upload = app.put(uri, content=content, headers=headers)
@@ -467,6 +471,41 @@ def test_consultation_http_uses_encrypted_destination_and_recovers_after_revocat
     assert app.get(uri).content == content
     assert app.put(new_uri, content=content, headers=headers).status_code == 200
     assert app.get(new_uri).content == content
+
+    ambiguous = str(uuid4())
+    ambiguous_uri = f"/api/rooms/{room}/attachments/{ambiguous}"
+    send = objects._client.put_object
+
+    def lose_acknowledgement(**kwargs):
+        send(**kwargs)
+        raise ConnectionClosedError(endpoint_url=objects._client.meta.endpoint_url)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(objects._client, "put_object", lose_acknowledgement)
+        assert (
+            app.put(ambiguous_uri, content=content, headers=headers).status_code == 503
+        )
+    assert app.get(ambiguous_uri).status_code == 403
+    with gateway.get_object(Bucket=bucket, Key=f"{PREFIX}/{ambiguous}")[
+        "Body"
+    ] as stored:
+        ciphertext = stored.read()
+    assert app.put(ambiguous_uri, content=content, headers=headers).status_code == 200
+    assert app.get(ambiguous_uri).content == content
+    with gateway.get_object(Bucket=bucket, Key=f"{PREFIX}/{ambiguous}")[
+        "Body"
+    ] as retried:
+        assert retried.read() == ciphertext
+
+    spans = consultation["telemetry"].buffer.snapshot()["spans"]
+    statuses = {
+        span["attributes"]["http.response.status_code"]
+        for span in spans
+        if span["attributes"].get("http.route")
+        == "/api/rooms/{room_id}/attachments/{attachment_id}"
+    }
+    assert {200, 403, 503} <= statuses
+    assert content.decode() not in repr(spans) and uri not in repr(spans)
 
 
 def replace_token(token_file, token):
