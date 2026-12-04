@@ -1,0 +1,555 @@
+"""An isolated OpenBao Transit process and the loopback S3 integration fixture."""
+
+import base64
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import socket
+import ssl
+import subprocess
+from threading import Thread
+import time
+from datetime import UTC, datetime
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from botocore.exceptions import ClientError
+import pytest
+
+from examples.consultation.objects import ObjectUnavailable
+from examples.consultation.onprem_objects import TransitCipher
+from examples.consultation.storage import Conflict
+from test_consultation_workload import consultation as consultation_fixture
+
+pytestmark = pytest.mark.s3
+consultation = consultation_fixture
+SCOPE = "tenant-a/consultation"
+MOUNT = "trial-transit"
+KEY = "attachments"
+PREFIX = "attachments"
+
+
+def gateway_call(endpoint, tls, path, payload=None, token=None, *, timeout=3):
+    target = urlsplit(endpoint)
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["X-Vault-Token"] = token
+    with_closing = http.client.HTTPSConnection(
+        target.hostname, target.port, context=tls, timeout=timeout
+    )
+    try:
+        with_closing.request(
+            "GET" if payload is None else "POST",
+            "/v1/" + path,
+            json.dumps(payload).encode() if payload is not None else None,
+            headers,
+        )
+        response = with_closing.getresponse()
+        body = response.read(65537)
+        return response.status, json.loads(body) if body else {}
+    finally:
+        with_closing.close()
+
+
+def certificate(path):
+    cert, key = path / "ca.pem", path / "key.pem"
+    config = path / "openssl.cnf"
+    config.write_text(
+        "[req]\ndistinguished_name=dn\nx509_extensions=extensions\nprompt=no\n"
+        "[dn]\nCN=localhost\n[extensions]\nsubjectAltName=DNS:localhost\n"
+        "basicConstraints=critical,CA:TRUE\n"
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-x509",
+            "-days",
+            "1",
+            "-config",
+            str(config),
+            "-out",
+            str(cert),
+            "-keyout",
+            str(key),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=15,
+    )
+    key.chmod(0o600)
+    return cert, key
+
+
+@pytest.fixture
+def transit(tmp_path):
+    binary = os.environ.get("SOVA_TEST_OPENBAO_BINARY")
+    if not binary:
+        pytest.skip("Verified OpenBao binary required for isolated Transit test")
+    if not Path(binary).is_absolute() or not os.access(binary, os.X_OK):
+        pytest.fail("Absolute executable OpenBao binary required")
+    tmp_path.chmod(0o700)
+    ca_file, key_file = certificate(tmp_path)
+    context = ssl.create_default_context(cafile=str(ca_file))
+    with socket.socket() as listener, socket.socket() as peer:
+        listener.bind(("127.0.0.1", 0))
+        peer.bind(("127.0.0.1", 0))
+        port, peer_port = listener.getsockname()[1], peer.getsockname()[1]
+    endpoint = f"https://localhost:{port}"
+    backend = tmp_path / "storage"
+    backend.mkdir(mode=0o700)
+    config = tmp_path / "bao.hcl"
+    audit = tmp_path / "audit.jsonl"
+    config.write_text(
+        f'api_addr = "{endpoint}"\ncluster_addr = "https://127.0.0.1:{peer_port}"\n'
+        f'storage "raft" {{\n path = "{backend}"\n node_id = "local-trial"\n}}\n'
+        f'listener "tcp" {{\n  address = "127.0.0.1:{port}"\n'
+        f'  cluster_address = "127.0.0.1:{peer_port}"\n'
+        f'  tls_cert_file = "{ca_file}"\n  tls_key_file = "{key_file}"\n}}\n'
+        f'audit "file" "trial" {{\n options {{\n file_path = "{audit}"\n }}\n}}\n'
+    )
+    with (tmp_path / "bao.log").open("w") as log:
+        proc = subprocess.Popen(
+            [binary, "server", "-config", str(config)],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
+        )
+        try:
+            end = time.monotonic() + 12
+            while time.monotonic() < end and proc.poll() is None:
+                try:
+                    status, _ = gateway_call(endpoint, context, "sys/health")
+                    if status == 501:
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.2)
+            else:
+                pytest.fail("Isolated OpenBao did not start")
+            status, init = gateway_call(
+                endpoint,
+                context,
+                "sys/init",
+                {"secret_shares": 1, "secret_threshold": 1},
+                timeout=25,
+            )
+            assert status == 200, "OpenBao initialization failed"
+            assert (
+                gateway_call(
+                    endpoint,
+                    context,
+                    "sys/unseal",
+                    {"key": init["keys"][0]},
+                    timeout=25,
+                )[0]
+                == 200
+            )
+            root_token = init["root_token"]
+            del init
+
+            def admin(path, payload=None):
+                return gateway_call(endpoint, context, path, payload, root_token)
+
+            end = time.monotonic() + 25
+            while time.monotonic() < end:
+                status, health = gateway_call(endpoint, context, "sys/health")
+                if status == 200 and health.get("standby") is False:
+                    status, leader = gateway_call(endpoint, context, "sys/leader")
+                    if status == 200 and leader.get("is_self") is True:
+                        break
+                time.sleep(0.3)
+            else:
+                pytest.fail("Isolated OpenBao did not become the active Raft node")
+            assert admin(f"sys/mounts/{MOUNT}", {"type": "transit"})[0] == 204
+            assert admin(
+                f"{MOUNT}/keys/{KEY}",
+                {
+                    "type": "aes256-gcm96",
+                    "derived": True,
+                    "exportable": False,
+                    "allow_plaintext_backup": False,
+                },
+            )[0] in {200, 204}
+            assert (
+                admin(
+                    "sys/policies/acl/attachment-app",
+                    {
+                        "policy": "\n".join(
+                            f'path "{MOUNT}/{operation}/{KEY}" {{ capabilities = ["update"] }}'
+                            for operation in ("encrypt", "decrypt")
+                        )
+                    },
+                )[0]
+                == 204
+            )
+
+            def app_token():
+                status, result = admin(
+                    "auth/token/create",
+                    {
+                        "policies": ["attachment-app"],
+                        "no_default_policy": True,
+                        "ttl": "5m",
+                    },
+                )
+                assert status == 200, "Scoped token creation failed"
+                return result["auth"]["client_token"]
+
+            token_file = tmp_path / "app-token"
+            token_file.touch(mode=0o600)
+            token_file.write_text(app_token())
+            yield (
+                endpoint,
+                context,
+                ca_file,
+                key_file,
+                token_file,
+                audit,
+                admin,
+                app_token,
+            )
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
+class Relay(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def forward(self):
+        size = int(self.headers.get("Content-Length", "0"))
+        if not 0 <= size <= 3_000_000:
+            self.send_error(413)
+            return
+        payload = self.rfile.read(size) if size else None
+        connection = http.client.HTTPConnection(*self.server.gateway, timeout=5)
+        try:
+            connection.request(
+                self.command,
+                self.path,
+                payload,
+                {
+                    key: value
+                    for key, value in self.headers.items()
+                    if key.lower() not in {"connection", "expect"}
+                },
+            )
+            response = connection.getresponse()
+            body = response.read(3_000_001)
+            if len(body) > 3_000_000:
+                self.send_error(502)
+                return
+            self.send_response_only(response.status)
+            for key, value in response.getheaders():
+                if key.lower() not in {
+                    "connection",
+                    "transfer-encoding",
+                    "content-length",
+                }:
+                    self.send_header(key, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+            self.close_connection = True
+        finally:
+            connection.close()
+
+    do_GET = do_PUT = do_HEAD = forward
+
+
+@pytest.fixture
+def protected_store(s3_stores, transit, monkeypatch, tmp_path):
+    from examples.consultation.service import configured_objects
+
+    _, _, ca_file, key_file, token_file, _, _, _ = transit
+    root = s3_stores["root"]("target")
+    gateway = urlsplit(root.meta.endpoint_url)
+    assert gateway.hostname in {"localhost", "127.0.0.1", "::1"} and gateway.port
+    bucket = "sova-transit-" + uuid4().hex[:12]
+    root.create_bucket(Bucket=bucket)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Relay) as relay:
+        relay.gateway = gateway.hostname, gateway.port
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(ca_file, key_file)
+        relay.socket = tls.wrap_socket(relay.socket, server_side=True)
+        worker = Thread(target=relay.serve_forever, daemon=True)
+        worker.start()
+        try:
+            root.put_bucket_policy(
+                Bucket=bucket,
+                Policy=json.dumps(
+                    {
+                        "Version": "2012-10-17",
+                        "Statement": [
+                            {
+                                "Effect": "Allow",
+                                "Action": ["s3:GetObject", "s3:PutObject"],
+                                "Principal": {
+                                    "AWS": s3_stores["principals"]["target"]["app"]
+                                },
+                                "Resource": f"arn:aws:s3:::{bucket}/{PREFIX}/*",
+                            }
+                        ],
+                    }
+                ),
+            )
+            source, _ = os.environ["SOVA_TEST_S3_WRITERS"].split(",", 1)
+            access, secret = source.split(":", 1)
+            files = {name: tmp_path / name for name in ("access", "secret")}
+            for name, value in (("access", access), ("secret", secret)):
+                files[name].touch(mode=0o600)
+                files[name].write_text(value)
+            values = {
+                "CONSULTATION_OBJECT_BACKEND": "onprem-s3",
+                "CONSULTATION_ONPREM_S3_ENDPOINT": f"https://localhost:{relay.server_address[1]}",
+                "CONSULTATION_ONPREM_S3_CA_FILE": str(ca_file),
+                "CONSULTATION_ONPREM_S3_ACCESS_FILE": str(files["access"]),
+                "CONSULTATION_ONPREM_S3_SECRET_FILE": str(files["secret"]),
+                "CONSULTATION_S3_REGION": "us-east-1",
+                "CONSULTATION_S3_BUCKET": bucket,
+                "CONSULTATION_S3_PREFIX": PREFIX,
+                "CONSULTATION_TRANSIT_ENDPOINT": transit[0],
+                "CONSULTATION_TRANSIT_CA_FILE": str(ca_file),
+                "CONSULTATION_TRANSIT_TOKEN_FILE": str(token_file),
+                "CONSULTATION_TRANSIT_MOUNT": MOUNT,
+                "CONSULTATION_TRANSIT_KEY": KEY,
+                "CONSULTATION_TRANSIT_SCOPE": SCOPE,
+            }
+            for field, value in values.items():
+                monkeypatch.setenv(field, value)
+            objects = configured_objects()
+
+            try:
+                yield objects, root, bucket
+            finally:
+                objects.close()
+        finally:
+            relay.shutdown()
+            worker.join(timeout=7)
+            for entry in root.list_objects_v2(Bucket=bucket).get("Contents", []):
+                root.delete_object(Bucket=bucket, Key=entry["Key"])
+            root.delete_bucket(Bucket=bucket)
+
+
+def test_real_ciphertext_scope_rotation_and_token_revocation(protected_store, transit):
+    objects, root, bucket = protected_store
+    endpoint, tls, ca_file, _, token_file, audit, admin, app_token = transit
+    attachment, next_attachment = str(uuid4()), str(uuid4())
+    expected = b"sova-synthetic-encrypted-attachment"
+    objects.put(attachment, expected)
+    objects.put(attachment, expected)
+    with pytest.raises(Conflict):
+        objects.put(attachment, b"different file")
+    assert objects.get(attachment) == expected
+
+    def ciphertext(identifier):
+        with root.get_object(Bucket=bucket, Key=f"{PREFIX}/{identifier}")[
+            "Body"
+        ] as body:
+            value = body.read()
+        assert expected not in value
+        return value
+
+    current = ciphertext(attachment)
+    assert current.startswith(b"vault:v1:")
+    cipher_args = dict(
+        endpoint=endpoint, ca_file=ca_file, token_file=token_file, mount=MOUNT, key=KEY
+    )
+    scope = TransitCipher(**cipher_args, scope="tenant-b/consultation")
+    with pytest.raises(ObjectUnavailable):
+        scope.decrypt(attachment, current)
+    with pytest.raises(ObjectUnavailable):
+        objects._cipher.decrypt(next_attachment, current)
+
+    token = token_file.read_text()
+    for operation in (f"{MOUNT}/keys/{KEY}", f"{MOUNT}/export/encryption-key/{KEY}"):
+        assert gateway_call(endpoint, tls, operation, token=token)[0] == 403
+    assert admin(f"{MOUNT}/keys/{KEY}/rotate", {})[0] in {200, 204}
+    objects.put(next_attachment, expected)
+    assert ciphertext(next_attachment).startswith(b"vault:v2:")
+    assert objects.get(attachment) == objects.get(next_attachment) == expected
+
+    assert admin("auth/token/revoke", {"token": token})[0] == 204
+    with pytest.raises(ObjectUnavailable):
+        objects.get(attachment)
+    replace_token(token_file, app_token())
+    assert objects.get(attachment) == expected
+    audit_bytes = audit.read_bytes()
+    assert expected not in audit_bytes
+    assert base64.b64encode(expected) not in audit_bytes
+    assert token.encode() not in audit_bytes
+
+
+def test_unauthorized_storage_principal_and_wrong_cert_hostname(
+    protected_store, s3_stores, transit
+):
+    objects, _, bucket = protected_store
+    attachment = str(uuid4())
+    objects.put(attachment, b"sova-synthetic")
+    other = s3_stores["as"]("target", "other")
+    with pytest.raises(ClientError) as denied:
+        other.get_object(Bucket=bucket, Key=f"{PREFIX}/{attachment}")
+    assert denied.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+    endpoint, _, ca_file, _, token_file, _, _, _ = transit
+    direct_ip = endpoint.replace("localhost", "127.0.0.1")
+    cipher = TransitCipher(
+        endpoint=direct_ip,
+        ca_file=ca_file,
+        token_file=token_file,
+        mount=MOUNT,
+        key=KEY,
+        scope=SCOPE,
+    )
+    with pytest.raises(ObjectUnavailable):
+        cipher.encrypt(attachment, b"sova-synthetic")
+
+
+@pytest.fixture
+def consultation_objects(protected_store):
+    return protected_store[0]
+
+
+@pytest.mark.postgres
+def test_consultation_http_uses_encrypted_destination_and_recovers_after_revocation(
+    consultation, protected_store, transit
+):
+    app, neighbor, _ = consultation["clients"]
+    room = consultation["users"][0]["room_id"]
+    attachment = str(uuid4())
+    uri = f"/api/rooms/{room}/attachments/{attachment}"
+    content = b"synthetic consultation statement"
+    headers = {
+        "Content-Type": "application/octet-stream",
+        "X-Filename": "statement.txt",
+    }
+    _, gateway, bucket = protected_store
+    _, _, _, _, token_file, _, admin, app_token = transit
+
+    upload = app.put(uri, content=content, headers=headers)
+    assert upload.status_code == 200, upload.json()
+    assert app.get(uri).content == content
+    assert neighbor.get(uri).status_code == 403
+    with gateway.get_object(Bucket=bucket, Key=f"{PREFIX}/{attachment}")[
+        "Body"
+    ] as body:
+        value = body.read()
+        assert value.startswith(b"vault:v1:") and content not in value
+
+    assert admin("auth/token/revoke", {"token": token_file.read_text()})[0] == 204
+    failure = app.get(uri)
+    assert failure.status_code == 503
+    assert failure.json() == {"error": "object_store_unavailable"}
+
+    new_id = str(uuid4())
+    new_uri = f"/api/rooms/{room}/attachments/{new_id}"
+    assert app.put(new_uri, content=content, headers=headers).status_code == 503
+    with pytest.raises(ClientError) as absent:
+        gateway.get_object(Bucket=bucket, Key=f"{PREFIX}/{new_id}")
+    assert absent.value.response["ResponseMetadata"]["HTTPStatusCode"] == 404
+
+    replace_token(token_file, app_token())
+    assert app.get(uri).content == content
+    assert app.put(new_uri, content=content, headers=headers).status_code == 200
+    assert app.get(new_uri).content == content
+
+
+def replace_token(token_file, token):
+    replacement = token_file.with_name("replacement")
+    with replacement.open("x") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(token)
+    os.replace(replacement, token_file)
+
+
+def test_encrypted_path_soak(request):
+    raw_seconds = os.environ.get("SOVA_TEST_ONPREM_SOAK_SECONDS")
+    if not raw_seconds:
+        pytest.skip("Set the isolated soak duration to run this test")
+    seconds = int(raw_seconds)
+    interval = int(os.environ.get("SOVA_TEST_ONPREM_SOAK_INTERVAL", "300"))
+    report = Path(os.environ["SOVA_TEST_ONPREM_SOAK_REPORT"])
+    if (
+        not 1 <= seconds <= 28_800
+        or not 1 <= interval <= 600
+        or not report.is_absolute()
+        or report.exists()
+    ):
+        pytest.fail("Bounded soak duration and a new absolute report path required")
+    objects, _, _ = request.getfixturevalue("protected_store")
+    endpoint, tls, _, _, token_file, _, admin, app_token = request.getfixturevalue(
+        "transit"
+    )
+    first = str(uuid4())
+    payload = b"a" * 16_384
+    start = time.monotonic()
+    next_round = start
+    rounds, rotations, not_ready = 0, 0, 0
+
+    def snapshot(state):
+        body = {
+            "state": state,
+            "observed_at": datetime.now(UTC).isoformat(),
+            "elapsed_seconds": int(time.monotonic() - start),
+            "planned_seconds": seconds,
+            "successful_rounds": rounds,
+            "key_rotations": rotations,
+            "unavailable_rounds": not_ready,
+        }
+        temporary = report.with_suffix(".tmp")
+        with temporary.open("x", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(body, stream, sort_keys=True)
+            stream.write("\n")
+        temporary.replace(report)
+
+    snapshot("running")
+    try:
+        objects.put(first, payload)
+        while time.monotonic() < start + seconds:
+            now = time.monotonic()
+            if now < next_round:
+                time.sleep(min(30, next_round - now, start + seconds - now))
+                continue
+            replace_token(token_file, app_token())
+            try:
+                if rotations < rounds // 12:
+                    assert admin(f"{MOUNT}/keys/{KEY}/rotate", {})[0] in {200, 204}
+                    rotations += 1
+                current = str(uuid4())
+                objects.put(current, payload)
+                assert objects.get(first) == objects.get(current) == payload
+                assert (
+                    gateway_call(
+                        endpoint,
+                        tls,
+                        f"{MOUNT}/keys/{KEY}",
+                        token=token_file.read_text(),
+                    )[0]
+                    == 403
+                )
+                rounds += 1
+            except ObjectUnavailable:
+                not_ready += 1
+            snapshot("running")
+            next_round = time.monotonic() + interval
+        assert rounds >= 1 and not_ready == 0
+    except BaseException:
+        snapshot("failed")
+        raise
+    snapshot("passed")

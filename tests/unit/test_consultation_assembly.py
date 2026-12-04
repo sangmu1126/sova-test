@@ -50,3 +50,24 @@ def test_s3_configuration_uses_fixed_owner_key_region_and_bounded_transport(
     with pytest.raises(ValueError):
         configured_objects()
     factory.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://s3.internal",
+        "https://s3.internal/path",
+        "https://s3.internal?destination=aws",
+        "https://user@s3.internal",
+        "https://s3.internal:0",
+        "https://s3.internal\n",
+    ],
+)
+def test_onprem_object_storage_rejects_unpinned_origin(monkeypatch, endpoint):
+    monkeypatch.setenv("CONSULTATION_OBJECT_BACKEND", "onprem-s3")
+    monkeypatch.setenv("CONSULTATION_ONPREM_S3_ENDPOINT", endpoint)
+    factory = Mock()
+    monkeypatch.setattr(boto3, "client", factory)
+    with pytest.raises(ValueError, match="HTTPS origin"):
+        configured_objects()
+    factory.assert_not_called()

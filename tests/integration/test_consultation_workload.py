@@ -28,7 +28,12 @@ ORIGIN = "http://127.0.0.1:8794"
 
 
 @pytest.fixture
-def consultation(postgres_database, now, tmp_path):
+def consultation_objects(tmp_path):
+    return LocalObjects(tmp_path / "objects")
+
+
+@pytest.fixture
+def consultation(postgres_database, now, consultation_objects):
     dsn, _ = postgres_database
     schema, role = "chat_" + uuid4().hex, "chat_role_" + uuid4().hex
     with psycopg.connect(dsn, autocommit=True) as admin:
@@ -47,7 +52,7 @@ def consultation(postgres_database, now, tmp_path):
         )
 
     store = ConsultationStore(connect, environment="source", schema=schema)
-    objects = LocalObjects(tmp_path / "objects")
+    objects = consultation_objects
     telemetry = WorkloadTelemetry(
         application_id="consultation-test",
         environment="source",
