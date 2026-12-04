@@ -1,3 +1,10 @@
+import {
+  comparisonScope,
+  DestinationControlComparison,
+  validateComparison,
+} from "./DestinationControlComparison";
+import type { DestinationComparison } from "./DestinationControlComparison";
+
 const checks = {
   current_value: "앱 신원으로 현재 시험값 읽기",
   sibling_denied: "같은 환경의 별도 시크릿 접근 거부",
@@ -23,11 +30,16 @@ type Available = {
 };
 export type CapabilityFrame =
   | Available
+  | DestinationComparison
   | { state: "unavailable"; reason: "collector_record_invalid_or_unreadable" };
 const checkIds = Object.keys(checks) as Check[];
 
 export function checkCapabilities(input: unknown) {
   const frame = input as CapabilityFrame;
+  if (frame && "scope" in frame && frame.scope === comparisonScope) {
+    validateComparison(frame);
+    return;
+  }
   if (frame?.state === "unavailable") {
     if (frame.reason === "collector_record_invalid_or_unreadable") return;
     throw new Error("목적지 기능의 확인 범위를 읽을 수 없습니다.");
@@ -60,6 +72,8 @@ export function DestinationCapabilities({
   data: CapabilityFrame;
   tick: number;
 }) {
+  if ("scope" in data && data.scope === comparisonScope)
+    return <DestinationControlComparison data={data} tick={tick} />;
   const available = data.state === "unavailable" ? null : data;
   const historical =
     available &&
