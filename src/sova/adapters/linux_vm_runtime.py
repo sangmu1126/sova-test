@@ -17,9 +17,9 @@ import subprocess
 
 from sova.domain.capability_catalog import EnvironmentProfile
 from sova.domain.contracts import ContractError, canonical_json, digest, utc
-from sova.domain.environments import Provider
+from sova.domain.environments import LINUX_VM_OCI, Provider
 
-BACKEND = "linux-vm-oci"
+BACKEND = LINUX_VM_OCI
 SCOPE_FIELDS = ("tenant_id", "application_id", "environment_id")
 _SCOPE = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
 _ID = re.compile(r"[0-9a-f]{64}")
@@ -46,7 +46,8 @@ class LinuxVmOciRuntime:
                 or profile.compute_backend != BACKEND
                 or profile.profile_id != document["environment_id"]
                 or profile.fingerprint != document["profile_digest"]
-                or profile.architecture not in {"arm64", "amd64"}):
+                or profile.architecture not in {"arm64", "amd64"}
+                or dict(profile.versions).get("oci-image", document["image_id"]) != document["image_id"]):
             raise ContractError("Exact on-premises Linux VM OCI profile required")
         for key, pattern in (("image_id", _IMAGE), ("network_id", _ID),
                              ("daemon_id", _DAEMON_ID), ("health_path", _HEALTH_PATH)):

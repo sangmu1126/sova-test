@@ -15,6 +15,7 @@ from datetime import datetime
 import json
 
 from sova.domain.contracts import ContractError, ResourceScope, canonical_json, identifier
+from sova.domain.environments import VM_READINESS
 from sova.domain.evidence import Gate, RevisionSet, VerificationObligation
 from sova.domain.plan_compiler import PlanRevision
 from sova.domain.plans import LifecyclePlan, PlanApproval, PlanPurpose, PlanStep
@@ -56,6 +57,7 @@ _GATES = {
     "restore_drill": Gate.POSTFLIGHT,
     "return_target_check": Gate.PREFLIGHT,
     "controller_pause_check": Gate.PREFLIGHT,
+    VM_READINESS: Gate.PREFLIGHT,
     "identity_leak_scan": Gate.REQUIREMENTS,
     "identity_mapping_check": Gate.DATA,
     "identity_flow_test": Gate.PROTECTION,
@@ -139,7 +141,9 @@ def lower_plan(revision, *, created_by, verifiers):
     obligations = tuple(
         VerificationObligation(
             o["id"],
-            ResourceScope(tenant, app, environment[step_side[o["required_at"]]], unit),
+            ResourceScope(tenant, app, environment[
+                "target" if o["kind"] == VM_READINESS else step_side[o["required_at"]]
+            ], unit),
             _GATES[o["kind"]],
             verifiers[o["kind"]],
         )

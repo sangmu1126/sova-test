@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 
 from sova.domain.contracts import ContractError, canonical_json, digest, identifier
+from sova.domain.environments import VM_READINESS
 from sova.domain.plan_compiler import PlanRevision
 from sova.service.worker import AdapterCatalog
 
@@ -55,12 +56,13 @@ def source_identity(root=None):
 
 
 class DirectionalCatalog(AdapterCatalog):
-    def __init__(self, entries, *, expected_digest, measure=source_identity):
+    def __init__(self, entries, *, expected_digest, measure=source_identity, vm_directions=()):
         digest(expected_digest)
         if not callable(measure) or type(entries) is not dict or not entries:
             raise ContractError("Registered directional factories and implementation measurement required")
         super().__init__({})
         self.entries, self.expected_digest, self.measure = dict(entries), expected_digest, measure
+        self.vm_directions = frozenset(vm_directions)
         self._verify_bytes()
 
     def _verify_bytes(self):
@@ -85,6 +87,11 @@ class DirectionalCatalog(AdapterCatalog):
         adapters = [op.get("adapter") for op in document.get("operations", ()) if op.get("adapter")]
         if not adapters or any(a.get("adapter_id") != adapter_id or a.get("adapter_digest") != self.expected_digest for a in adapters):
             raise ContractError("Plan adapter identity differs from the running implementation")
+        vm_checks = [o for o in document.get("obligations", ()) if o["kind"] == VM_READINESS]
+        if vm_checks and key not in self.vm_directions:
+            raise ContractError("Compiled VM destination requires a registered private readiness path")
+        if key in self.vm_directions and not vm_checks:
+            raise ContractError("Registered VM direction requires compiled readiness checks")
         self._verify_bytes()  # Check again before a factory can construct effects/probes.
         return factory
 
@@ -95,6 +102,7 @@ class DirectionalCatalog(AdapterCatalog):
 
 def catalog_v2(document, *, catalog_builder=None):
     from sova.service.catalog import catalog_from
+    from sova.service.linux_vm_readiness import LinuxVmReadiness
 
     if type(document) is not dict or set(document) != {"version", "implementation_digest", "applications"} or document["version"] != 2:
         raise ContractError("Directional execution configuration version 2 required")
@@ -103,13 +111,14 @@ def catalog_v2(document, *, catalog_builder=None):
     if type(apps) is not list or not 1 <= len(apps) <= 128:
         raise ContractError("Bounded directional application entries required")
     build = catalog_builder or catalog_from
-    entries, closes = {}, []
+    entries, closes, vm_directions = {}, [], set()
     try:
         for item in apps:
             if type(item) is not dict:
                 raise ContractError("Application execution object required")
             app = dict(item)
             pair = app.pop("environment_pair", None)
+            runtime = LinuxVmReadiness(app.pop("target_runtime")) if "target_runtime" in app else None
             if type(pair) is not dict or set(pair) != {"source", "target"} or pair["source"] == pair["target"]:
                 raise ContractError("Distinct registered source and target environments required")
             for value in (app.get("tenant_id"), app.get("application_id"), app.get("adapter_id"), *pair.values()):
@@ -119,8 +128,11 @@ def catalog_v2(document, *, catalog_builder=None):
                 raise ContractError("Execution direction registered twice")
             inner, close = build({"version": 1, "applications": [app]})
             closes.append(close)
-            entries[key] = inner.build
-        catalog = DirectionalCatalog(entries, expected_digest=document["implementation_digest"])
+            if runtime is not None:
+                vm_directions.add(key)
+            entries[key] = runtime.for_execution(inner.build) if runtime is not None else inner.build
+        catalog = DirectionalCatalog(entries, expected_digest=document["implementation_digest"],
+                                     vm_directions=vm_directions)
     except BaseException:
         for close in closes:
             close()

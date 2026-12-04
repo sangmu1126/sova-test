@@ -17,6 +17,7 @@ never assumed satisfied. Lowering to environment commands (C9) and approval
 from dataclasses import dataclass
 import hashlib
 import json
+import re
 
 from sova.domain.capability_catalog import (
     CapabilityManifest,
@@ -26,6 +27,7 @@ from sova.domain.capability_catalog import (
     assess_strategy,
 )
 from sova.domain.contracts import ContractError, canonical_json, utc
+from sova.domain.environments import LINUX_VM_OCI, VM_READINESS, Provider
 from sova.domain.identity_contract import evaluate_identity
 from sova.domain.migration_units import DependencySnapshot, analyze_boundary
 from sova.domain.service_contracts import MigrationProfile, ServiceContract
@@ -408,6 +410,12 @@ def compile_revision(
         if assessment["status"] != "QUALIFIED_CANDIDATE" and not missing:
             blockers.append(_blocker("C3", assessment["reason"]))
 
+    if target.compute_backend == LINUX_VM_OCI and (
+        target.provider != Provider.ON_PREM
+        or re.fullmatch(r"sha256:[0-9a-f]{64}", dict(target.versions).get("oci-image", "")) is None
+    ):
+        blockers.append(_blocker("C4", "LINUX_VM_TARGET_IMAGE_BINDING_REQUIRED"))
+
     # C4: decidable constraints. Unreconcilable external effects cannot be
     # executed unattended (§14.3, §17.4); they need a remediation first.
     for effect in spec["business"]["external_effects"]:
@@ -487,6 +495,22 @@ def _freeze(contract, snapshot, boundary, manifest, qualification, source, targe
     prefix = boundary["unit_digest"][:16]
     ids = {s.step_id: f"{prefix}.{i:02d}.{s.step_id}" for i, s in enumerate(template)}
     obligations = _obligations(spec, template, identity_unit=identity_unit)
+    if target.compute_backend == LINUX_VM_OCI:
+        # Measure before progress can reach source quiescence and again at the
+        # platform-owned intent step, before the worker can enable target writes.
+        for name, step in (
+            ("prepared", template[0].step_id),
+            ("pre_activation", "record_activation_intent"),
+        ):
+            obligations.append({
+                "id": "runtime.linux_vm." + name,
+                "kind": VM_READINESS,
+                "required_at": step,
+                "environment_id": target.profile_id,
+                "profile_digest": target.fingerprint,
+                "image_id": dict(target.versions)["oci-image"],
+                "app_side": "source" if failback else "target",
+            })
     # §14.4: existing automation that writes a member must be verifiably paused
     # before the platform's first source write; the plan names it for approval.
     controlled = {}

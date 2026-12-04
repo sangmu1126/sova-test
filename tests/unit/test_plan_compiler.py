@@ -267,3 +267,56 @@ def test_snapshot_cdc_measures_target_controls_after_the_initial_sync(now):
     restore = next(o for o in plan["obligations"] if o["id"] == "security.tested_restore")
     assert at[restore["required_at"]] == "check_cutover_ready"
     assert at[restore["still_valid_at"]] == "record_activation_intent"
+
+
+def test_native_vm_plan_requires_measured_runtime_before_activation(world):
+    from sova.domain.contracts import canonical_json
+    from sova.domain.environments import LINUX_VM_OCI, VM_READINESS
+    from sova.domain.handoff_authority import EffectOutcome, HandoffState, complete_operation, start
+    from sova.domain.plan_compiler import MAX_PLAN_BYTES, PlanRevision
+    from sova.domain.plan_lowering import lower_plan
+
+    original = world["target"]
+    vm = replace(original, compute_backend=LINUX_VM_OCI)
+    assert "LINUX_VM_TARGET_IMAGE_BINDING_REQUIRED" in codes(compile_(world, target=vm))
+    image = "sha256:" + "a" * 64
+    vm = replace(vm, versions=(*vm.versions, ("oci-image", image)))
+    proof = replace(world["qualification"], target_profile_digest=vm.fingerprint)
+    world["sign"](proof)
+    result = compile_(world, target=vm, qualification=proof)
+    assert result["status"] == "COMPILED", result["blockers"]
+    plan = result["plan"]
+    steps = {o["operation_id"]: o for o in plan["operations"]}
+    vm_obligations = [o for o in plan["obligations"] if o["kind"] == VM_READINESS]
+    assert {steps[o["required_at"]]["kind"] for o in vm_obligations} == {
+        "stage_target", "record_activation_intent",
+    }
+    for o in vm_obligations:
+        assert o["image_id"] == image and o["profile_digest"] == vm.fingerprint
+        assert o["app_side"] == "target"
+        assert o["id"] in steps[o["required_at"]]["required_evidence"]
+    frozen = PlanRevision(canonical_json(plan, limit=MAX_PLAN_BYTES))
+    lifecycle = lower_plan(frozen, created_by="planner",
+                           verifiers={o["kind"]: "worker-v1" for o in plan["obligations"]})
+    assert all(o.scope.environment_id == vm.profile_id for o in lifecycle.obligations
+               if o.obligation_id.startswith("runtime.linux_vm."))
+    record = start(frozen, plan_digest=lifecycle.fingerprint)
+    for op in plan["operations"]:
+        required = frozenset(op["required_evidence"])
+        if op["kind"] == "record_activation_intent":
+            without_vm = required - {"runtime.linux_vm.pre_activation"}
+            with pytest.raises(ContractError, match="Required evidence is not satisfied"):
+                complete_operation(
+                    record, frozen, operation_id=op["operation_id"],
+                    outcome=EffectOutcome.EFFECT_CONFIRMED, satisfied_evidence=without_vm,
+                )
+            held = complete_operation(
+                record, frozen, operation_id=op["operation_id"],
+                outcome=EffectOutcome.CONTRACT_BREACH, satisfied_evidence=without_vm,
+            )
+            assert held.state == HandoffState.SAFE_HOLD and not held.activation_possible
+            break
+        record = complete_operation(
+            record, frozen, operation_id=op["operation_id"],
+            outcome=EffectOutcome.EFFECT_CONFIRMED, satisfied_evidence=required,
+        )

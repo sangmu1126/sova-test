@@ -7,6 +7,10 @@ from enum import StrEnum
 from sova.domain.contracts import ContractError, digest, identifier, utc
 
 
+LINUX_VM_OCI = "linux-vm-oci"
+VM_READINESS = "linux_vm_runtime_readiness"
+
+
 class Provider(StrEnum):
     """Who supplies the resources. A provider name implies no backend: AWS does
     not imply Kubernetes, and an S3-compatible API does not imply AWS."""
