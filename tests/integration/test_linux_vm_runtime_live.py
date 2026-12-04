@@ -35,7 +35,8 @@ IMAGE = os.environ.get("SOVA_TEST_LINUX_OCI_IMAGE")
 EDGE = os.environ.get("SOVA_TEST_LINUX_EDGE_IMAGE")
 AWS_ARTIFACTS = os.environ.get("SOVA_TEST_AWS_NATIVE_ARTIFACTS")
 CAPABILITY_REPORT = os.environ.get("SOVA_TEST_DESTINATION_COMPARISON_DIR")
-CUTOVER = os.environ.get("SOVA_TEST_LINUX_CUTOVER") == "1" or bool(AWS_ARTIFACTS or CAPABILITY_REPORT)
+CONTINUITY_REPORT = os.environ.get("SOVA_TEST_NATIVE_CONTINUITY_DIR")
+CUTOVER = os.environ.get("SOVA_TEST_LINUX_CUTOVER") == "1" or bool(AWS_ARTIFACTS or CAPABILITY_REPORT or CONTINUITY_REPORT)
 pytestmark = pytest.mark.skipif(
     not CUTOVER and (not SOCKET or not IMAGE),
     reason="Opt-in local Linux runtime and order image required",
@@ -54,7 +55,7 @@ def test_native_vm_prepares_real_order_app_and_keeps_authority_outside_runtime(t
     labels = {"io.sova.tenant_id": tenant, "io.sova.application_id": app_id,
               "io.sova.environment_id": env_id}
     label_args = [word for key, value in labels.items() for word in ("--label", f"{key}={value}")]
-    expires = datetime.now(UTC) + timedelta(minutes=35 if AWS_ARTIFACTS else 10)
+    expires = datetime.now(UTC) + timedelta(minutes=35 if AWS_ARTIFACTS else 20 if CONTINUITY_REPORT else 10)
     with socket.socket() as server:
         server.bind(("127.0.0.1", 0))
         port = server.getsockname()[1]
@@ -149,7 +150,7 @@ if sys.argv[2] == "True":
         docker("run", "-d", "--pull", "never", "--name", db, "--network", network,
                "--network-alias", "orders-db", "-e", "POSTGRES_HOST_AUTH_METHOD=scram-sha-256",
                "-e", "POSTGRES_PASSWORD_FILE=/fixture/admin-password",
-               "--mount", f"type=volume,src={db_volume},dst=/fixture,readonly",
+               "--mount", f"type=volume,src={db_volume},dst=/fixture,readonly", *label_args,
                "postgres:17", "-c", "ssl=on", "-c", "ssl_cert_file=/fixture/cert.pem",
                "-c", "ssl_key_file=/fixture/key.pem",
                "-c", "listen_addresses=*")
@@ -192,7 +193,7 @@ if sys.argv[2] == "True":
             return last_observation["runtime_healthy"]
 
         try:
-            wait_for(runtime_ready, timeout=120 if CAPABILITY_REPORT else 60)
+            wait_for(runtime_ready, timeout=120 if CAPABILITY_REPORT or CONTINUITY_REPORT else 60)
         except pytest.fail.Exception:
             pytest.fail(
                 f"Order trial state: {last_observation.get('container_state')} / "
@@ -507,6 +508,15 @@ def exercise_cutover(*, source, app_ca, source_ca, source_admin, remote, docker,
     docker("volume", "create", *label_args, route_volume)
     owned.append(("volume", route_volume))
     config = (Path(__file__).parents[2] / "infra/linux-vm/haproxy-cutover.cfg").read_text()
+    continuity_dir, port, publish = None, None, ()
+    if CONTINUITY_REPORT:
+        continuity_dir = Path(CONTINUITY_REPORT).absolute()
+        continuity_dir.mkdir(mode=0o700)
+        config = config.replace("bind 127.0.0.1:9443", "bind 0.0.0.0:9443")
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        publish = ("--publish", f"127.0.0.1:{port}:9443")
     source_address = f'{source}:{remote["app_port"] if remote is not None else 8080}'
     source_name = remote["app_name"] if remote is not None else source
     config = config.replace("127.0.0.1:8081", source_address).replace(
@@ -516,7 +526,7 @@ def exercise_cutover(*, source, app_ca, source_ca, source_admin, remote, docker,
                         "db-ca.pem": db_ca, "source-db-ca.pem": source_ca, "source-ca.pem": app_ca,
                         "stable.cfg": config,
                         "active.map": "active source_app\n"}, 10001, writable=True)
-    docker("run", "-d", "--pull", "never", "--name", edge, "--network", network,
+    docker("run", "-d", "--pull", "never", "--name", edge, "--network", network, *publish,
            "--user", "10001:10001", "--read-only", "--cap-drop", "ALL",
            "--security-opt", "no-new-privileges", *label_args,
            "--mount", f"type=volume,src={route_volume},dst=/run/sova-route",
@@ -530,9 +540,12 @@ def exercise_cutover(*, source, app_ca, source_ca, source_admin, remote, docker,
               "source_app": source, "target_app": runtime.name, "aws_source": remote,
               "target_digest": IMAGE}
 
-    def run_driver(action):
+    def run_driver(action, **extra):
+        driver_container = f"{run}-{action}"
+        owned.append(("container", driver_container))
         result = docker(
-            "run", "--rm", "--pull", "never", "-i", "--network", "container:" + edge,
+            "run", "--rm", "--pull", "never", "--name", driver_container, *label_args,
+            "-i", "--network", "container:" + edge,
             "--user", "10001:10001", "--read-only", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges", "--env", "PYTHONPATH=/work",
             "--mount", f"type=volume,src={route_volume},dst=/run/sova-route",
@@ -540,20 +553,49 @@ def exercise_cutover(*, source, app_ca, source_ca, source_admin, remote, docker,
             "--mount", f"type=bind,src={security_src},dst=/work/sova_security,readonly",
             "--mount", f"type=bind,src={driver},dst=/work/driver.py,readonly",
             "--entrypoint", "python", IMAGE, "-B", "/work/driver.py",
-            data=json.dumps(inputs | {"action": action}), timeout=90, cleanup=True,
+            data=json.dumps(inputs | {"action": action} | extra), timeout=90, cleanup=True,
         )
         # Driver messages contain only fixed test diagnostics and numeric observations.
         assert result.returncode == 0, result.stderr[-3500:]
         return json.loads(result.stdout)
 
-    forward = run_driver("forward")
+    summaries, snapshots = {}, {}
+    if continuity_dir:
+        from native_order_continuity import CutoverTraffic, private_json
+
+    def measured_phase(action, before, after):
+        if not continuity_dir:
+            return run_driver(action)
+        assert docker("port", edge, "9443/tcp") == f"127.0.0.1:{port}", (
+            "The published origin must stay fixed through HAProxy restart"
+        )
+        with CutoverTraffic(
+            continuity_dir, origin=f"https://localhost:{port}", ca=edge_certs[0],
+            run=run, tenant=tenant, token=client_token, before=before, after=after,
+        ) as traffic:
+            outcome = run_driver(action)
+            assert traffic.switched.wait(15), "No client confirmation on the new route"
+        summaries[before] = traffic.summary()
+        snapshots[before] = traffic.snapshot
+        return outcome
+
+    forward = measured_phase("forward", "source", "target")
     assert forward["active_side"] == "target"
     docker("container", "restart", edge, timeout=45)
-    returned = run_driver("return")
+    returned = measured_phase("return", "target", "source")
     assert returned["target_route_survived_restart"] and returned["inserted_on_target_preserved"]
     docker("container", "restart", edge, timeout=45)
     restarted = run_driver("after-restart")
     assert restarted["source_route_survived_restart"]
     evidence = forward | returned | restarted
+    if continuity_dir:
+        verified = run_driver("reconcile-continuity", continuity_snapshots=snapshots)
+        evidence["continuity"] = summaries
+        evidence["final_database"] = verified
+        evidence["qualification_issued"] = False
+        private_json(continuity_dir / "result.json", evidence)
+        for side in summaries:
+            assert summaries[side]["client_budget_met"], summaries[side]
+            assert verified[side]["one_result_per_request"], verified[side]
     print(json.dumps(evidence), flush=True)
     return evidence

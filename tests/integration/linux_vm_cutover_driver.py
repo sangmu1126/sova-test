@@ -14,6 +14,8 @@ import psycopg
 from sova.adapters.postgres_offline_copy import PostgresOfflineCopyAdapter
 from sova.domain.contracts import EffectCommand, EffectStatus, ResourceScope
 from sova.qualification.order_schema import SCHEMA, TABLES
+from sova.qualification.postgres_orders import observe_order_snapshot
+from sova.qualification.requests import reconcile
 from sova.service.route_stores import route_from
 
 
@@ -107,6 +109,28 @@ def main(inputs):
 
     assert database_identity(source_db) != database_identity(target_db)
 
+    if inputs["action"] == "reconcile-continuity":
+        assert current == source_db
+        reports = {}
+        for side in ("source", "target"):
+            snapshot = inputs["continuity_snapshots"][side]
+            assert snapshot["scope"]["run_id"] == run and snapshot["scope"]["tenant_id"] == tenant
+            observation = observe_order_snapshot(snapshot, lambda: connect(source_db))
+            report = reconcile(snapshot, observation)
+            counts = report["counts"]
+            with connect(source_db) as db:
+                db.execute("SET TRANSACTION READ ONLY")
+                orders = db.execute("SELECT count(*) FROM orders WHERE customer=%s",
+                                    ("continuity-" + side,)).fetchone()[0]
+            reports[side] = counts | {
+                "one_result_per_request": report["data_integrity"] == "SATISFIED"
+                and orders == counts["confirmed_requests"] == counts["logical_requests"]
+                and counts["unfinished_attempts"] == 0,
+                "orders_in_final_database": orders,
+            }
+        print(json.dumps(reports))
+        return
+
     def handoff(before, after, stale_site, *, epoch, return_path=False):
         adapter = PostgresOfflineCopyAdapter(
             "fixture-pg", connect=connect, source_db=before, target_db=after,
@@ -155,7 +179,7 @@ def main(inputs):
     assert submit("after-return")[0:2] == (200, "source")
     with connect(source_db) as db:
         count, distinct_keys = db.execute(
-            "SELECT count(*), count(DISTINCT idempotency_key) FROM orders"
+            "SELECT count(*), count(DISTINCT idempotency_key) FROM orders WHERE customer='demo'"
         ).fetchone()
     assert count == distinct_keys == 4
     print(json.dumps({"failback_pause_ms": return_ms, "active_side": "source", "unique_orders": count,

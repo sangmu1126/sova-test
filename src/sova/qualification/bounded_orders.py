@@ -27,25 +27,32 @@ class CompletionBudget:
     attempt_seconds: float = 1.0
     backoff_seconds: float = .1
     max_backoff_seconds: float = .5
+    retry_floor_seconds: float = 0
 
     def __post_init__(self):
         for value in (self.seconds, self.attempt_seconds, self.backoff_seconds, self.max_backoff_seconds):
             if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
                 raise ValueError("Finite positive completion limits required")
-        if (not self.attempt_seconds <= self.seconds <= 30 or not self.backoff_seconds <= self.max_backoff_seconds <= 5
+        if (type(self.retry_floor_seconds) not in (int, float)
+                or not 0 <= self.retry_floor_seconds <= self.max_backoff_seconds
+                or not self.attempt_seconds <= self.seconds <= 30
+                or not self.backoff_seconds <= self.max_backoff_seconds <= 5
                 or type(self.max_attempts) is not int or not 1 <= self.max_attempts <= 16):
             raise ValueError("Completion budget outside supported limits")
 
 
 class BoundedOrderClient:
     def __init__(self, origin, *, bearer_token, journal, client=None, budget=CompletionBudget(),
-                 observer=None, jitter=None):
+                 observer=None, jitter=None, side_header="x-qualification-side"):
         self.origin = fixed_origin(origin)
         if not isinstance(bearer_token, str) or not bearer_token or any(c.isspace() for c in bearer_token):
             raise ValueError("A bearer token is required")
         if not isinstance(budget, CompletionBudget):
             raise ValueError("A typed completion budget is required")
+        if side_header not in ("x-qualification-side", "x-sova-side"):
+            raise ValueError("Known workload side header required")
         self.token, self.journal, self.budget = bearer_token, journal, budget
+        self.side_header = side_header
         self.client = client or httpx.AsyncClient(trust_env=False, follow_redirects=False)
         self.owned = client is None
         self.observer = observer
@@ -79,7 +86,7 @@ class BoundedOrderClient:
                 async with self.client.stream("POST" if kind == "submit" else "GET", self.origin + "/orders",
                                               headers=headers, follow_redirects=False, timeout=seconds, **kwargs) as response:
                     status = response.status_code
-                    side = response.headers.get("x-qualification-side")
+                    side = response.headers.get(self.side_header)
                     raw = response.headers.get("retry-after")
                     if raw is not None:
                         retry_after = int(raw) if len(raw) <= 5 and raw.isascii() and raw.isdecimal() else "unsupported"
@@ -154,7 +161,7 @@ class BoundedOrderClient:
             sampled = self.jitter(0, ceiling)
             if type(sampled) not in (int, float) or not math.isfinite(sampled) or not 0 <= sampled <= ceiling:
                 raise ValueError("Invalid retry jitter")
-            delay = max(sampled, retry_after or 0)
+            delay = max(sampled, retry_after or 0, self.budget.retry_floor_seconds)
         return {"request_id": intent.request_id, "result": result, "reason": reason, "attempts": attempts,
                 "elapsed_ms": round((time.monotonic() - start) * 1000, 3), "transport_calls": transport_calls,
                 "qualification_issued": False, "authorizes_execution": False}

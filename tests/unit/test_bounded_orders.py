@@ -137,3 +137,10 @@ def test_refusal_headers_are_final_without_consuming_error_body(journal, status)
     result = execute(journal, lambda req: httpx.Response(status, stream=UnreadableBody()))
     assert result["result"] == "REJECTED" and result["transport_calls"] == 1
     assert journal.snapshot()["outcomes"][0]["status"] == status
+
+
+def test_retry_floor_prevents_burst_before_deadline(journal):
+    budget = CompletionBudget(seconds=.04, attempt_seconds=.03, retry_floor_seconds=.1)
+    outcome = execute(journal, lambda _: httpx.Response(503), budget=budget)
+    assert outcome["reason"] == "deadline" and outcome["attempts"] == 1
+    assert [event["status"] for event in journal.snapshot()["outcomes"]] == [503]
