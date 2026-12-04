@@ -87,3 +87,61 @@ describe("direct cloud observations", () => {
     expect(() => checkedObservations(foreign, "t", "a")).toThrow();
   });
 });
+
+it("validates recurring health and keeps absent cloud billing distinct from zero", () => {
+  const observation = {
+    ...make(),
+    cross_cloud: {
+      monitoring: { state: "unavailable" },
+      public_compute: { state: "unavailable" },
+      periodic: {
+        state: "historical",
+        observed_at: "2026-12-04T01:00:00Z",
+        valid_until: "2026-12-04T01:00:15Z",
+        providers: {
+          aws: { status: "unknown", outcome: "http_error", latency_ms: 10 },
+          gcp: { status: "unknown", outcome: "ok", latency_ms: 11 },
+        },
+        events: [],
+      },
+      billing: {
+        state: "fresh",
+        observed_at: "2026-12-04T01:00:00Z",
+        valid_until: "2026-12-05T01:00:00Z",
+        start: "2026-12-04",
+        end_exclusive: "2026-12-05",
+        providers: {
+          aws: {
+            source: "aws_cost_explorer",
+            status: "unavailable",
+            amount: null,
+            currency: null,
+            reason: "allocation_tag_not_active",
+          },
+          gcp: {
+            source: "gcp_bigquery_export",
+            status: "unavailable",
+            amount: null,
+            currency: null,
+            reason: "no_visible_export_dataset",
+          },
+        },
+      },
+    },
+  };
+  expect(
+    checkedObservations(observation, "t", "a").cross_cloud?.periodic?.state,
+  ).toBe("historical");
+  expect(
+    checkedObservations(observation, "t", "a").cross_cloud?.billing?.providers
+      ?.gcp.amount,
+  ).toBeNull();
+  const unverified = structuredClone(observation);
+  Object.assign(unverified.cross_cloud.billing.providers.aws, {
+    status: "provisional",
+    amount: "0",
+    currency: "USD",
+    reason: null,
+  });
+  expect(() => checkedObservations(unverified, "t", "a")).toThrow();
+});

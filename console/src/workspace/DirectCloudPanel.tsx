@@ -1,6 +1,13 @@
-type Provider = "aws" | "gcp";
+import {
+  checkBilling,
+  checkPeriodic,
+  CloudOperations,
+} from "./CloudOperations";
+import type { BillingFrame, PeriodicFrame } from "./CloudOperations";
+
+export type Provider = "aws" | "gcp";
 type Phase = "before" | "after_cutover" | "after_failback";
-type Frame = {
+export type Frame = {
   state: "fresh" | "historical" | "unavailable";
   observed_at?: string;
   valid_until?: string;
@@ -29,6 +36,8 @@ export type DirectCloud = {
     write_windows_ms?: { forward?: number; failback?: number };
   };
   public_compute: Frame & { hours?: number; rates?: Rate[] };
+  periodic?: PeriodicFrame;
+  billing?: BillingFrame;
 };
 
 const providers: Record<Provider, string> = {
@@ -100,6 +109,13 @@ export function checkDirectCloud(input: unknown): DirectCloud {
       ))
   )
     throw new Error("공개 VM 단가를 확인하지 못했습니다.");
+  if (
+    (value.periodic &&
+      (!validState(value.periodic) || !checkPeriodic(value.periodic))) ||
+    (value.billing &&
+      (!validState(value.billing) || !checkBilling(value.billing)))
+  )
+    throw new Error("주기 관측·청구 귀속 기록을 확인하지 못했습니다.");
   return value;
 }
 
@@ -132,6 +148,12 @@ export function DirectCloudPanel({
 
   return (
     <section aria-label="AWS·GCP 횡단 관측">
+      <CloudOperations
+        periodic={data.periodic}
+        billing={data.billing}
+        labels={providers}
+        tick={tick}
+      />
       <h3>AWS·GCP HTTP 관측 · {state(monitoring, tick)}</h3>
       <p>
         두 환경의 동일 앱 상태 URL을 호출한 OpenTelemetry 표본입니다. 지연에는
