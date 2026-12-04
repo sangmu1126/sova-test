@@ -23,13 +23,16 @@ from test_service_control_plane import feeds_complete, register_everything, requ
 
 from sova.adapters.ed25519_evidence import Ed25519EvidenceSigner
 from sova.adapters.postgres_execution import PostgresExecutionOwnership
+from sova.adapters.postgres_governance import PostgresSecurityHolds
 from sova.adapters.postgres_plans import PostgresLifecycleRepository
 from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
 from sova.application.service_contracts import example_service_contract
 from sova.domain.signed_evidence import VerifierTrust
+from sova.domain.governance import SecurityHold
 from sova.domain.handoff_authority import HandoffState
 from sova.domain.service_contracts import ServiceContract
 from sova.domain.verifier_registry import VerifierTrustChange
+from sova.ports.plans import RepositoryConflict
 from sova.service.control_plane import ControlPlane, Principal, Role, Settings
 from sova.service.postgres_execution import postgres_factory
 from sova.service.quiescence import KubernetesWorkerQuiescence
@@ -123,6 +126,49 @@ def test_a_worker_takes_an_admitted_handoff_to_completion(postgres_database, now
     assert h["route"].get() == business["names"]["tgt"]
     assert (h["app"], h["unit"]) not in w.open_units(h["tenant"])  # done: nothing to take
 
+
+
+def test_worker_rechecks_hold_after_reserving_route_change(postgres_database, now, business,
+                                                           tmp_path, monkeypatch):
+    h = admitted(postgres_database, now, business, witness_dir=tmp_path)
+    adapter_id = h["world"]["manifest"].adapter_id
+    build = h["catalog"].factories[adapter_id]
+    validations = 0
+
+    def instrumented(*args):
+        execution = build(*args)
+        original = execution.adapter.validate
+
+        def validate(command):
+            nonlocal validations
+            original(command)
+            if command.action != "commit_route":
+                return
+            validations += 1
+            if validations == 2:
+                with h["connect"]() as conn:
+                    recorded_at = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+                PostgresSecurityHolds(h["connect"], tenant_id=h["tenant"]).open_hold(
+                    SecurityHold("route-security-hold", command.scope, "fixture-security",
+                                 "Independent reviewer put the route on hold", recorded_at)
+                )
+
+        monkeypatch.setattr(execution.adapter, "validate", validate)
+        return execution
+
+    monkeypatch.setitem(h["catalog"].factories, adapter_id, instrumented)
+    with pytest.raises(RepositoryConflict, match="security hold"):
+        worker(h, "worker-a").drive(h["tenant"], h["app"], h["unit"])
+
+    assert validations == 2 and h["route"].get() == business["names"]["src"]
+    lifecycle = PostgresLifecycleRepository(h["connect"], tenant_id=h["tenant"])
+    with lifecycle.transaction() as conn:
+        observed = conn.execute(
+            """SELECT status FROM sova_control.effects WHERE application_id=%s
+               AND command_document ->> 'action' = 'commit_route'""",
+            (h["app"],),
+        ).fetchone()
+    assert observed == ("confirmed_not_applied",)
 
 def test_what_each_probe_observed_is_kept_under_its_signed_digest(postgres_database, now,
                                                                   business, tmp_path):

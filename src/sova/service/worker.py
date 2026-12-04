@@ -23,6 +23,7 @@ Holds (SAFE_HOLD and the other blocked states) are not touched: they wait
 for people.
 """
 
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import json
@@ -32,6 +33,7 @@ import time
 from uuid import uuid4
 
 from sova.adapters.postgres_compiled_plans import PostgresCompiledPlans
+from sova.adapters.postgres_connections import ReusedConnections
 from sova.adapters.evidence_bounds import bounded
 from sova.adapters.postgres_effects import PostgresEffectJournal
 from sova.adapters.postgres_evidence_observations import PostgresEvidenceObservations
@@ -187,7 +189,15 @@ class HandoffWorker:
     def drive(self, tenant, application_id, unit_digest):
         """Advance one handoff as far as it goes now; returns its authority record,
         or None when another worker holds it."""
-        coordinator, store = self.plane._coordinator(tenant, application_id)
+        # A pool lives for exactly one admitted unit. Each authority read
+        # retains its own tenant-scoped transaction and rechecks current data.
+        with closing(ReusedConnections(lambda _: self.connect())) as connections:
+            coordinator, store = self.plane._coordinator(
+                tenant, application_id, connect=lambda: connections("control"),
+            )
+            return self._drive(tenant, application_id, unit_digest, coordinator, store)
+
+    def _drive(self, tenant, application_id, unit_digest, coordinator, store):
         record = store.current(application_id, unit_digest)
         if record is None or record.state in _BLOCKED:
             return record
@@ -212,9 +222,12 @@ class HandoffWorker:
             except RecoveryRequired:
                 pass  # an unknown effect keeps it in recovery, as the ledger requires
 
-    def _executor(self, ownership, lease):
+    def _executor(self, ownership, lease, *, dispatch_guard=None):
         journal = PostgresEffectJournal(ownership, lease)
-        return journal, EffectExecutor(journal, authorize=journal.authorize, clock=self.clock)
+        return journal, EffectExecutor(
+            journal, authorize=journal.authorize, clock=self.clock,
+            before_dispatch=dispatch_guard,
+        )
 
     def _lease(self, ownership, lifecycle, tenant, application_id, operation, coordinator,
                revision, plan, doc):
@@ -280,7 +293,13 @@ class HandoffWorker:
         if verify_execution is not None:
             bound = op.get("adapter") or next(item["adapter"] for item in doc["operations"] if item.get("adapter"))
             verify_execution(tenant, application_id, bound["adapter_id"], revision)
-        journal, engine = self._executor(ownership, lease)
+        # After the durable IN_FLIGHT claim, re-read current evidence and
+        # holds before the journal's final approval and lease check.
+        journal, engine = self._executor(
+            ownership, lease, dispatch_guard=lambda command: coordinator.require_current_dispatch(
+                revision, plan, command,
+            ),
+        )
         effect = None
         if recovered is not None and recovered[0] == record.next_operation:
             # Reconciled after a lost worker: its readback decides, nothing re-runs.

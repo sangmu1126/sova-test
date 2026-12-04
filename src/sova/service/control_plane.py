@@ -169,19 +169,25 @@ class ControlPlane:
         return ChangeImpactSource(feed=PostgresChangeFeed(self.connect, tenant_id=tenant),
                                   clock=self.clock)
 
-    def _coordinator(self, tenant, application_id):
-        registry = PostgresVerifierRegistry(self.connect, tenant_id=tenant,
+    def _coordinator(self, tenant, application_id, *, connect=None):
+        if connect is None:
+            changes = self._changes(tenant)
+            connect = self.connect
+        else:
+            changes = ChangeImpactSource(
+                feed=PostgresChangeFeed(connect, tenant_id=tenant), clock=self.clock,
+            )
+        registry = PostgresVerifierRegistry(connect, tenant_id=tenant,
                                             application_id=application_id)
-        store = PostgresHandoffAuthority(self.connect, tenant_id=tenant,
+        store = PostgresHandoffAuthority(connect, tenant_id=tenant,
                                          witness=self.settings.witness_for(tenant))
         evidence = SignedObligationEvidence(
-            current_envelope=PostgresSignedEvidence(self.connect,
-                                                    tenant_id=tenant).current_envelope,
+            current_envelope=PostgresSignedEvidence(connect, tenant_id=tenant).current_envelope,
             resolve_trust=registry.resolve,
             issuers={self.settings.evidence_verifier: self.settings.evidence_issuer},
             clock=self.clock)
         return HandoffCoordinator(store=store, evidence=evidence,
-                                  changes=self._changes(tenant), clock=self.clock), store
+                                  changes=changes, clock=self.clock), store
 
     # -- registry ------------------------------------------------------------------
     def identity(self, principal):

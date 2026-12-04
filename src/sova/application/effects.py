@@ -33,8 +33,12 @@ class EffectExecutor:
         *,
         authorize: Callable[[EffectCommand, ExecutionPermit, datetime, bool], None],
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        before_dispatch: Callable[[EffectCommand], None] | None = None,
     ):
+        if before_dispatch is not None and not callable(before_dispatch):
+            raise ContractError("Dispatch guard must be callable")
         self.journal, self.authorize, self.clock = journal, authorize, clock
+        self.before_dispatch = before_dispatch
 
     def check(
         self,
@@ -43,12 +47,15 @@ class EffectExecutor:
         adapter: EffectAdapter,
         *,
         mutation: bool = True,
+        dispatching: bool = False,
     ) -> datetime:
         now = self.clock()
         validate_permit(command, permit, now, mutation=mutation)
         if adapter.adapter_id != command.adapter_id:
             raise ContractError("Adapter identity mismatch")
         adapter.validate(command)
+        if mutation and dispatching and self.before_dispatch is not None:
+            require_accept(self.before_dispatch, command)
         require_accept(self.authorize, command, permit, now, mutation)
         # Authorization/remote policy lookups can take time. Do not dispatch
         # using a permit that expired while its checks were running.
@@ -91,7 +98,7 @@ class EffectExecutor:
         )
         # Recheck expiry/holds after durable claim and immediately before apply.
         try:
-            self.check(command, permit, adapter)
+            self.check(command, permit, adapter, dispatching=True)
         except Exception:
             self.journal.transition(
                 command,

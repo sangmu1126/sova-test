@@ -279,6 +279,34 @@ class HandoffCoordinator:
         self._impact(revision, plan, doc, record).require_commands_allowed()
         return plan.command(op["operation_id"], operation_id=operation_id, epoch=epoch)
 
+    def require_current_dispatch(self, revision, plan, command):
+        """Check the latest authority, hold and earlier proofs before mutation.
+
+        Completion checks also validate observations produced by the effect.
+        Read-only reconciliation does not use this mutation guard.
+        """
+        doc, record = self._current(revision, plan)
+        operations = doc["operations"]
+        if record.state in _BLOCKED or record.next_operation >= len(operations):
+            raise ContractError("Handoff state does not allow dispatch")
+        current = operations[record.next_operation]
+        if (current["adapter"] is None or command.step_id != current["operation_id"]
+                or command.plan_digest != plan.fingerprint):
+            raise ContractError("Effect dispatch does not match the current handoff step")
+        self.store.require_no_hold(plan.application_id)
+        impact = self._impact(revision, plan, doc, record)
+        impact.require_commands_allowed()
+        if current["kind"] not in {"pause_admission", "activate_target", "commit_route"}:
+            return
+        required = {
+            obligation
+            for step in operations[:record.next_operation]
+            for obligation in step["required_evidence"]
+        }
+        missing = sorted(required - self.satisfied(plan, required, impact))
+        if missing:
+            raise ContractError("Current prerequisite evidence required: " + ",".join(missing))
+
     def advance_from_ledger(self, revision, plan, *, effect, actor_id):
         """Advance the next step from its effect-ledger record (None for platform steps)."""
         doc, record = self._current(revision, plan)

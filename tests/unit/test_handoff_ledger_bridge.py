@@ -1,5 +1,6 @@
 """Effect-ledger outcomes and next-step command issuance, with in-memory stores."""
 
+from dataclasses import replace
 from datetime import timedelta
 import json
 
@@ -163,3 +164,37 @@ def test_no_command_is_issued_while_a_security_hold_is_active(setup):
     with pytest.raises(ContractError, match="security hold"):
         setup["coordinator"].next_command(setup["revision"], setup["plan"],
                                           operation_id="exec-1", epoch=1)
+
+
+@pytest.mark.parametrize("step", ["pause_admission", "activate_target", "commit_route"])
+def test_dispatch_rechecks_expired_previous_prerequisite(setup, step):
+    coordinator, revision, plan = (setup[key] for key in ("coordinator", "revision", "plan"))
+    completed = set()
+    for op in setup["ops"]:
+        if op["kind"] == step:
+            break
+        advance(setup, None if op["adapter"] is None else ledger(setup, op, EffectStatus.APPLIED))
+        completed.update(op["required_evidence"])
+    assert completed
+    command = coordinator.next_command(revision, plan, operation_id="exec-1", epoch=1)
+    coordinator.require_current_dispatch(revision, plan, command)
+    stale = sorted(completed)[0]
+    original = coordinator.evidence
+
+    def evidence(obligation):
+        result = original(obligation)
+        if obligation.obligation_id == stale:
+            return (replace(result[0], valid_until=setup["now"]),)
+        return result
+
+    coordinator.evidence = evidence
+    with pytest.raises(ContractError, match="Current prerequisite evidence required"):
+        coordinator.require_current_dispatch(revision, plan, command)
+
+
+def test_dispatch_rejects_hold_added_after_the_command_was_issued(setup):
+    coordinator, revision, plan = (setup[key] for key in ("coordinator", "revision", "plan"))
+    command = coordinator.next_command(revision, plan, operation_id="exec-1", epoch=1)
+    coordinator.store.held.add(plan.application_id)
+    with pytest.raises(ContractError, match="security hold"):
+        coordinator.require_current_dispatch(revision, plan, command)
