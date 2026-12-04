@@ -324,3 +324,44 @@ def test_bad_price_leaves_monitoring_available(tmp_path, bad):
     frame = OperationalReadModels([entry], clock=lambda: NOW).read("tenant", "orders")["cross_cloud"]
     assert frame["public_compute"]["state"] == "unavailable"
     assert frame["monitoring"]["state"] == "fresh"
+
+
+def test_registered_destination_capability_observation_is_scoped_and_expires(tmp_path):
+    from sova.service.destination_capabilities import CHECKS
+
+    path = tmp_path / "destination-capability-trial.json"
+    body = dict(
+        version=1, tenant_id="tenant", application_id="orders", run_id="parity-run",
+        observed_at=NOW.isoformat(), scope="synthetic_managed_secret",
+        providers={provider: dict.fromkeys(CHECKS, "verified") for provider in ("aws", "gcp")},
+        cleanup_verified=True,
+    )
+    entry = dict(
+        tenant_id="tenant", application_id="orders", health=None, cost=None,
+        destination_capabilities={"file": str(path), "run_id": "parity-run"},
+    )
+
+    def read(**changes):
+        path.write_text(json.dumps({**body, **changes}))
+        path.chmod(0o600)
+        return OperationalReadModels([entry], clock=lambda: NOW).read("tenant", "orders")
+
+    frame = read()["destination_capabilities"]
+    assert frame["state"] == "fresh" and frame["cleanup_verified"]
+    assert frame["authorizes_execution"] is False
+    assert str(path) not in json.dumps(frame)
+    models = OperationalReadModels([entry], clock=lambda: NOW + timedelta(hours=1))
+    assert models.read("tenant", "orders")["destination_capabilities"]["state"] == "historical"
+    assert "destination_capabilities" not in models.read("tenant", "other")
+    assert "destination_capabilities" not in models.read("other", "orders")
+    for invalid in (
+        {"application_id": "other"}, {"run_id": "wrong-trial"},
+        {"providers": {"gcp": dict.fromkeys(CHECKS, "verified")}},
+        {"providers": {"aws": {}, "gcp": {}}},
+        {"cleanup_verified": 1}, {"secret_value": "not-for-display"},
+        {"observed_at": (NOW + timedelta(seconds=1)).isoformat()},
+    ):
+        assert read(**invalid)["destination_capabilities"]["state"] == "unavailable"
+    assert read(cleanup_verified=False)["destination_capabilities"]["cleanup_verified"] is False
+    with pytest.raises(ContractError):
+        OperationalReadModels([{**entry, "destination_capabilities": {"file": "relative.json", "run_id": "parity-run"}}])

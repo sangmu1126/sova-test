@@ -15,6 +15,7 @@ from pathlib import Path
 from sova.adapters.kubernetes.https import private_text
 from sova.domain.contracts import ContractError, digest, identifier, utc
 from sova.domain.json_documents import json_document
+from sova.service.destination_capabilities import read_destination_capabilities
 from sova.service.direct_cloud_reads import read_cross_cloud
 
 
@@ -29,7 +30,7 @@ class OperationalReadModels:
         self.entries, self.clock = {}, clock
         for row in entries:
             required = {"tenant_id", "application_id", "health", "cost"}
-            if type(row) is not dict or set(row) - {"cross_cloud"} != required:
+            if type(row) is not dict or set(row) - {"cross_cloud", "destination_capabilities"} != required:
                 raise ContractError("Exact read-model registration fields required")
             key = tuple(identifier(row[k], k) for k in ("tenant_id", "application_id"))
             if key in self.entries:
@@ -78,6 +79,12 @@ class OperationalReadModels:
                             or type(periodic["file"]) is not str or not Path(periodic["file"]).is_absolute()):
                         raise ContractError("Operator-selected registered periodic observation required")
                     digest(periodic["profile_sha256"])
+            capabilities = row.get("destination_capabilities")
+            if capabilities is not None:
+                if (type(capabilities) is not dict or capabilities.keys() != {"file", "run_id"}
+                        or type(capabilities["file"]) is not str or not Path(capabilities["file"]).is_absolute()):
+                    raise ContractError("Operator-selected capability file and run required")
+                identifier(capabilities["run_id"])
             self.entries[key] = row
 
     @classmethod
@@ -260,4 +267,8 @@ class OperationalReadModels:
                 }
         if entry is not None and entry.get("cross_cloud") is not None:
             out["cross_cloud"] = read_cross_cloud(entry["cross_cloud"], key, now, self._load)
+        if entry is not None and entry.get("destination_capabilities") is not None:
+            out["destination_capabilities"] = read_destination_capabilities(
+                entry["destination_capabilities"], key, now, self._load,
+            )
         return out
