@@ -51,6 +51,8 @@ const billingReasons: Record<string, string> = {
     "이 프로젝트에 조회 가능한 BigQuery 데이터세트 없음",
   export_binding_required: "GCP 청구 내보내기 테이블 연결 필요",
   export_visibility_unavailable: "GCP 내보내기 조회 미확인",
+  export_no_matching_rows: "해당 실행의 비용 데이터 미수신",
+  export_currency_or_scope_unverified: "청구 통화 또는 자료 범위 미확인",
 };
 const date = (value?: string) =>
   value ? new Date(value).toLocaleString("ko-KR") : "미확인";
@@ -104,8 +106,8 @@ export function checkBilling(frame: BillingFrame): boolean {
           ? row.amount === null &&
             row.currency === null &&
             known(billingReasons, row.reason)
-          : provider === "aws" &&
-            ["reported", "provisional"].includes(row.status) &&
+          : (row.status === "provisional" ||
+              (provider === "aws" && row.status === "reported")) &&
             row.reason === null &&
             row.currency === "USD" &&
             typeof row.amount === "string" &&

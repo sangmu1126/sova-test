@@ -111,7 +111,8 @@ def _billing(raw, scope, run_id):
     reasons = {
         "aws": {"allocation_tag_not_active", "billing_data_unavailable", "billing_interval_incomplete",
                 "estimated_zero_not_verified", "billing_query_unavailable"},
-        "gcp": {"no_visible_export_dataset", "export_binding_required", "export_visibility_unavailable"},
+        "gcp": {"no_visible_export_dataset", "export_binding_required", "export_visibility_unavailable",
+                "export_no_matching_rows", "export_currency_or_scope_unverified", "estimated_zero_not_verified"},
     }
     rows = {}
     for provider, source in sources.items():
@@ -123,7 +124,7 @@ def _billing(raw, scope, run_id):
         if status == "unavailable":
             if amount is not None or currency is not None or reason not in reasons[provider]:
                 raise ContractError("Unavailable billing amount must remain unknown")
-        elif provider == "aws" and status in ("provisional", "reported"):
+        elif status == "provisional" or (provider == "aws" and status == "reported"):
             if (reason is not None or currency != "USD" or type(amount) is not str
                     or not re.fullmatch(r"-?[0-9]{1,19}(?:\.[0-9]{1,18})?", amount)
                     or abs(Decimal(amount)) > Decimal("1e18")
