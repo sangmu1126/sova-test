@@ -10,6 +10,8 @@ import re
 import signal
 from uuid import uuid4
 
+from botocore.exceptions import ClientError
+
 from aws_direct_trial import ACCOUNT, REGION as AWS_REGION, AWSPeer
 from gcp_rke2_canary import TENANT, TrialConfig, gce, reserve
 from gcp_trial_source import PROJECT, ZONE, Source, cloud, save
@@ -35,7 +37,11 @@ def reconcile(make_aws, gcp, report):
                 "verified_absent": not any(remaining.values())
             }
         except Exception as error:
-            report["cleanup"][provider] = {"verified_absent": False, "error_type": type(error).__name__}
+            failure = {"verified_absent": False, "error_type": type(error).__name__}
+            if isinstance(error, ClientError):
+                failure["operation"] = error.operation_name
+                failure["error_code"] = error.response["Error"]["Code"]
+            report["cleanup"][provider] = failure
     return all(item["verified_absent"] for item in report["cleanup"].values())
 
 
@@ -69,6 +75,9 @@ def run(directory, direction, profile, cleanup_only=False, preflight_only=False,
 
     try:
         if not cleanup_only:
+            if measure:
+                from direct_cloud_monitor import DirectCloudMonitor
+
             aws = make_aws()
             image = aws.preflight()
             role = aws.get_eice_role()
@@ -106,8 +115,6 @@ def run(directory, direction, profile, cleanup_only=False, preflight_only=False,
                 providers = DIRECTIONS[direction]
                 monitor = None
                 if measure:
-                    from direct_cloud_monitor import DirectCloudMonitor
-
                     monitor = DirectCloudMonitor(tenant=TENANT, application=config.application, run_id=config.run_id,
                                                  providers=providers, bundle=config.source_digest)
                 with ExitStack() as stack:
