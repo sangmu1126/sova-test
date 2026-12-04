@@ -291,3 +291,17 @@ def test_strategy_properties_are_closed_bound_and_digest_stable(inputs):
             replace(manifest, properties=bad)
         with pytest.raises(ContractError):
             replace(qualification, properties=bad)
+
+
+def test_kubernetes_qualification_does_not_alias_a_native_oci_vm(inputs):
+    vm = replace(inputs["target"], compute_backend="linux-vm-oci")
+    cluster = replace(vm, compute_backend="rke2-linux-vm")
+    cluster_proof = replace(inputs["qualification"], target_profile_digest=cluster.fingerprint)
+    vm_proof = replace(inputs["qualification"], target_profile_digest=vm.fingerprint)
+
+    assert assess(inputs, target=cluster, qualification=cluster_proof)["status"] == "QUALIFIED_CANDIDATE"
+    blocked = assess(inputs, target=vm, qualification=cluster_proof)
+    assert blocked["reason"] == "QUALIFICATION_BINDING_MISMATCH"
+    vm_result = assess(inputs, target=vm, qualification=vm_proof)
+    assert vm_result["status"] == "QUALIFIED_CANDIDATE"
+    assert vm_result["authorizes_execution"] is False

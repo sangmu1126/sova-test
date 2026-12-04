@@ -2,6 +2,8 @@
 
 상태: 목표 계약. 구성 이름의 동일성이 아니라 보호 목적과 업무 동작의 충족 여부를 검증한다.
 
+목적지는 기존 Kubernetes 또는 독립 Linux VM으로 등록할 수 있다. 프로필과 검증 증거는 런타임별로 관리한다. [온프레미스 실행 환경과 인수 기준](onprem-runtime-adapters.md)
+
 ## 공통 판정 모델
 
 각 요구는 `requirement_id / source evidence / target implementation / scope / revision / validation / expiry / exception`에 연결한다. 상태는 충족·위반·미확인·승인된 예외다. 기능의 provider 제공 여부, Sova 어댑터 구현 여부, 해당 환경 검증 여부를 분리한다. 미확인된 필수 보호는 실행을 차단한다.
