@@ -137,6 +137,13 @@ class Trial:
         if identity["Account"] != account_id or ":user/" not in identity["Arn"]:
             raise RuntimeError("personal AWS IAM user required")
         self.aws = profile.client("secretsmanager", config=AWS_CONFIG)
+        # Force deletion of the exact, owned ARN is idempotent if the reply is lost.
+        self.aws_cleanup = profile.client(
+            "secretsmanager",
+            config=AWS_CONFIG.merge(
+                Config(retries={"mode": "standard", "total_max_attempts": 4})
+            ),
+        )
         self.google_user = subprocess.run(
             ["gcloud", "config", "get-value", "account", "--quiet"],
             capture_output=True,
@@ -322,7 +329,7 @@ class Trial:
         if statuses["aws"]["rotation_readback"] != "verified":
             return
 
-        self.phase = "gcp_create_test_account_and_secrets"
+        self.phase = "gcp_create_test_account"
         account = self.gcp.post(
             self.accounts,
             {
@@ -332,6 +339,7 @@ class Trial:
                 },
             },
         )
+        self.phase = "gcp_create_test_secrets"
         for name in self.names:
             self.gcp.post(
                 self.parent,
@@ -342,6 +350,7 @@ class Trial:
                 params={"secretId": name},
             )
         own, other = self.urls
+        self.phase = "gcp_write_test_versions"
         old_version = add_version(self.gcp, own, source_value)
         add_version(self.gcp, other, sibling)
         if not compare_digest(
@@ -426,16 +435,16 @@ class Trial:
         result = {}
         for name in self.names:
             try:
-                entry = aws_description(self.aws, name)
+                entry = aws_description(self.aws_cleanup, name)
                 if entry and {"Key": "sova-parity", "Value": self.nonce} in entry.get(
                     "Tags", []
                 ):
                     if not entry.get("DeletedDate"):
-                        self.aws.delete_secret(
+                        self.aws_cleanup.delete_secret(
                             SecretId=entry["ARN"], ForceDeleteWithoutRecovery=True
                         )
                 result["aws:" + name] = entry is None or wait_for(
-                    lambda: aws_description(self.aws, name) is None,
+                    lambda: aws_description(self.aws_cleanup, name) is None,
                     seconds=45,
                 )
             except Exception:
