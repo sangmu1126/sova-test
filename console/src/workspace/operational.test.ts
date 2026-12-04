@@ -51,3 +51,39 @@ describe("operational measurements never authorize execution", () => {
     expect(() => checkedObservations(row, "t", "a")).toThrow();
   });
 });
+
+describe("direct cloud observations", () => {
+  it("rejects a cost source outside its known provider and preserves an unknown price", () => {
+    const entry = {
+      ...make(),
+      cross_cloud: {
+        monitoring: { state: "unavailable" },
+        public_compute: { state: "unavailable" },
+      },
+    };
+    expect(
+      checkedObservations(entry, "t", "a").cross_cloud?.public_compute.state,
+    ).toBe("unavailable");
+    const foreign = {
+      ...entry,
+      cross_cloud: {
+        ...entry.cross_cloud,
+        public_compute: {
+          state: "fresh",
+          observed_at: "2026-12-04T01:00:00Z",
+          valid_until: "2026-12-05T01:00:00Z",
+          hours: 730,
+          rates: [
+            {
+              provider: "aws",
+              source_url: "https://wrong.invalid",
+              hourly_usd: "0.026",
+              compute_730h_usd: "18.980",
+            },
+          ],
+        },
+      },
+    };
+    expect(() => checkedObservations(foreign, "t", "a")).toThrow();
+  });
+});

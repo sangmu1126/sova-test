@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { api } from "./auth";
 import type { Identity } from "./auth";
+import { checkDirectCloud, DirectCloudPanel } from "./DirectCloudPanel";
+import type { DirectCloud } from "./DirectCloudPanel";
 
 type Frame = {
   state: "fresh" | "historical" | "unavailable";
@@ -26,6 +28,7 @@ type Observations = {
   authorizes_execution: false;
   health: Frame;
   cost: Frame;
+  cross_cloud?: DirectCloud;
 };
 export function checkedObservations(
   raw: unknown,
@@ -81,6 +84,7 @@ export function checkedObservations(
       (Number(value.cost.amount) === 0 && value.cost.estimated !== false))
   )
     throw new Error("확인되지 않은 비용입니다.");
+  if (value.cross_cloud !== undefined) checkDirectCloud(value.cross_cloud);
   return value;
 }
 
@@ -160,58 +164,71 @@ export function OperationalPanel({
       {error && <p role="alert">{error}</p>}
       {value && (
         <>
-          <h3>앱 HTTP 표본 · {label(value.health)}</h3>
-          <p>
-            관측 게이트웨이가 실제 앱 상태 URL을 호출한 표본입니다. 앱 내부 처리
-            시간·전체 트래픽·서비스 SLO 측정은 포함하지 않습니다.
-          </p>
-          {value.health.state !== "unavailable" && (
+          {value.cross_cloud && (
+            <DirectCloudPanel data={value.cross_cloud} tick={tick} />
+          )}
+          {(!value.cross_cloud || value.health.state !== "unavailable") && (
             <>
+              <h3>앱 HTTP 표본 · {label(value.health)}</h3>
               <p>
-                관측 시각: {value.health.observed_at} · 유효 기한:{" "}
-                {value.health.valid_until}
+                관측 게이트웨이가 실제 앱 상태 URL을 호출한 표본입니다. 앱 내부
+                처리 시간·전체 트래픽·서비스 SLO 측정은 포함하지 않습니다.
               </p>
-              <table className="workspace-observations-table">
-                <thead>
-                  <tr>
-                    <th>환경</th>
-                    <th>HTTP</th>
-                    <th>게이트웨이 지연</th>
-                    <th>앱 TLS</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {value.health.samples?.map((s, i) => (
-                    <tr key={i}>
-                      <td>
-                        {s.side === "source" ? "AWS 출발지" : "VM 목적지"}
-                      </td>
-                      <td>{s.status}</td>
-                      <td>{s.duration_ms.toFixed(1)} ms</td>
-                      <td>
-                        {s.verified_application_https ? "검증" : "미확인"}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              <p>
-                기록 SHA-256: <code>{value.health.record_sha256}</code>
-              </p>
+              {value.health.state !== "unavailable" && (
+                <>
+                  <p>
+                    관측 시각: {value.health.observed_at} · 유효 기한:{" "}
+                    {value.health.valid_until}
+                  </p>
+                  <table className="workspace-observations-table">
+                    <thead>
+                      <tr>
+                        <th>환경</th>
+                        <th>HTTP</th>
+                        <th>게이트웨이 지연</th>
+                        <th>앱 TLS</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {value.health.samples?.map((s, i) => (
+                        <tr key={i}>
+                          <td>
+                            {s.side === "source" ? "AWS 출발지" : "VM 목적지"}
+                          </td>
+                          <td>{s.status}</td>
+                          <td>{s.duration_ms.toFixed(1)} ms</td>
+                          <td>
+                            {s.verified_application_https ? "검증" : "미확인"}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  <p>
+                    기록 SHA-256: <code>{value.health.record_sha256}</code>
+                  </p>
+                </>
+              )}
             </>
           )}
-          <h3>실제 청구 귀속 관측 · {label(value.cost)}</h3>
-          <p>
-            {value.cost.available === true
-              ? `${value.cost.currency} ${value.cost.amount}${value.cost.estimated ? " (추정치)" : ""}`
-              : "귀속 금액 미확인 · 0원으로 계산하지 않습니다."}
-          </p>
-          <p>
-            등록된 AWS 실행 태그의 비용만 포함합니다. 미귀속 비용·로컬 VM의
-            장비·전력·운영비는 포함하지 않으며, 총비용이나 최저 비용 환경을
-            판정하지 않습니다.
-          </p>
-          {value.cost.observed_at && <p>관측 시각: {value.cost.observed_at}</p>}
+          {(!value.cross_cloud || value.cost.state !== "unavailable") && (
+            <>
+              <h3>실제 청구 귀속 관측 · {label(value.cost)}</h3>
+              <p>
+                {value.cost.available === true
+                  ? `${value.cost.currency} ${value.cost.amount}${value.cost.estimated ? " (추정치)" : ""}`
+                  : "귀속 금액 미확인 · 0원으로 계산하지 않습니다."}
+              </p>
+              <p>
+                등록된 AWS 실행 태그의 비용만 포함합니다. 미귀속 비용·로컬 VM의
+                장비·전력·운영비는 포함하지 않으며, 총비용이나 최저 비용 환경을
+                판정하지 않습니다.
+              </p>
+              {value.cost.observed_at && (
+                <p>관측 시각: {value.cost.observed_at}</p>
+              )}
+            </>
+          )}
         </>
       )}
     </section>

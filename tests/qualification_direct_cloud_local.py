@@ -15,7 +15,8 @@ from psycopg.conninfo import make_conninfo
 import psycopg
 import uvicorn
 
-from gcp_rke2_canary import TrialConfig
+from direct_cloud_monitor import DirectCloudMonitor, PROBE_COUNT
+from gcp_rke2_canary import TENANT, TrialConfig
 from gcp_trial_source import save
 from qualify_aws_gcp import DIRECTIONS
 from qualify_gcp_rke2 import perform, reconnect
@@ -118,7 +119,19 @@ def main(output):
                                 if time.monotonic() >= until:
                                     raise
                                 time.sleep(0.5)
-                    perform(config, config.source_digest, report, providers=providers, strict_http=True)
+                    monitor = DirectCloudMonitor(tenant=TENANT, application=config.application,
+                                                 run_id=config.run_id, providers=providers, bundle=config.source_digest)
+                    perform(config, config.source_digest, report, providers=providers, strict_http=True, monitor=monitor)
+                    observation = monitor.snapshot(report["observed_write_gate_window_ms"])
+                    assert observation["unreconciled_attempts"] == 0
+                    health = [row for row in observation["windows"] if row["kind"] == "health"]
+                    assert len(health) == 2 and all(row["responses"] == PROBE_COUNT for row in health)
+                    orders = [row for row in observation["windows"] if row["kind"] == "orders"]
+                    assert [(row["provider"], row["phase"], row["responses"]) for row in sorted(
+                        orders, key=lambda row: ("before", "after_cutover", "after_failback").index(row["phase"])
+                    )] == [(providers[0], "before", 2), (providers[1], "after_cutover", 2),
+                           (providers[0], "after_failback", 1)]
+                    save(output / (direction + "-monitoring.json"), observation)
             report["passed"] = True
         finally:
             save(output / (direction + ".json"), report)
