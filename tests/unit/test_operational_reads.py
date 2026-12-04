@@ -254,3 +254,73 @@ def test_bounded_billing_keeps_unknown_and_verified_amounts_separate(
     assert result["state"] == "fresh"
     assert (result["available"], result["amount"]) == (available, amount)
     assert result["complete_tco"] is False and result["comparison_authorized"] is False
+
+
+def direct_cloud(tmp_path):
+    _, _, entry = fixture(tmp_path)
+    monitoring, pricing = (tmp_path / name for name in ("monitoring.json", "pricing.json"))
+    entry["cross_cloud"] = {"run_id": "run-1", "monitoring_file": str(monitoring), "pricing_file": str(pricing)}
+    metrics = {
+        "version": 1, "tenant_id": "tenant", "application_id": "orders", "run_id": "run-1",
+        "observed_at": NOW.isoformat(), "method": "otel_client_sdk", "workload_digest": "a" * 64,
+        "unreconciled_attempts": 0, "write_windows_ms": {"forward": 13200},
+        "windows": [{"provider": "aws", "kind": "health", "phase": "baseline", "attempts": 12,
+                     "responses": 11, "http_5xx": 1, "transport_failures": 1, "response_p95_ms": 31.5}],
+    }
+    rates = {
+        "version": 1, "observed_at": NOW.isoformat(), "kind": "public_vm_hourly_rates", "currency": "USD",
+        "rates": [{"provider": "aws", "region": "ap-northeast-2", "machine": "t3.small", "hourly_usd": "0.026",
+                   "source_url": "https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/price-changes.html",
+                   "source_sha256": "a" * 64}],
+    }
+    for path, records in ((monitoring, metrics), (pricing, rates)):
+        path.write_text(json.dumps(records))
+        path.chmod(0o600)
+    return entry, monitoring, metrics, pricing, rates
+
+
+def test_cloud_health_and_compute_pricing_project_independently(tmp_path):
+    entry, *_ = direct_cloud(tmp_path)
+    reader = OperationalReadModels([entry], clock=lambda: NOW + timedelta(minutes=6))
+    projected = reader.read("tenant", "orders")
+    frame = projected["cross_cloud"]
+    assert frame["monitoring"]["state"] == "historical"
+    assert frame["monitoring"]["windows"][0]["transport_failures"] == 1
+    assert frame["public_compute"]["state"] == "fresh"
+    assert frame["public_compute"]["rates"][0]["compute_730h_usd"] == "18.980"
+    assert frame["public_compute"]["missing_providers"] == ["gcp"]
+    assert frame["public_compute"]["complete_tco"] is False
+    assert projected["authorizes_execution"] is False
+    assert str(tmp_path) not in json.dumps(projected)
+    assert "cross_cloud" not in reader.read("other", "orders")
+    assert "cross_cloud" not in reader.read("tenant", "other")
+
+
+@pytest.mark.parametrize("invalid", ["foreign_run", "incomplete", "fabricated_counts", "secret", "future"])
+def test_bad_cloud_sample_does_not_hide_public_price(tmp_path, invalid):
+    entry, path, value, *_ = direct_cloud(tmp_path)
+    if invalid == "foreign_run":
+        value["run_id"] = "another-run"
+    elif invalid == "incomplete":
+        value["unreconciled_attempts"] = 1
+    elif invalid == "fabricated_counts":
+        value["windows"][0]["responses"] = 12
+    elif invalid == "secret":
+        value["windows"][0]["extra"] = "secret"
+    else:
+        value["observed_at"] = (NOW + timedelta(seconds=1)).isoformat()
+    path.write_text(json.dumps(value))
+    frame = OperationalReadModels([entry], clock=lambda: NOW).read("tenant", "orders")["cross_cloud"]
+    assert frame["monitoring"]["state"] == "unavailable"
+    assert frame["public_compute"]["state"] == "fresh"
+
+
+@pytest.mark.parametrize("bad", [{"hourly_usd": "0.0"}, {"source_url": "https://bad.invalid"},
+                                  {"region": "wrong"}, {"hourly_usd": "NaN"}])
+def test_bad_price_leaves_monitoring_available(tmp_path, bad):
+    entry, _, _, path, value = direct_cloud(tmp_path)
+    value["rates"][0].update(bad)
+    path.write_text(json.dumps(value))
+    frame = OperationalReadModels([entry], clock=lambda: NOW).read("tenant", "orders")["cross_cloud"]
+    assert frame["public_compute"]["state"] == "unavailable"
+    assert frame["monitoring"]["state"] == "fresh"

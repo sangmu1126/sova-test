@@ -15,6 +15,7 @@ from pathlib import Path
 from sova.adapters.kubernetes.https import private_text
 from sova.domain.contracts import ContractError, identifier, utc
 from sova.domain.json_documents import json_document
+from sova.service.direct_cloud_reads import read_cross_cloud
 
 
 class OperationalReadModels:
@@ -27,12 +28,8 @@ class OperationalReadModels:
             raise ContractError("Bounded operator read-model registrations required")
         self.entries, self.clock = {}, clock
         for row in entries:
-            if type(row) is not dict or set(row) != {
-                "tenant_id",
-                "application_id",
-                "health",
-                "cost",
-            }:
+            required = {"tenant_id", "application_id", "health", "cost"}
+            if type(row) is not dict or set(row) - {"cross_cloud"} != required:
                 raise ContractError("Exact read-model registration fields required")
             key = tuple(identifier(row[k], k) for k in ("tenant_id", "application_id"))
             if key in self.entries:
@@ -66,6 +63,15 @@ class OperationalReadModels:
                     ):
                         raise ContractError("Registered cost account required")
                     identifier(spec["run_id"])
+            cross_cloud = row.get("cross_cloud")
+            if cross_cloud is not None:
+                if type(cross_cloud) is not dict or set(cross_cloud) != {"run_id", "monitoring_file", "pricing_file"}:
+                    raise ContractError("Exact direct-cloud registration required")
+                identifier(cross_cloud["run_id"])
+                for field in ("monitoring_file", "pricing_file"):
+                    path = cross_cloud[field]
+                    if path is not None and (type(path) is not str or not Path(path).is_absolute()):
+                        raise ContractError("Operator-selected direct-cloud path required")
             self.entries[key] = row
 
     @classmethod
@@ -246,4 +252,6 @@ class OperationalReadModels:
                     "state": "unavailable",
                     "reason": "collector_record_invalid_or_unreadable",
                 }
+        if entry is not None and entry.get("cross_cloud") is not None:
+            out["cross_cloud"] = read_cross_cloud(entry["cross_cloud"], key, now, self._load)
         return out
