@@ -1,0 +1,52 @@
+# 온프렘 첨부파일의 암호화와 인계
+
+기존 상담 앱의 업로드·다운로드 API로 온프렘 S3 호환 저장소를 사용한다. AWS 배치는 기존 S3·KMS 구성을 사용하며, 고객 환경은 별도 OpenBao Transit 키를 사용한다.
+
+## 보호 경로
+
+```text
+인증된 상담 앱 → 객체별 암호화 → S3 호환 저장소
+                 OpenBao Transit    암호문 + SHA-256
+
+다운로드 → 업무 권한·DB 기록 확인 → SHA-256 확인 → OpenBao 복호화
+```
+
+- 앱은 고객의 Transit 키 하나에서 암복호화만 한다. 앱에 키 생성·내보내기·회전·삭제 권한을 부여하지 않는다.
+- 암호화는 테넌트·앱과 첨부 ID에 결속된다. 다른 ID나 앱에 복사한 암호문으로 접근하면 복호화가 거부된다.
+- 객체 저장소에는 암호문만 전달한다. 저장소가 반환한 암호문의 길이·해시를 확인하고, 앱이 DB의 평문 길이·해시를 다시 확인한다.
+- 조건부 저장으로 동일 ID를 보호한다. 같은 내용을 재시도하면 기존 값을 유지하고, 다른 내용을 보내면 충돌로 처리한다.
+- 두 서버는 각각 명시한 HTTPS 주소와 CA에 연결한다. OpenBao 토큰은 매 요청에 전용 파일에서 다시 읽어 교체를 반영한다. S3 자격 파일은 앱 프로세스가 시작할 때 읽는다. 키 서비스나 저장소 접근에 실패하면 업무 API가 오류를 반환한다. [OpenBao Transit API](https://openbao.org/docs/next/api/secret/transit/) · [AWS S3 조건부 저장](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
+
+## 구성
+
+앱 설정 `CONSULTATION_OBJECT_BACKEND=onprem-s3`를 명시한다.
+
+| 설정 | 값 |
+| --- | --- |
+| `CONSULTATION_ONPREM_S3_ENDPOINT`, `CONSULTATION_ONPREM_S3_CA_FILE` | 고객 S3 주소와 서버 인증서를 검증할 CA |
+| `CONSULTATION_ONPREM_S3_ACCESS_FILE`, `CONSULTATION_ONPREM_S3_SECRET_FILE` | 지정 버킷과 접두 경로만 허용하는 키 파일 |
+| `CONSULTATION_S3_REGION`, `CONSULTATION_S3_BUCKET`, `CONSULTATION_S3_PREFIX` | 해당 게이트웨이의 서명 리전, 실제 버킷과 경로 |
+| `CONSULTATION_TRANSIT_ENDPOINT`, `CONSULTATION_TRANSIT_CA_FILE` | 고객 OpenBao 주소와 CA |
+| `CONSULTATION_TRANSIT_MOUNT`, `CONSULTATION_TRANSIT_KEY`, `CONSULTATION_TRANSIT_SCOPE` | Transit 마운트, 앱별 AES-GCM 키, `tenant/application` |
+| `CONSULTATION_TRANSIT_TOKEN_FILE` | 앱 키의 암복호화만 허용하는 단기 토큰 파일 |
+
+앱과 동일 UID의 전용 볼륨에 권한 0600인 일반 파일을 제공한다. 토큰 갱신 시 파일을 원자적으로 교체한다. S3 자격 회전은 교체한 파일로 새 앱 프로세스를 시작하는 방식이다. 운영 적용 전에는 고객의 워크로드 인증 발급, 볼륨 권한, egress 및 저장소 정책을 실제 환경에서 검증한다.
+
+## 첨부 인계
+
+첨부 본문은 PostgreSQL 복제에 포함되지 않는다. `transfer_attachments()`는 앱의 쓰기 잠금과 동일한 기준으로 예상 epoch가 닫혀 있는 동안만 동작한다. DB가 승인한 준비 완료 목록에서 길이·해시를 대조하고, 목적지의 동등한 첨부 어댑터에 저장한 뒤 다시 읽는다.
+
+요청의 출발지와 목적지는 호출자가 등록한 저장소다. 중간 실패 후 재시도할 때 이미 옮긴 개체는 같은 값으로 검증하고 다른 값이면 멈춘다. 결과에는 비교한 개수와 명세 해시를 남긴다. 라우팅·권한 부여와 운영 승인은 별도 흐름이다. 같은 참조 앱의 순방향과 되돌리기에 적용했다.
+
+## 실행 경계
+
+개발용 게이트웨이와 임시 OpenBao의 결과를 개인 RKE2 운영 적합성으로 승격하지 않는다. 운영 복원, 장기 감사 보존, 다중 노드 장애 조치, KMS 키 폐기 전에 수행하는 데이터 이전은 추가 시험에 포함해야 한다.
+
+## 실측 기록
+
+- 로컬 OpenBao 2.7.3 릴리스의 SHA-256을 확인했다. TLS 연결과 Raft 초기화를 확인한 뒤 파일 감사를 서버 설정에 선언했다. 키 권한 회수, 암호문의 다른 앱·첨부 ID 사용 거부, 새 키 버전 기록과 이전 데이터 읽기, 토큰 원자 교체 후 복구를 확인했다. 감사 파일에 시험 평문과 토큰 원문이 남지 않았다. [OpenBao 공식 릴리스](https://github.com/openbao/openbao/releases/tag/v2.7.3) · [선언형 감사 설정](https://openbao.org/docs/configuration/audit/)
+- 실제 PostgreSQL과 HTTPS S3 시험 경로에서 상담 앱의 업로드·다운로드, 다른 상담의 접근 거부, 토큰 철회 후 503, 교체 후 요청 재개를 확인했다. 실제 암호문 저장 직후 SDK 응답 유실을 주입한 경우 같은 첨부 ID를 다시 보내면 기존 암호문이 유지되고 업무 메타데이터가 확정됐다. OTel의 HTTP 응답 상태에 200·403·503이 나타났으며 첨부 평문과 실제 첨부 URL은 들어가지 않았다.
+- 브라우저의 일시적 요청 실패는 제한 횟수 안에 같은 첨부 ID와 본문으로 재확인한다. 계속 미확정이면 사용자가 같은 요청을 다시 확인할 수 있다. 이 대기 상태는 현재 탭에만 보관한다.
+- TLS PostgreSQL의 동일 클러스터·독립 클러스터에서 순방향과 복귀를 검증했다. 닫히지 않은 소스 epoch에서는 첨부 인계를 거부했다. 검증한 첨부 개수·길이·해시는 승인 근거로 사용할 수 있는 검증자의 별도 서명을 대신하지 않는다.
+
+장시간 시험은 개발용 스토리지 경로에서 별도의 OpenBao와 시험 버킷으로 반복 암복호화를 측정한다. 일시 응답 손실은 성공 횟수에 포함하지 않는다. 화면·유휴 잠자기 방지 시간과 시험 진행 상태는 개인 로컬 실행 기록에서 확인한다.
