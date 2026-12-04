@@ -19,6 +19,10 @@ pytest.importorskip("fastapi")
 pytest.importorskip("opentelemetry.sdk")
 from fastapi.testclient import TestClient
 from examples.consultation.operator import prepare, grant_application, set_writes
+from examples.consultation.attachment_handoff import (
+    AttachmentHandoffBlocked,
+    transfer_attachments,
+)
 from examples.consultation.storage import ConsultationStore
 from examples.consultation.service import create_app
 from examples.consultation.objects import LocalObjects
@@ -151,7 +155,15 @@ def test_committed_messages_files_and_sessions_survive_controlled_database_trans
         existing = psycopg.connect(pair.dsns["source"], user=pair.roles["source_app"])
         existing_pid = existing.info.backend_pid
         with psycopg.connect(pair.dsns["source"], autocommit=True) as owner:
-            set_writes(owner, schema="consultation", enabled=False)
+            with pytest.raises(AttachmentHandoffBlocked, match="closed writer"):
+                transfer_attachments(
+                    owner,
+                    schema="consultation",
+                    expected_epoch=1,
+                    source=objects["source"],
+                    destination=objects["target"],
+                )
+            source_epoch = set_writes(owner, schema="consultation", enabled=False)
         pending = {
             "client_request_id": str(uuid4()),
             "content": "합성 상담: 대기 후 대상에 한 번만 저장",
@@ -207,7 +219,16 @@ def test_committed_messages_files_and_sessions_survive_controlled_database_trans
             )
             assert comparison["content_equal"] and not comparison["cutover_authorized"]
         # File bytes are a separate dependency, not covered by DB replication.
-        objects["target"].put(attachment, objects["source"].get(attachment))
+        with psycopg.connect(pair.dsns["source"], autocommit=True) as owner:
+            attachment_receipt = transfer_attachments(
+                owner,
+                schema="consultation",
+                expected_epoch=source_epoch,
+                source=objects["source"],
+                destination=objects["target"],
+            )
+        assert attachment_receipt["attachments_verified"] == 1
+        assert attachment_receipt["authorizes_execution"] is False
         assert objects["target"].get(attachment) == file_data
         for table in ("messages", "audit"):
             observations = []
@@ -299,7 +320,7 @@ def test_committed_messages_files_and_sessions_survive_controlled_database_trans
             == 200
         )
         with psycopg.connect(pair.dsns["target"], autocommit=True) as owner:
-            set_writes(owner, schema="consultation", enabled=False)
+            target_epoch = set_writes(owner, schema="consultation", enabled=False)
             owner.execute(
                 sql.SQL("ALTER ROLE {} NOLOGIN").format(
                     sql.Identifier(pair.roles["target_app"])
@@ -331,7 +352,15 @@ def test_committed_messages_files_and_sessions_survive_controlled_database_trans
                 now=datetime.now(UTC),
             )
             assert comparison["content_equal"]
-        objects["source"].put(new_attachment, objects["target"].get(new_attachment))
+        with psycopg.connect(pair.dsns["target"], autocommit=True) as owner:
+            rollback_attachments = transfer_attachments(
+                owner,
+                schema="consultation",
+                expected_epoch=target_epoch,
+                source=objects["target"],
+                destination=objects["source"],
+            )
+        assert rollback_attachments["attachments_verified"] == 2
         for table in ("messages", "audit"):
             source_reg, source_connect = reverse.reader(
                 "source", ("consultation", table)
