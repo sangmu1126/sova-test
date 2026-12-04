@@ -50,3 +50,9 @@
 - TLS PostgreSQL의 동일 클러스터·독립 클러스터에서 순방향과 복귀를 검증했다. 닫히지 않은 소스 epoch에서는 첨부 인계를 거부했다. 검증한 첨부 개수·길이·해시는 승인 근거로 사용할 수 있는 검증자의 별도 서명을 대신하지 않는다.
 
 장시간 시험은 개발용 스토리지 경로에서 별도의 OpenBao와 시험 버킷으로 반복 암복호화를 측정한다. 일시 응답 손실은 성공 횟수에 포함하지 않는다. 화면·유휴 잠자기 방지 시간과 시험 진행 상태는 개인 로컬 실행 기록에서 확인한다.
+
+## 워크로드 인증
+
+별도 kind 시험에서 등록한 네임스페이스·ServiceAccount·audience의 Kubernetes 토큰을 TokenReview로 검증하고 OpenBao 암복호화 전용 토큰을 발급했다. 다른 계정과 다른 audience는 거부했다. 역할 제거로 신규 발급을 즉시 닫고, 기존 OpenBao 토큰은 별도로 철회했다. ServiceAccount를 삭제한 뒤 Kubernetes TokenReview의 거부도 따로 확인했다. 첫 시도에서 계정 삭제 직후의 조회는 잠시 승인됐으므로, 운영 철회에는 역할 제거와 기존 토큰 회수를 함께 사용한다. 고객 RKE2에서의 자동 갱신·배치는 인수 범위로 남는다. [OpenBao Kubernetes 인증 API](https://openbao.org/docs/api/auth/kubernetes/) · [Kubernetes ServiceAccount 자격 무효화](https://kubernetes.io/docs/reference/access-authn-authz/service-accounts-admin/)
+
+최종 상담 앱 이미지는 로컬 arm64에서 빌드했다. UID 10001로 실행되며 온프렘 암호화 모듈과 첨부 재확인 UI를 포함한다. 이미지 ID는 `sha256:cdf26af7932a89e06e3e2c6432615a4d76ca23383cea408822e2d1383ae67b2d`이다.
