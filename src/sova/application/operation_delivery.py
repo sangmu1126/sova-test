@@ -122,10 +122,13 @@ class MigrationOperationDelivery:
 class SQSPhaseWorker:
     """One bounded poll. Process supervision and DLQ alerting are separate."""
 
-    def __init__(self, transport, handler):
+    def __init__(self, transport, handler, *, defer_seconds=30):
         if handler.allowed_tenants != transport.registration.allowed_tenants:
             raise ContractError("Transport and handler tenant scopes must match")
+        if type(defer_seconds) is not int or not 1 <= defer_seconds <= transport.registration.visibility_seconds:
+            raise ContractError("Bounded worker deferral required")
         self.transport, self.handler = transport, handler
+        self.defer_seconds = defer_seconds
 
     def poll_once(self, *, owner_id, wait_seconds=20):
         delivery = self.transport.receive_one(wait_seconds=wait_seconds)
@@ -137,5 +140,5 @@ class SQSPhaseWorker:
         if outcome.acknowledge:
             self.transport.acknowledge(delivery)
         else:
-            self.transport.defer(delivery)
+            self.transport.defer(delivery, seconds=self.defer_seconds)
         return outcome

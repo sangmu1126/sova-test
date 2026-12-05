@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import timedelta
 import hashlib
 import json
+from types import SimpleNamespace
 
 import boto3
 from botocore.stub import Stubber
@@ -14,6 +15,7 @@ from sova.adapters.sqs_operations import (
     SQSOperationTransport,
     SQSQueueRegistration,
 )
+from sova.application.operation_delivery import DeliveryOutcome, SQSPhaseWorker
 from sova.domain.contracts import ContractError, canonical_json
 from sova.domain.operations import OutboxEvent
 
@@ -328,6 +330,31 @@ def test_foreign_queue_receipt_cannot_be_acknowledged_or_deferred(
         with pytest.raises(ContractError):
             t.defer(delivery)
         stub.assert_no_pending_responses()
+
+
+@pytest.mark.parametrize("worker_options, expected_delay", [({}, 30), ({"defer_seconds": 5}, 5)])
+def test_waiting_worker_defers_with_its_registered_delay(
+    registration, event, client, now, worker_options, expected_delay
+):
+    pending = DeliveryOutcome(False, "waiting_for_terminal_fence", "op")
+    handler = SimpleNamespace(allowed_tenants=registration.allowed_tenants, handle=lambda *_args, **_kwargs: pending)
+    consumer = SQSPhaseWorker(transport(registration, client, now), handler, **worker_options)
+    with Stubber(client) as stub:
+        attributes(stub, registration)
+        received(stub, registration, event)
+        stub.add_response("change_message_visibility", {}, {
+            "QueueUrl": registration.queue_url,
+            "ReceiptHandle": "opaque-receipt-handle",
+            "VisibilityTimeout": expected_delay,
+        })
+        assert consumer.poll_once(owner_id="worker") == pending
+        stub.assert_no_pending_responses()
+
+
+def test_worker_rejects_a_delay_beyond_the_registered_visibility(registration, client, now):
+    handler = SimpleNamespace(allowed_tenants=registration.allowed_tenants)
+    with pytest.raises(ContractError, match="worker deferral"):
+        SQSPhaseWorker(transport(registration, client, now), handler, defer_seconds=registration.visibility_seconds + 1)
 
 
 @pytest.mark.parametrize(

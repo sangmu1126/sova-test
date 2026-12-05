@@ -21,7 +21,7 @@ pytestmark = pytest.mark.postgres
 
 class Transport:
     def __init__(self, event, tenant):
-        self.registration = SimpleNamespace(allowed_tenants=(tenant,))
+        self.registration = SimpleNamespace(allowed_tenants=(tenant,), visibility_seconds=240)
         self.delivery = SimpleNamespace(event=event)
         self.acked = []
         self.deferred = []
@@ -32,7 +32,8 @@ class Transport:
     def acknowledge(self, delivery):
         self.acked.append(delivery)
 
-    def defer(self, delivery):
+    def defer(self, delivery, *, seconds):
+        assert seconds == 30
         self.deferred.append(delivery)
 
 

@@ -12,6 +12,7 @@ from sova.domain.plans import PlanPurpose
 class PhysicalRecoveryDelivery:
     def __init__(self, worker):
         self.worker = worker
+        self.allowed_tenants = (worker.operations.tenant_id,)
 
     def handle(self, event, *, owner_id):
         identifier(owner_id, "owner_id")
