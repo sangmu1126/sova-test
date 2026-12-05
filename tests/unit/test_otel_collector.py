@@ -131,6 +131,19 @@ def test_projection_transport_denial_precedes_any_parsing(producer, now):
     with pytest.raises(PermissionError):
         project_otlp(b"invalid", (producer,), authenticate_collector=deny, now=now)
 
+    msg = frame(producer, now)
+    with pytest.raises(ContractError, match="boundary"):
+        project_otlp(msg.SerializeToString(), (producer,), authenticate_collector=lambda: False, now=now)
+
+
+@pytest.mark.parametrize("field", ["events", "links"])
+def test_collector_projection_does_not_accept_spans_with_filtered_shape(producer, now, field):
+    msg = frame(producer, now)
+    span = msg.resource_spans[0].scope_spans[0].spans[0]
+    getattr(span, field).add()
+    with pytest.raises(ContractError, match="events or links"):
+        project_otlp(msg.SerializeToString(), (producer,), authenticate_collector=lambda: True, now=now)
+
 
 def test_client_or_internal_span_cannot_inflate_server_request_counts(producer, now):
     for kind in (0, 1, 3, 4, 5):

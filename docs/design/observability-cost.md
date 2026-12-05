@@ -47,6 +47,8 @@ trace는 샘플링되고 일부 요청은 계측되지 않을 수 있다. 관측
 
 projection은 인증된 Collector 전송만 수용한다. raw OTLP는 디스크에 저장하지 않는다. 수집 손실이 미확인일 때 0으로 가정하지 않으며 sampled window는 전체 트래픽·청구·불변 감사가 아니다. 등록 만료는 수신 projection에서도 검사한다. 공급자가 허용 필드에 숨긴 데이터를 포함한 범용 DLP나 metrics/logs/trace 저장 backend·HA까지 자격을 부여한 것은 아니다.
 
+2026-12-05 회귀 시험에서는 Collector 인증의 명시적 거부를 수신 경계에서도 차단하고, 필터링되지 않은 span 이벤트나 링크가 남아 있으면 배치를 거부하도록 했다. 고정 arm64 Collector에서 TLS·발행자 인증·두 환경의 HTTP 추적과 함께 단위·통합 시험 12개가 통과했다.
+
 비용은 같은 app·통화·기간·workload/SLO의 6개 운영비와 3개 이전비(migration/overlap/egress)를 각각 명시해야 한다. 이전비도 scope·입력·관측 시각·만료에 결합한다. authorized quote provider와 출처 인증 경계를 추가했다. 추정 절감액은 비용 한도나 이전 승인으로 쓰지 않는다.
 
 ### 실제 공개 단가 수집의 첫 범위

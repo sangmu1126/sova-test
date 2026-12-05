@@ -5,6 +5,8 @@ resource labels alone never authenticate a producer. Unknown fields, schema URLs
 events, links, names and raw attributes are not retained in the projection.
 """
 
+from sova_security.contracts.authority import require_accept
+
 from sova.domain.contracts import ContractError, utc
 from sova.domain.telemetry import normalize_http_span
 from sova.adapters.otel_collector import TelemetryProducer
@@ -26,7 +28,7 @@ def _attributes(items):
 
 
 def project_otlp(raw, producers, *, authenticate_collector, now):
-    authenticate_collector()
+    require_accept(authenticate_collector)
     if (
         type(raw) is not bytes
         or not 0 < len(raw) <= 1048576
@@ -71,6 +73,8 @@ def project_otlp(raw, producers, *, authenticate_collector, now):
             for span in group.spans:
                 if span.kind != 2:
                     raise ContractError("Only registered HTTP server spans qualify")
+                if span.events or span.links:
+                    raise ContractError("Unprojected span events or links rejected")
                 attrs = _attributes(span.attributes)
                 projected = normalize_http_span(
                     {
