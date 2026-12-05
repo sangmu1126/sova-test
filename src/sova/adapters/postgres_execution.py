@@ -47,6 +47,14 @@ class PostgresExecutionOwnership:
             )
         )
 
+    def expire_restored_lease_locked(self, conn, app):
+        """Expire the restored owner while retaining unresolved effect history."""
+        conn.execute(
+            """UPDATE sova_control.app_execution SET valid_until=LEAST(valid_until,clock_timestamp())
+            WHERE tenant_id=%s AND application_id=%s AND token IS NOT NULL""",
+            (self.tenant_id, app),
+        )
+
     def require_current(self, conn, lease, *, lock=True):
         if lease.tenant_id != self.tenant_id:
             raise ContractError("Execution tenant mismatch")

@@ -10,6 +10,8 @@ from contextlib import contextmanager
 
 from psycopg.types.json import Jsonb
 
+from sova.adapters.postgres_execution import PostgresExecutionOwnership
+from sova.adapters.postgres_plans import PostgresLifecycleRepository
 from sova.domain.contracts import ContractError, canonical_json, digest, identifier
 from sova.adapters.postgres_handoff_claims import require_no_security_hold
 from sova.domain.handoff_authority import (
@@ -241,7 +243,10 @@ class PostgresHandoffAuthority:
         unfinished step is held until a fresh observation reconciles it.
         """
         identifier(actor_id, "actor_id")
+        ownership = PostgresExecutionOwnership(PostgresLifecycleRepository(self.connect, tenant_id=self.tenant_id))
         with self.transaction() as conn:
+            # Acquire app execution before unit authority, as effect dispatch does.
+            ownership.lock_app(conn, application_id)
             self._lock_unit(conn, application_id, unit_digest, exclusive=True)
             witnessed = self.witness.latest(application_id, unit_digest)
             if witnessed is None:
@@ -249,6 +254,7 @@ class PostgresHandoffAuthority:
             witnessed = record_from_document(witnessed)
             stored = self._stored(conn, application_id, unit_digest, lock=True)
             recovered = recover_incarnation(stored, witnessed, revision)
+            ownership.expire_restored_lease_locked(conn, application_id)
             values = (recovered.plan_digest, recovered.compiled_digest, recovered.revision,
                       str(recovered.state), Jsonb(recovered.document))
             if stored is None:

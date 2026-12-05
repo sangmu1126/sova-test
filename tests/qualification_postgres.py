@@ -300,6 +300,7 @@ def main():
                  "tests/integration/test_postgres_handoff_audit_retention.py"]
         measured_sources.extend([*(root / t for t in tests), root / "tests/handoff_support.py",
                                  root / "src/sova/adapters/postgres_handoff_authority.py",
+                                 root / "src/sova/adapters/postgres_execution.py",
                                  root / "src/sova/adapters/file_authority_witness.py",
                                  root / "tests/qualification_diagnostics.py"])
     if args.suite == "bootstrap":
@@ -567,6 +568,7 @@ def main():
                     if not all(restored.get(key) is True for key in (
                             "restored_separate_cluster", "restored_plan_and_approval", "stale_original_denied",
                             "previously_issued_effect_denied",
+                            "restored_execution_lease_expired",
                             "restored_commands_denied_before_evidence", "reconciled_with_fresh_signed_evidence",
                     )):
                         raise RuntimeError("Control restore completed without all recovery observations")
