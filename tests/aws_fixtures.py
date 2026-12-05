@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import shutil
+import ssl
 import subprocess
 import time
 import urllib.error
@@ -388,23 +389,60 @@ def _lambda_zip(token):
     return buffer.getvalue()
 
 
-def http_marker(url, tokens):
+def http_marker(url, tokens, *, tls=None):
     """Which side answered one request (by the token it serves), or None."""
     try:
-        with urllib.request.urlopen(url, timeout=10) as response:
+        with urllib.request.urlopen(url, timeout=10, context=tls) as response:
             body = response.read(4096).decode(errors="replace").strip()
     except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
         return None
     return next((side for side, token in tokens.items() if token == body), None)
 
 
+def _private_alb_certificate(hostname):
+    from datetime import UTC, datetime, timedelta
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    now = datetime.now(UTC)
+    issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Sova disposable edge CA")])
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, hostname.split(".", 1)[0])])
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    server_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+    def builder(subject, key):
+        return (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer).public_key(key.public_key())
+                .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(minutes=2))
+                .not_valid_after(now + timedelta(hours=2)))
+
+    ca = (builder(issuer, ca_key).add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+          .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
+          .add_extension(x509.KeyUsage(True, False, False, False, False, True, True, False, False), critical=True)
+          .sign(ca_key, hashes.SHA256())).public_bytes(serialization.Encoding.PEM)
+    server = (builder(subject, server_key)
+              .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+              .add_extension(x509.SubjectAlternativeName([x509.DNSName(hostname)]), critical=False)
+              .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+              .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False)
+              .add_extension(x509.KeyUsage(True, False, True, False, False, False, False, False, False), critical=True)
+              .sign(ca_key, hashes.SHA256())).public_bytes(serialization.Encoding.PEM)
+    key = server_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                   serialization.NoEncryption())
+    return server, key, ca
+
+
 @pytest.fixture
-def alb_pair(aws):
+def alb_pair(aws, request):
     """An internet-facing ALB, reachable from this machine only, with a
     listener forwarding to the source side; each side is a Lambda function
     behind its own target group, answering with a run-unique token."""
     session, run, suffix = aws["session"], aws["run"], uuid4().hex[:6]
-    ec2, elb, lam, iam = (session.client(n) for n in ("ec2", "elbv2", "lambda", "iam"))
+    ec2, elb, lam, iam, acm = (session.client(n) for n in ("ec2", "elbv2", "lambda", "iam", "acm"))
+    use_tls = getattr(request, "param", False)
+    protocol, port = ("HTTPS", 443) if use_tls else ("HTTP", 80)
     vpc = ec2.describe_vpcs(Filters=[{"Name": "isDefault", "Values": ["true"]}])["Vpcs"][0]
     subnets = [s["SubnetId"] for s in ec2.describe_subnets(Filters=[
         {"Name": "vpc-id", "Values": [vpc["VpcId"]]},
@@ -418,8 +456,8 @@ def alb_pair(aws):
             Description="sova test load balancer, this machine only",
             TagSpecifications=[{"ResourceType": "security-group", "Tags": aws["tags"]}])["GroupId"]
         created["sg"] = group
-        ec2.authorize_security_group_ingress(GroupId=group, IpProtocol="tcp", FromPort=80,
-                                             ToPort=80, CidrIp=me.strip() + "/32")
+        ec2.authorize_security_group_ingress(GroupId=group, IpProtocol="tcp", FromPort=port,
+                                             ToPort=port, CidrIp=me.strip() + "/32")
         role = f"sova-test-lambda-{run}"
         role_arn = iam.create_role(RoleName=role, Tags=aws["tags"], AssumeRolePolicyDocument=
                                    json.dumps({"Version": "2012-10-17", "Statement": [{
@@ -459,19 +497,28 @@ def alb_pair(aws):
             "LoadBalancers"][0]
         created["alb"] = balancer["LoadBalancerArn"]
         elb.get_waiter("load_balancer_available").wait(LoadBalancerArns=[created["alb"]])
+        tls, listener_security = None, {}
+        if use_tls:
+            leaf, key, ca = _private_alb_certificate(balancer["DNSName"])
+            certificate = acm.import_certificate(Certificate=leaf, PrivateKey=key, CertificateChain=ca,
+                                                 Tags=aws["tags"])["CertificateArn"]
+            created["certificate"] = certificate
+            tls = ssl.create_default_context(cadata=ca.decode("ascii"))
+            listener_security = {"Certificates": [{"CertificateArn": certificate}],
+                                 "SslPolicy": "ELBSecurityPolicy-TLS13-1-2-2021-06"}
         listener = elb.create_listener(
-            LoadBalancerArn=created["alb"], Protocol="HTTP", Port=80, DefaultActions=[
+            LoadBalancerArn=created["alb"], Protocol=protocol, Port=port, **listener_security, DefaultActions=[
                 {"Type": "forward", "TargetGroupArn": arns["src"]}])["Listeners"][0]["ListenerArn"]
-        url = f"http://{balancer['DNSName']}/"
+        url = f"{protocol.lower()}://{balancer['DNSName']}/"
         deadline = time.monotonic() + 300
-        while http_marker(url, tokens) != "src":  # the name and the listener come up
+        while http_marker(url, tokens, tls=tls) != "src":  # the name and the listener come up
             assert time.monotonic() < deadline, "the load balancer did not start serving"
             time.sleep(5)
         def suspend_source():
             lam.remove_permission(FunctionName=functions["src"], StatementId="alb")
 
         yield {"elb": elb, "listener": listener, "groups": arns, "url": url, "tokens": tokens,
-               "suspend_source": suspend_source}
+               "suspend_source": suspend_source, "tls": tls}
     finally:
         if created.get("alb"):
             elb.delete_load_balancer(LoadBalancerArn=created["alb"])
@@ -487,6 +534,8 @@ def alb_pair(aws):
             lam.delete_function(FunctionName=name)
         if created.get("role"):
             iam.delete_role(RoleName=created["role"])
+        if created.get("certificate"):
+            acm.delete_certificate(CertificateArn=created["certificate"])
         if created.get("sg"):
             for _ in range(18):
                 try:

@@ -11,8 +11,9 @@ load balancer from this machine, the only address either admits.
 from datetime import UTC, datetime, timedelta
 from functools import partial
 import json
+import ssl
 import time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
 from aws_fixtures import http_marker
@@ -42,7 +43,7 @@ def adapter_with(route):
 
 def observer(pair):
     tokens = {SIDES[0]: pair["tokens"]["src"], SIDES[1]: pair["tokens"]["tgt"]}
-    return partial(http_marker, pair["url"], tokens)
+    return partial(http_marker, pair["url"], tokens, tls=pair.get("tls"))
 
 
 def switch_and_check(route):
@@ -79,6 +80,7 @@ def test_an_alb_listener_switches_real_traffic_to_the_target(alb_pair):
 
 
 @pytest.mark.aws_live
+@pytest.mark.parametrize("alb_pair", [True], indirect=True)
 def test_public_alb_recovers_from_an_unavailable_backend_at_the_same_address(alb_pair):
     pair = alb_pair
     route = AlbListenerRoute(pair["elb"], listener_arn=pair["listener"],
@@ -87,12 +89,15 @@ def test_public_alb_recovers_from_an_unavailable_backend_at_the_same_address(alb
     adapter = adapter_with(route)
     cmd = command(adapter)
     assert route.get() == SIDES[0]
+    with pytest.raises(URLError) as untrusted:
+        urlopen(pair["url"], timeout=5, context=ssl.create_default_context())
+    assert isinstance(untrusted.value.reason, ssl.SSLCertVerificationError)
 
     started = time.monotonic()
     pair["suspend_source"]()
     while True:
         try:
-            with urlopen(pair["url"], timeout=5) as response:
+            with urlopen(pair["url"], timeout=5, context=pair["tls"]) as response:
                 assert response.status == 200
         except HTTPError as error:
             assert 500 <= error.code < 600
@@ -112,6 +117,7 @@ def test_public_alb_recovers_from_an_unavailable_backend_at_the_same_address(alb
         time.sleep(.4)
     assert adapter.readback(cmd, datetime.now(UTC)).status == EffectStatus.APPLIED
     print(json.dumps({"public_failure_http_status": failure_status, "failure_observed_seconds": round(failed_after, 3),
+                      "verified_tls_hostname": pair["tls"].check_hostname,
                       "recovered_same_public_address_seconds": round(time.monotonic() - started, 3)}), flush=True)
 
 
