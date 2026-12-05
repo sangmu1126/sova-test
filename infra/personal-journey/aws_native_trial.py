@@ -39,7 +39,8 @@ def _interrupted(signum, _frame):
 
 
 @contextmanager
-def aws_order_source(directory, *, run, tenant, token, allow_temporary_role=False):
+def aws_order_source(directory, *, run, tenant, token, allow_temporary_role=False,
+                     replication_trial=False):
     if tenant != TENANT:
         raise ValueError("Personal AWS fixture requires its own registered tenant")
     directory = Path(directory).absolute()
@@ -57,6 +58,7 @@ def aws_order_source(directory, *, run, tenant, token, allow_temporary_role=Fals
     if any(peer.inventory().values()):
         raise RuntimeError("Fresh AWS trial inventory must be empty")
     config = TrialConfig(directory, peer.run_id, scope=SCOPE)
+    config.replication_trial = replication_trial
     config.name, config.application, config.token = run, "orders", token
     config.app = TRIAL_ROLE
     config.roles = {TRIAL_ROLE: config.roles[next(iter(config.roles))]}

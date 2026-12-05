@@ -220,6 +220,7 @@ def certificates(directory, scope):
 class TrialConfig:
     def __init__(self, directory, run_id, *, scope="gcp-rke2"):
         self.run_id, self.directory = run_id, directory
+        self.replication_trial = False
         self.name = f"sova-rke2-{run_id}" if scope == "gcp-rke2" else f"sova-{scope}-{run_id}"
         self.application = f"gcp-orders-{run_id}" if scope == "gcp-rke2" else f"{scope}-orders-{run_id}"
         self.token = secrets.token_urlsafe(40)
@@ -301,15 +302,21 @@ WantedBy=multi-user.target
         put("/run/sova/" + name, contents, "sova-app", "0640")
     put("/etc/sova-pg/server.pem", cert, "postgres", "0640")
     put("/etc/sova-pg/server-key.pem", private_key, "postgres", "0640")
-    put("/etc/postgresql/17/main/pg_hba.conf", HBA, "postgres", "0640")
-    put("/etc/postgresql/17/main/conf.d/sova.conf", b"""listen_addresses = '127.0.0.1'
+    hba = HBA
+    if config.replication_trial:
+        hba += b"hostssl replication sova_trial_replica 127.0.0.1/32 scram-sha-256\n"
+    put("/etc/postgresql/17/main/pg_hba.conf", hba, "postgres", "0640")
+    postgres_config = b"""listen_addresses = '127.0.0.1'
 ssl = on
 ssl_cert_file = '/etc/sova-pg/server.pem'
 ssl_key_file = '/etc/sova-pg/server-key.pem'
 password_encryption = 'scram-sha-256'
 max_prepared_transactions = 0
 log_min_error_statement = panic
-""")
+"""
+    if config.replication_trial:
+        postgres_config += b"wal_keep_size = '64MB'\n"
+    put("/etc/postgresql/17/main/conf.d/sova.conf", postgres_config)
     put("/etc/systemd/system/sova-trial-app.service", service)
     script.extend(("systemctl restart postgresql@17-main", "runuser -u postgres -- psql -Xq -v ON_ERROR_STOP=1 <<'SOVA_SQL'",
                    f"ALTER ROLE postgres PASSWORD '{config.admin[side]}';", "SOVA_SQL",
