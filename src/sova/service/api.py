@@ -23,7 +23,7 @@ from fastapi.responses import JSONResponse
 
 from sova.adapters.postgres_registrations import RegistrationConflict
 from sova.adapters.registration import registry_codec as codecs
-from sova.domain.contracts import ContractError
+from sova.domain.contracts import ContractError, ResourceScope
 from sova.ports.plans import RecordNotFound, RepositoryConflict
 from sova.service.auth import AuthenticationUnavailable, Unauthenticated
 from sova.service.control_plane import Forbidden, NotFound, PlanRequest
@@ -33,7 +33,7 @@ log = logging.getLogger("sova.api")
 MAX_BODY = 1_048_576
 
 
-def create_app(plane, authenticate, *, ready=lambda: True, operational_reads=None):
+def create_app(plane, authenticate, *, ready=lambda: True, operational_reads=None, ai_text=None):
     app = FastAPI(title="Sova control plane", version="1", docs_url=None, redoc_url=None)
     app.add_middleware(RequestBodyBoundary,limit=MAX_BODY)
 
@@ -125,6 +125,19 @@ def create_app(plane, authenticate, *, ready=lambda: True, operational_reads=Non
     @app.get("/v1/tenants/{tenant}/applications/{application}/operational-observations")
     def operational_observations(application: str, who=Depends(principal)):
         return plane.operational_observations(who, application, operational_reads)
+
+    @app.get("/v1/tenants/{tenant}/applications/{application}/environments/{environment}/ai/{endpoint}")
+    def ai_route(application: str, environment: str, endpoint: str, who=Depends(principal)):
+        if ai_text is None:
+            raise NotFound("No approved AI text routes are configured")
+        return ai_text.describe(who, ResourceScope(who.tenant_id, application, environment, endpoint))
+
+    @app.post("/v1/tenants/{tenant}/applications/{application}/environments/{environment}/ai/{endpoint}")
+    def ai_complete(application: str, environment: str, endpoint: str, body: dict = Body(...),
+                    who=Depends(principal)):
+        if ai_text is None:
+            raise NotFound("No approved AI text routes are configured")
+        return ai_text.complete(who, ResourceScope(who.tenant_id, application, environment, endpoint), body)
 
     @app.get("/v1/tenants/{tenant}/applications/{application}/change-history")
     def change_history(application: str, after: str="", who=Depends(principal)):

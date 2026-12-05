@@ -62,6 +62,10 @@ class Role(StrEnum):
     TRUST_REQUESTER = "trust_requester"
     TRUST_APPROVER = "trust_approver"
     PROTECTION_PUBLISHER = "protection_publisher"
+    AI_INVOKER = "ai_invoker"
+
+
+WORKSPACE_ROLES = frozenset(Role) - {Role.AI_INVOKER}
 
 
 class Forbidden(ContractError):
@@ -217,7 +221,7 @@ class ControlPlane:
                 "roles":sorted(str(role) for role in principal.roles)}
 
     def registry_catalog(self, principal, kind, after=""):
-        tenant = self._require(principal, *Role)
+        tenant = self._require(principal, *WORKSPACE_ROLES)
         return workspace.registrations(self.connect,tenant,kind,after)
 
     def operational_observations(self, principal, application_id, reader):
@@ -241,11 +245,11 @@ class ControlPlane:
         return read(self.connect, tenant, application_id, after)
 
     def plan_catalog(self, principal, application_id, after=""):
-        tenant = self._require(principal, *Role)
+        tenant = self._require(principal, *WORKSPACE_ROLES)
         return workspace.plans(self._lifecycle(tenant),application_id,after)
 
     def plan_detail(self, principal, application_id, plan_id):
-        tenant = self._require(principal, *Role)
+        tenant = self._require(principal, *WORKSPACE_ROLES)
         return workspace.plan_detail(self.connect,self._lifecycle(tenant),application_id,plan_id)
 
     def register(self, principal, kind, subject_id, document, *, expected_revision):
@@ -255,7 +259,7 @@ class ControlPlane:
             registered_by=principal.subject)
 
     def registration(self, principal, kind, subject_id):
-        tenant = self._require(principal, *Role)
+        tenant = self._require(principal, *WORKSPACE_ROLES)
         return self._registrations(tenant).current(kind, subject_id)
 
     def publish_protection_policy(self, principal, application, document, *, expected_revision):
@@ -501,14 +505,14 @@ class ControlPlane:
 
     # -- observation and abort ----------------------------------------------------------
     def status(self, principal, application_id, unit_digest):
-        tenant = self._require(principal, *Role)
+        tenant = self._require(principal, *WORKSPACE_ROLES)
         _, store = self._coordinator(tenant, application_id)
         return read_status(store, self._lifecycle(tenant), application_id, unit_digest)
 
     def evidence(self, principal, application_id):
         """The latest signed result of each obligation the worker measured, with
         the digest of the observation it judged and whether that is kept."""
-        tenant = self._require(principal, *Role)
+        tenant = self._require(principal, *WORKSPACE_ROLES)
         identifier(application_id, "application_id")
         with self._lifecycle(tenant).transaction() as conn:
             rows = conn.execute(
@@ -531,7 +535,7 @@ class ControlPlane:
 
     def observation(self, principal, application_id, digest):
         """What a probe observed, by the digest its signed evidence names."""
-        tenant = self._require(principal, *Role)
+        tenant = self._require(principal, *WORKSPACE_ROLES)
         found = PostgresEvidenceObservations(self.connect, tenant_id=tenant).get(
             application_id, digest)
         if found is None:

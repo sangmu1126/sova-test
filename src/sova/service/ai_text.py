@@ -1,0 +1,155 @@
+"""Hosted fixed-purpose inference through the existing residency gate."""
+
+from dataclasses import dataclass
+from datetime import datetime
+import hashlib
+from pathlib import Path
+
+from sova.adapters.ai_text_routes import BedrockTextRoute, VLLMTextRoute, bedrock_client
+from sova.adapters.kubernetes.https import private_text
+from sova.application.ai_gateway import AIGateway
+from sova.domain.ai_residency import AIEndpointFacts, AIResidencyPolicy, DataClass, DataPhase, LocationRule
+from sova.domain.contracts import ContractError, ResourceScope, canonical_json, digest, identifier, utc
+from sova.domain.json_documents import json_document
+from sova.service.control_plane import Forbidden, NotFound, Role
+
+
+def _exact(value, fields):
+    if type(value) is not dict or set(value) != set(fields.split()):
+        raise ContractError("AI route fields do not match the schema")
+
+
+def _rules(value):
+    if type(value) is not dict or set(value) != {str(phase) for phase in DataPhase}:
+        raise ContractError("Every AI data phase needs location facts")
+    if any(type(locations) is not list for locations in value.values()):
+        raise ContractError("Explicit AI locations must be lists")
+    return tuple(LocationRule(phase, tuple(value[str(phase)])) for phase in DataPhase)
+
+
+def _instant(value):
+    return utc(datetime.fromisoformat(value))
+
+
+@dataclass(frozen=True, slots=True)
+class Binding:
+    subjects: frozenset[str]
+    purpose: str
+    policy: AIResidencyPolicy
+    endpoint: AIEndpointFacts
+    transport: BedrockTextRoute | VLLMTextRoute
+
+
+def _binding(raw):
+    _exact(raw, "tenant_id application_id environment_id endpoint_id provider subjects purpose policy facts transport")
+    _exact(raw["policy"], "id revision rules issued_at valid_until max_input_bytes")
+    _exact(raw["facts"], "rules observed_at valid_until evidence_sha256 deployment_sha256")
+    facts, policy, route = (raw[key] for key in ("facts", "policy", "transport"))
+    digest(facts["evidence_sha256"])
+    digest(facts["deployment_sha256"])
+    provider = raw["provider"]
+    if provider == "bedrock":
+        _exact(route, "model_arn profile_models max_tokens")
+        if type(route["profile_models"]) is not list:
+            raise ContractError("Expected registered Bedrock model list")
+        transport = BedrockTextRoute(route["model_arn"], tuple(route["profile_models"]), route["max_tokens"])
+    elif provider == "vllm":
+        _exact(route, "origin model ca_file ca_sha256 token_file max_tokens")
+        if any(not Path(route[key]).is_absolute() for key in ("ca_file", "token_file")):
+            raise ContractError("Use absolute credential references for vLLM")
+        transport = VLLMTextRoute(**route)
+    else:
+        raise ContractError("Unsupported AI provider adapter")
+    if type(raw["subjects"]) is not list or not 1 <= len(raw["subjects"]) <= 64:
+        raise ContractError("Explicit bounded AI caller subjects required")
+    subjects = frozenset(identifier(subject) for subject in raw["subjects"])
+    endpoint_id, purpose = identifier(raw["endpoint_id"]), identifier(raw["purpose"])
+    scope = ResourceScope(raw["tenant_id"], raw["application_id"], raw["environment_id"], endpoint_id)
+    deployment = hashlib.sha256(canonical_json(raw, limit=65536).encode()).hexdigest()
+    return Binding(
+        subjects, purpose,
+        AIResidencyPolicy(scope, policy["id"], policy["revision"], DataClass.RESTRICTED,
+                          (purpose,), (endpoint_id,), _rules(policy["rules"]),
+                          _instant(policy["issued_at"]), _instant(policy["valid_until"]),
+                          policy["max_input_bytes"]),
+        AIEndpointFacts(scope, endpoint_id, deployment, provider, ("chat",), _rules(facts["rules"]),
+                        _instant(facts["observed_at"]), _instant(facts["valid_until"])),
+        transport,
+    )
+
+
+class HostedTextAI:
+    def __init__(self, path, *, reserve, clock, client_factory=bedrock_client):
+        if not Path(path).is_absolute():
+            raise ContractError("Private AI configuration needs an absolute path")
+        self.path, self.reserve, self.clock, self.client_factory = path, reserve, clock, client_factory
+
+    def _binding(self, principal, scope):
+        if (Role.AI_INVOKER not in principal.roles or principal.tenant_id != scope.tenant_id):
+            raise Forbidden("AI inference requires the registered caller identity")
+        try:
+            doc = json_document(private_text(self.path), 65536)
+            _exact(doc, "daily_dispatch_limit routes")
+            limit, routes = doc["daily_dispatch_limit"], doc["routes"]
+            if (type(limit) is not int or not 1 <= limit <= 10000
+                    or type(routes) is not list or not 1 <= len(routes) <= 32):
+                raise ContractError("Bounded AI routes and daily dispatch limit required")
+            bindings = tuple(_binding(route) for route in routes)
+            if len({item.endpoint.scope for item in bindings}) != len(bindings):
+                raise ContractError("Duplicate AI route registration")
+        except (ValueError, TypeError, OverflowError, OSError):
+            raise ContractError("AI route configuration invalid or unavailable") from None
+        binding = next((item for item in bindings if item.endpoint.scope == scope), None)
+        if binding is None or principal.subject not in binding.subjects:
+            raise NotFound("AI route not available to this application and caller")
+        return binding, limit
+
+    def describe(self, principal, scope):
+        binding, _ = self._binding(principal, scope)
+        return {"endpoint_id": binding.endpoint.endpoint_id, "policy_digest": binding.policy.fingerprint,
+                "deployment_revision": binding.endpoint.deployment_revision, "purpose": binding.purpose,
+                "valid_until": min(binding.policy.valid_until, binding.endpoint.valid_until).isoformat()}
+
+    def complete(self, principal, scope, body):
+        _exact(body, "request_id deployment_revision policy_digest text")
+        binding, limit = self._binding(principal, scope)
+        for key in ("deployment_revision", "policy_digest"):
+            digest(body[key])
+
+        def read_current():
+            if self._binding(principal, scope) != (binding, limit):
+                raise ContractError("Approved AI route changed during request")
+
+        def authorize(actor, supplied_scope, action):
+            if (actor, supplied_scope, action) != (principal, scope, "ai:invoke"):
+                raise Forbidden("AI caller or scope changed")
+            read_current()
+
+        def invoke(endpoint, payload, *, request_id):
+            self.reserve(scope, request_id=request_id, endpoint=endpoint, policy=binding.policy,
+                         daily_limit=limit)
+
+            def authorize_dispatch():
+                read_current()
+                current = utc(self.clock())
+                if not binding.policy.issued_at <= current < binding.policy.valid_until:
+                    raise ContractError("AI policy expired before send")
+                return current
+
+            if isinstance(binding.transport, BedrockTextRoute):
+                return binding.transport.invoke(endpoint, payload, client_factory=self.client_factory,
+                                                clock=authorize_dispatch)
+            return binding.transport.invoke(endpoint, payload, clock=authorize_dispatch)
+
+        gateway = AIGateway(
+            policy_provider=lambda *_: binding.policy, endpoint_provider=lambda *_: binding.endpoint,
+            classify=lambda *_: DataClass.RESTRICTED, authorize=authorize,
+            authenticate_policy=lambda policy: policy == binding.policy,
+            authenticate_endpoint=lambda endpoint: endpoint == binding.endpoint,
+            invoke=invoke, clock=self.clock,
+        )
+        return gateway.complete(
+            principal, scope=scope, request_id=body["request_id"], endpoint_id=scope.resource_id,
+            expected_deployment=body["deployment_revision"], expected_policy_digest=body["policy_digest"],
+            purpose=binding.purpose, capability="chat", payload=body["text"],
+        )

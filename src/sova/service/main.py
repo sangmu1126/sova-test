@@ -122,8 +122,15 @@ def serve_api(env=os.environ, *, host="0.0.0.0", port=8080):
     from sova.service.operational_reads import OperationalReadModels
     read_models = (OperationalReadModels.from_file(env["SOVA_OPERATIONAL_READ_MODELS_FILE"])
                    if env.get("SOVA_OPERATIONAL_READ_MODELS_FILE") else None)
+    ai_text = None
+    if env.get("SOVA_APPROVED_AI_SETTINGS_FILE"):
+        from sova.adapters.postgres_ai_dispatch import PostgresAIDispatch
+        from sova.service.ai_text import HostedTextAI
+
+        ai_text = HostedTextAI(env["SOVA_APPROVED_AI_SETTINGS_FILE"],
+                              reserve=PostgresAIDispatch(connect).reserve, clock=_clock)
     app = create_app(plane, authenticate, ready=lambda: schema_ready(connect),
-                     operational_reads=read_models)
+                     operational_reads=read_models, ai_text=ai_text)
     if env.get("SOVA_CONSOLE_ROOT"):
         from sova.service.web import mount_workspace
         from sova.service.config import _required

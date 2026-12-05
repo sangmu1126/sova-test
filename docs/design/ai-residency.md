@@ -1,6 +1,6 @@
 # AI 리소스 관리와 데이터 레지던시
 
-상태: 위치 admission 계약과 호출 경계를 구현했다. 실제 공급자 통합·품질·위치 검증은 남아 있다.
+상태: 위치 admission 정책과 Bedrock·vLLM 텍스트 호출 경로를 구현했다. 운영 모델의 품질과 공급자의 전체 데이터 경계는 별도 인수가 필요하다.
 
 ## 책임과 첫 범위
 
@@ -41,4 +41,25 @@ provider/model/deployment/API·기능·처리 가능 위치 집합·보존·quot
 
 정확한 app/environment와 다섯 데이터 단계의 위치 규칙·목적·기능·입력 한도를 비교하는 domain model과 `AIGateway` 호출 경계를 추가했다. 서버 분류·정책/endpoint 인증 callback·요청 endpoint ID·배포 revision에 결합하고 dispatch 직전 권한·만료·변경을 재검사한다. 네트워크 결과가 불명확하면 다른 공급자에 재전송하지 않는다.
 
-현재는 신뢰된 provider port를 주입하는 계약·거부 시험이다. 실제 공급자 위치의 증명, DLP, 호스팅 gateway, 요청별 사용량 예약·요금 상한, provider 응답의 품질 시험까지 구현한 것으로 표현하지 않는다. 상담앱의 미연결 summary는 503이며 가짜 요약을 반환하지 않는다.
+당시에는 신뢰된 provider port를 주입하는 계약·거부 시험을 사용했다. 상담앱의 미연결 summary는 503을 반환한다.
+
+## 2026-12-05 호스팅 API
+
+`SOVA_APPROVED_AI_SETTINGS_FILE`에는 서비스 실행 계정이 소유한 `0600` 일반 파일의 절대 경로를 넣는다. Kubernetes Secret의 심볼릭 링크를 직접 읽지 않으므로 실행 계정에 별도 일반 파일을 제공한다. 이 서비스는 업무 데이터를 `restricted`로 판정한다. 실행 경로와 자격 증명은 배포 운영자가 등록한다.
+
+| 설정 키 | 입력 |
+| --- | --- |
+| 최상위 | `daily_dispatch_limit`, `routes` |
+| 경로 | `tenant_id`, `application_id`, `environment_id`, `endpoint_id`, `provider`, `subjects`, `purpose`, `policy`, `facts`, `transport` |
+| 정책 | `id`, `revision`, `rules`, `issued_at`, `valid_until`, `max_input_bytes` |
+| 배포와 관측 | `rules`, `observed_at`, `valid_until`, `evidence_sha256`, `deployment_sha256` |
+| Bedrock 전송 | `model_arn`, `profile_models`, `max_tokens`. 단일 리전 모델이면 `profile_models`는 빈 목록, 추론 프로필이면 승인한 foundation-model ARN 목록을 기록한다. |
+| vLLM 전송 | `origin`, `model`, `ca_file`, `ca_sha256`, `token_file`, `max_tokens`. 인증서와 토큰은 별도 소유자 전용 파일에 저장한다. |
+
+`rules`에는 `processing`, `storage`, `logging`, `replication`, `support_access`마다 확인한 위치 식별자 목록을 넣는다. 조사하지 않은 단계는 인수 전까지 등록을 보류한다. `facts`의 해시는 운영자가 확인한 증빙과 배포를 참조한다. 공급자 증빙 문서의 내용 인증과 모델 가중치의 원격 검증은 별도 인수를 사용한다.
+
+등록한 `ai_invoker` 신원은 `GET /v1/tenants/{tenant}/applications/{app}/environments/{env}/ai/{endpoint}`에서 정책·배포 해시를 읽는다. 같은 주소에 `POST`로 `{request_id, deployment_revision, policy_digest, text}`를 보낸다. 이 호출 전용 역할에는 계획과 검증 근거의 읽기 권한이 없다. Bedrock 추론 프로필의 모델 목록이 바뀌면 전송을 멈춘다. 조직 IAM에도 같은 목적지 모델 ARN과 지역을 제한한다. [Bedrock Converse](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html) · [추론 프로필 조회](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_GetInferenceProfile.html) · [vLLM Chat Completions](https://docs.vllm.ai/en/stable/serving/openai_compatible_server/)
+
+PostgreSQL은 같은 앱의 요청 ID를 한 번만 예약한다. 재전송, 리다이렉트, 다른 공급자 자동 전환을 차단한다. 응답 유실 시 해당 ID의 실행 여부는 미확정으로 남는다. 예약 원장에는 원문·응답·토큰을 저장하지 않는다. 한도는 UTC 기준 호출 횟수이며 과금 한도는 별도 정책이 필요하다.
+
+로컬에서 실제 TLS와 PostgreSQL에 모델 프로토콜 시험 서버를 연결했다. 개인 AWS에서는 Bedrock 프로필이 `ACTIVE`이고 서울을 포함한 처리 후보 리전이 6개임을 읽기 전용으로 확인했다. 모델 품질과 고객 데이터의 전체 처리·저장 위치는 별도 검증한다.
