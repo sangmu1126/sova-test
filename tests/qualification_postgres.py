@@ -164,8 +164,10 @@ def main():
     parser.add_argument("--security-source", type=Path, required=True)
     parser.add_argument("--pool-source", type=Path, help="Private pinned psycopg_pool source for pool suite only")
     parser.add_argument("--artifacts", type=Path, required=True, help="New private output directory")
-    parser.add_argument("--suite", choices=("requests", "service", "runtime", "worker", "startup", "pods", "pod-http", "authority", "bootstrap", "clocks", "backpressure", "restore", "timing", "profile", "pool", "pool-lifecycle", "settlement", "journey", "history"), default="requests",
+    parser.add_argument("--suite", choices=("requests", "service", "runtime", "worker", "startup", "pods", "pod-http", "authority", "bootstrap", "clocks", "backpressure", "restore", "timing", "profile", "pool", "pool-lifecycle", "settlement", "physical-recovery", "journey", "history"), default="requests",
                         help="MQ-02, service, runtime API, or worker process/fault qualification checks")
+    parser.add_argument("--aws-recovery-artifacts", type=Path,
+                        help="Opt in to one disposable personal AWS host failure using a new private directory")
     parser.add_argument("--http-mode", choices=("cold_deferred", "prepared_deferred", "prepared_bounded", "ready_deferred", "ready_bounded", "ready_backpressure"))
     parser.add_argument("--browser-tools", type=Path)
     parser.add_argument("--browser-executable", type=Path)
@@ -190,6 +192,9 @@ def main():
         parser.error('Identity container is used only by the journey suite')
     if args.http_mode and args.suite != "pod-http":
         parser.error("HTTP comparison mode requires --suite pod-http")
+    if args.aws_recovery_artifacts and (args.suite != "physical-recovery" or args.aws_recovery_artifacts.exists()
+            or args.aws_recovery_artifacts.resolve() == args.artifacts.resolve()):
+        parser.error("AWS recovery requires the physical-recovery suite and a separate new private directory")
     if (args.suite in ('pool', 'pool-lifecycle')) != (args.pool_source is not None):
         parser.error('Only the pool suites require --pool-source')
     if args.pool_source and not (args.pool_source / 'psycopg_pool-3.3.3.dist-info/METADATA').is_file():
@@ -201,7 +206,7 @@ def main():
     root = Path(__file__).resolve().parents[1]
     args.artifacts.mkdir(parents=True, mode=0o700, exist_ok=False)
     run = {"requests": "mq02-", "service": "mq03-", "runtime": "mq03-runtime-",
-           "worker": "mq04-worker-", "startup": "worker-startup-", "pods": "worker-pods-", "pod-http": "worker-http-", "authority": "authority-read-", "bootstrap": "database-bootstrap-", "clocks": "clock-observation-", "backpressure": "lookup-backpressure-", "restore": "restore-snapshot-", "timing": "cutover-timing-", "profile": "worker-profile-", "pool": "control-pool-", "pool-lifecycle": "pool-lifecycle-", "settlement": "effect-settlement-", "journey": "workspace-journey-", "history": "change-history-"}[args.suite] + uuid4().hex
+           "worker": "mq04-worker-", "startup": "worker-startup-", "pods": "worker-pods-", "pod-http": "worker-http-", "authority": "authority-read-", "bootstrap": "database-bootstrap-", "clocks": "clock-observation-", "backpressure": "lookup-backpressure-", "restore": "restore-snapshot-", "timing": "cutover-timing-", "profile": "worker-profile-", "pool": "control-pool-", "pool-lifecycle": "pool-lifecycle-", "settlement": "effect-settlement-", "physical-recovery": "physical-recovery-", "journey": "workspace-journey-", "history": "change-history-"}[args.suite] + uuid4().hex
     container, network = "sova-" + run, "sova-network-" + run
     report = {"run_id": run, "image_id": args.image, "shared_environment_used": False,
               "qualification_issued": False, "network_created": False, "container_created": False,
@@ -368,6 +373,18 @@ def main():
             measured_sources.extend(sorted((root/'console/dist').rglob('*.*')))
             report['browser_driver_lock_sha256'] = hashlib.sha256((args.browser_tools/'package-lock.json').read_bytes()).hexdigest()
             report['browser_executable_sha256'] = hashlib.sha256(args.browser_executable.read_bytes()).hexdigest()
+    if args.suite == "physical-recovery":
+        tests = ["tests/integration/test_postgres_physical_recovery_worker.py", "tests/integration/test_postgres_execution.py",
+                 "tests/integration/test_lifecycle_plans.py", "tests/unit/test_postgres_physical_recovery.py"]
+        measured_sources.extend([*(root / test for test in tests), root / "tests/postgres_fixtures.py",
+                                 root / "src/sova/service/physical_recovery.py",
+                                 root / "src/sova/adapters/postgres_physical_recovery.py",
+                                 root / "src/sova/adapters/postgres_effects.py", root / "src/sova/application/plans.py"])
+        if args.aws_recovery_artifacts:
+            tests.append("tests/integration/test_postgres_cross_host_failover_live.py")
+            measured_sources.extend([root / tests[-1], root / "infra/personal-journey/aws_native_trial.py",
+                                     root / "infra/personal-journey/aws_direct_trial.py",
+                                     root / "infra/personal-journey/gcp_rke2_canary.py"])
     if args.suite == 'history':
         tests = ['tests/integration/test_workspace_change_history.py',
                  'tests/integration/test_workspace_change_history_browser.py',
@@ -474,6 +491,9 @@ def main():
                        SOVA_TEST_QUALIFICATION_ARTIFACTS=str(args.artifacts.resolve()))
             if args.pool_source:
                 env['PYTHONPATH'] += os.pathsep + str(args.pool_source.resolve())
+            if args.aws_recovery_artifacts:
+                env["PYTHONPATH"] += os.pathsep + str(root / "infra/personal-journey")
+                env["SOVA_TEST_AWS_PG_FAILOVER_ARTIFACTS"] = str(args.aws_recovery_artifacts.resolve())
             if args.browser_tools:
                 env.update(SOVA_TEST_RECOVERY_BROWSER_TOOLS=str(args.browser_tools),
                            SOVA_TEST_RECOVERY_BROWSER_EXECUTABLE=str(args.browser_executable),
@@ -493,10 +513,18 @@ def main():
             try:
                 clocks.start()
                 code = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
-                                       *(["-s"] if args.suite in ("pods", "pod-http") else []), *tests,
+                                       *(["-s"] if args.suite in ("pods", "pod-http") or args.aws_recovery_artifacts else []), *tests,
                                        "--junitxml=" + str(args.artifacts.resolve() / "results.xml")],
                                       cwd=root, env=env, check=False).returncode
                 report["pytest_exit_code"] = code
+                if code == 0 and args.aws_recovery_artifacts:
+                    raw = (args.aws_recovery_artifacts / "result.json").read_bytes()
+                    recovery = json.loads(raw)
+                    if not recovery.get("aws_cleanup_verified") or not recovery.get("failover", {}).get(
+                        "verified_recovery_evidence_from_postgres"
+                    ):
+                        raise RuntimeError("AWS recovery run did not complete and clean its real resources")
+                    report["aws_recovery_artifact_sha256"] = hashlib.sha256(raw).hexdigest()
                 report["database_filesystem_usage"] = docker(
                     "exec", container, "df", "-k", "/var/lib/postgresql/data").splitlines()
                 if code:

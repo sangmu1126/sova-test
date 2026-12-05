@@ -1,6 +1,11 @@
 """Opt-in EC2 host loss with a synchronous PostgreSQL standby in the Linux VM."""
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -8,10 +13,12 @@ import re
 import secrets
 import ssl
 import subprocess
+from threading import Event
 import time
 from uuid import uuid4
 
 import httpx
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
@@ -20,15 +27,36 @@ import pytest
 from postgres_business import Route
 from qualification_orders import application, serve
 from qualification_postgres import certificates
+from sova.adapters.ed25519_evidence import Ed25519EvidenceSigner
+from sova.adapters.postgres_evidence_observations import PostgresEvidenceObservations
+from sova.adapters.postgres_operations import PostgresOperationRepository
+from sova.adapters.postgres_physical_recovery import (
+    PROMOTE, ROUTE, PhysicalRecoveryBinding, ec2_is_terminated,
+    promote_registered_standby, read_standby_state,
+)
+from sova.adapters.postgres_plans import PostgresLifecycleRepository
+from sova.adapters.postgres_signed_evidence import PostgresSignedEvidence
+from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
+from sova.domain.contracts import ContractError, ResourceScope, canonical_json
+from sova.domain.evidence import EvidenceRecord, RevisionSet, VerificationResult
+from sova.domain.operations import OperationRequest
+from sova.domain.plans import LifecyclePlan, PlanApproval, PlanPurpose
+from sova.domain.signed_evidence import VerifierTrust
+from sova.domain.verifier_registry import VerifierTrustChange
+from sova.qualification.bounded_orders import BoundedOrderClient, CompletionBudget
+from sova.qualification.requests import OrderIntent, RequestJournal
+from sova.service.physical_recovery import PhysicalRecoveryWorker, RegisteredPhysicalRecovery
 
 DIR = os.environ.get("SOVA_TEST_AWS_PG_FAILOVER_ARTIFACTS")
 pytestmark = [pytest.mark.aws_live, pytest.mark.skipif(not DIR, reason="Personal EC2 failover is opt-in")]
 ROLE = "sova_trial_replica"
 APP = "sova_trial_standby"
+RECOVERY_ACTOR = "sova_trial_recovery"
+CLIENTS = 8
 
 
-def test_distinct_host_failover_preserves_remote_apply_transactions(tmp_path):
-    from aws_direct_trial import AWSPeer, wait_for
+def test_distinct_host_failover_preserves_remote_apply_transactions(tmp_path, postgres_database):
+    from aws_direct_trial import ACCOUNT, REGION, AWSPeer, wait_for
     from aws_native_trial import aws_order_source
 
     prefix = "sova-cross-host-" + uuid4().hex[:12]
@@ -38,6 +66,7 @@ def test_distinct_host_failover_preserves_remote_apply_transactions(tmp_path):
     labels = ("--label", f"io.sova.cross-host-trial={prefix}")
     credential = tmp_path / "replication.pass"
     replica_password = secrets.token_urlsafe(32)
+    recovery_password = secrets.token_urlsafe(32)
     tls = tmp_path / "source-ca.pem"
     (tmp_path / "local.conf").write_text("""listen_addresses = '0.0.0.0'
 ssl = on
@@ -45,8 +74,9 @@ ssl_cert_file = '/trial/target.pem'
 ssl_key_file = '/trial/target.key'
 synchronous_standby_names = ''
 """)
-    (tmp_path / "local-hba.conf").write_text("""local all postgres peer
+    (tmp_path / "local-hba.conf").write_text(f"""local all postgres peer
 hostssl source_orders orders_user 0.0.0.0/0 scram-sha-256
+hostssl source_orders {RECOVERY_ACTOR} 0.0.0.0/0 scram-sha-256
 """)
     http_tls = tmp_path / "https"
     http_tls.mkdir(mode=0o700)
@@ -107,6 +137,12 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
                 primary.execute(sql.SQL("CREATE ROLE {} LOGIN REPLICATION PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE").format(
                     sql.Identifier(ROLE), sql.Literal(replica_password),
                 ))
+                primary.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE").format(
+                    sql.Identifier(RECOVERY_ACTOR), sql.Literal(recovery_password),
+                ))
+                primary.execute(sql.SQL("GRANT CONNECT ON DATABASE source_orders TO {}").format(sql.Identifier(RECOVERY_ACTOR)))
+                primary.execute(sql.SQL("GRANT EXECUTE ON FUNCTION pg_control_system(), pg_control_checkpoint(), "
+                                        "pg_promote(boolean, integer) TO {}").format(sql.Identifier(RECOVERY_ACTOR)))
                 docker("run", "-d", "--pull", "never", "--name", prefix, *labels, *mount,
                        "--publish", "127.0.0.1::5432",
                        "--entrypoint", "sh", "postgres:17", "-ec", bootstrap, "--", hostname, str(port))
@@ -138,6 +174,7 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
                 assert re.fullmatch(r"127\.0\.0\.1:[0-9]{1,5}", port_mapping)
                 target_dsn = make_conninfo(source.cli_dsn("source", "source_orders", source.app),
                                            host=target_host, port=port_mapping.split(":")[1], connect_timeout=2)
+                recovery_dsn = make_conninfo(target_dsn, user=RECOVERY_ACTOR, password=recovery_password)
                 source_dsn = make_conninfo(source.cli_dsn("source", "source_orders", source.app), connect_timeout=2)
                 route = Route("source")
                 database_dsns = {"source": source_dsn, "target": target_dsn}
@@ -185,25 +222,137 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
             confirmed, = cloud.instances()
             assert confirmed["InstanceId"] == instance and confirmed["State"]["Name"] == "running"
             assert owned_containers() == [prefix]
+
+            binding_scope = ResourceScope("personal", prefix, "onprem", prefix + "-db")
+            route_scope = ResourceScope("personal", prefix, "entry", prefix + "-route")
+            with psycopg.connect(recovery_dsn) as conn:
+                before = read_standby_state(conn)
+            binding = PhysicalRecoveryBinding(binding_scope, route_scope, ACCOUNT, REGION, instance,
+                                              system_id, before.timeline, watermark)
+            until = datetime.now(UTC) + timedelta(minutes=5)
+            binding_revision = binding.steps[0].expected_revision
+            plan = LifecyclePlan("db-recovery", "personal", prefix, "recovery-planner", PlanPurpose.RECOVERY,
+                RevisionSet(binding_revision, binding_revision, binding_revision, binding_revision),
+                until, binding.steps, (binding.obligation,), source.source_digest.removeprefix("sha256:"),
+                "Personal EC2 outage qualification")
+            ledger_dsn, ledger_role = postgres_database
+            def ledger_connect():
+                return psycopg.connect(ledger_dsn, user=ledger_role)
+
+            repo = PostgresLifecycleRepository(ledger_connect, tenant_id="personal")
+            repo.save_plan(plan)
+            approval_id = "recovery-approval"
+            approval = PlanApproval(plan.fingerprint, "recovery-approver", plan.purpose, until)
+            repo.save_approval(prefix, plan.plan_id, approval_id, approval)
+            PostgresOperationRepository(repo).submit(OperationRequest("personal", prefix, "recovery-operation", plan.plan_id,
+                plan.fingerprint, approval_id, 1, "recovery-operator", prefix))
+            promotions = []
+
+            def state():
+                with psycopg.connect(recovery_dsn) as conn:
+                    return read_standby_state(conn)
+
+            def promote_once():
+                promotions.append(True)
+                with psycopg.connect(recovery_dsn, autocommit=True) as conn:
+                    return promote_registered_standby(conn, binding, database="source_orders", role=RECOVERY_ACTOR)
+
+            def ready():
+                with connect_as("target", source.app) as conn:
+                    return conn.execute("SELECT NOT pg_is_in_recovery() AND NOT "
+                                        "(current_setting('transaction_read_only')::boolean)").fetchone()[0]
+
+            signer = Ed25519EvidenceSigner(Ed25519PrivateKey.generate(), issuer_id="recovery-observer", key_id="trial-key")
+
+            def authenticate_approval(current_plan, current_approval):
+                if (current_plan, current_approval) != (plan, approval):
+                    raise ContractError("Unexpected recovery approval")
+
+            def register(tenant, app_id):
+                if (tenant, app_id) == ("personal", prefix):
+                    return RegisteredPhysicalRecovery(binding, lambda: ec2_is_terminated(cloud.ec2, binding),
+                                                      state, promote_once, route, ready)
+
+            def builder(*, interrupt_after_promotion=False):
+                def governance(_plan, _now):
+                    if interrupt_after_promotion and promotions:
+                        raise ContractError("Fixture interrupted owner after confirmed promotion")
+                    return until
+
+                return PhysicalRecoveryWorker(repo, registration_for=register, evidence_issuer=signer.issuer_id,
+                    authenticate_approval=authenticate_approval, governance_guard=governance)
+
+            op = "recovery-operation"
+            first_worker = builder(interrupt_after_promotion=True)
+            assert first_worker.drive(prefix, op, owner_id="first-recovery-worker")["status"] == "waiting_for_terminal_fence"
+            assert not promotions and route.get() == "source"
             started = time.monotonic()
             cloud.ec2.terminate_instances(InstanceIds=[instance])
-
-            def host_state():
-                group, = cloud.ec2.describe_instances(InstanceIds=[instance])["Reservations"]
-                live, = group["Instances"]
-                assert live["InstanceId"] == instance
-                return live["State"]["Name"]
-
-            wait_for(host_state, lambda state: state == "terminated", seconds=150)
+            wait_for(lambda: ec2_is_terminated(cloud.ec2, binding), bool, seconds=150)
             fenced = time.monotonic()
-            assert submit(33).status_code == 503
-            rejected = time.monotonic()
-            assert standby("SELECT pg_is_in_recovery()") == "t"
-            assert standby("SELECT pg_promote(wait => true, wait_seconds => 15)") == "t"
-            assert standby("SELECT pg_is_in_recovery()") == "f"
-            observed = [int(row) for row in standby(matching).splitlines()]
-            assert observed == completed
-            route.set("target")
+            observed_at = datetime.now(UTC)
+            observation = binding.check_standby(state(), in_recovery=True)
+            facts = {"fence": "terminated", "binding": binding_revision, **asdict(observation)}
+            artifact = PostgresEvidenceObservations(ledger_connect, tenant_id="personal").record(
+                prefix, binding.obligation.obligation_id, facts)
+            evidence = EvidenceRecord("fence-and-wal", binding.obligation.obligation_id, binding.standby,
+                plan.revisions, binding.obligation.verifier_version, observed_at, until, VerificationResult.PASS,
+                "recovery-observation", artifact)
+            envelope = signer.sign(evidence, issued_at=observed_at)
+            trust = VerifierTrust(signer.issuer_id, signer.key_id, signer.public_key_hex, (binding.standby,),
+                                  (binding.obligation.verifier_version,), observed_at, until)
+            PostgresVerifierRegistry(ledger_connect, tenant_id="personal", application_id=prefix).publish(
+                VerifierTrustChange("personal", prefix, 1, trust, "observer-requester", "observer-approver",
+                                    "Independent recovery verifier for one test", observed_at, until))
+            PostgresSignedEvidence(ledger_connect, tenant_id="personal").save_envelope(envelope)
+
+            initial_rejected = set()
+            all_rejected = Event()
+
+            def client_wave():
+                async def run():
+                    budget = CompletionBudget(seconds=30, max_attempts=16, attempt_seconds=4,
+                                              backoff_seconds=.2, max_backoff_seconds=.8, retry_floor_seconds=.2)
+                    profile = sha256(canonical_json({"budget": asdict(budget), "clients": CLIENTS}).encode()).hexdigest()
+                    journal = RequestJournal.create(root / "recovery-clients.sqlite", run_id=prefix,
+                                                    tenant_id="personal", profile_digest=profile)
+
+                    def observe(attempt):
+                        if attempt["sequence"] == 1 and attempt["status"] == 503:
+                            initial_rejected.add(attempt["request_id"])
+                            if len(initial_rejected) == CLIENTS:
+                                all_rejected.set()
+
+                    try:
+                        async with httpx.AsyncClient(verify=ssl.create_default_context(cafile=str(http_tls / "ca.pem")),
+                                                     trust_env=False) as connection:
+                            bounded = BoundedOrderClient(origin, bearer_token=token, journal=journal, client=connection,
+                                                         budget=budget, observer=observe)
+                            return await asyncio.gather(*(bounded.complete(OrderIntent(
+                                f"trial-{n}", "cloud-failover", f"trial-{n}", "12.34",
+                            )) for n in range(33, 33 + CLIENTS)))
+                    finally:
+                        journal.close()
+
+                return asyncio.run(run())
+
+            with ThreadPoolExecutor(max_workers=1) as client_pool:
+                clients = client_pool.submit(client_wave)
+                assert all_rejected.wait(10), "Each independent client's first request must observe the outage"
+                rejected = time.monotonic()
+                with pytest.raises(ContractError, match="interrupted owner"):
+                    first_worker.drive(prefix, op, owner_id="first-recovery-worker")
+                assert len(promotions) == 1 and route.get() == "source"
+                outcome = builder().drive(prefix, op, owner_id="replacement-recovery-worker")
+                assert outcome["status"] == "recovery_effects_confirmed" and set(outcome["receipts"]) == {PROMOTE, ROUTE}
+                assert len(promotions) == 1
+                route_seconds = round(time.monotonic() - started, 3)
+                results = clients.result(timeout=30)
+            with repo.transaction() as ledger:
+                ledger_epoch, = ledger.execute("SELECT epoch FROM sova_control.app_execution WHERE application_id=%s",
+                                               (prefix,)).fetchone()
+            assert ledger_epoch == 2
+            assert len(results) == CLIENTS and all(row["result"] == "CONFIRMED" for row in results)
             first_read = client.get("/orders", params={"customer": "cloud-failover", "idempotency_key": "trial-1"})
             assert first_read.status_code == 200 and first_read.json() == receipts[0]
             read_seconds = round(time.monotonic() - started, 3)
@@ -218,15 +367,23 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
             new_write_seconds = round(time.monotonic() - started, 3)
             repeated = submit(33)
             assert repeated.status_code == 200 and repeated.json() == recovered_order
-            assert [int(row) for row in standby(matching).splitlines()] == completed + [new_id]
+            observed = standby(matching.replace("SELECT o.id", "SELECT o.id || ':' || o.idempotency_key")).splitlines()
+            expected_keys = {f"trial-{i}" for i in range(1, 33 + CLIENTS)}
+            assert len(observed) == len(expected_keys) and {row.split(":")[1] for row in observed} == expected_keys
+            assert [int(row.split(":")[0]) for row in observed[:32]] == completed
             record["failover"] = {"aws_primary_host_terminated": True, "physical_replication_tls": True,
                                   "synchronous_commit": "remote_apply", "acknowledged_orders": len(completed),
-                                  "preserved_orders": len(observed), "new_https_write": True,
+                                  "preserved_orders": len(completed), "recovered_concurrent_orders": CLIENTS,
+                                  "initial_503_clients": len(initial_rejected), "final_client_failures": 0,
+                                  "verified_recovery_evidence_from_postgres": True,
+                                  "client_max_completion_ms": max(row["elapsed_ms"] for row in results),
+                                  "promotion_mutations": len(promotions), "recovered_ledger_epoch": ledger_epoch,
                                   "same_app_origin": True, "client_replayed_key_once": True,
                                   "http_503_before_promotion_seconds": round(rejected - started, 3),
                                   "fencing_seconds": round(fenced - started, 3),
+                                  "route_readback_seconds": route_seconds,
                                   "existing_https_read_seconds": read_seconds,
-                                  "new_https_write_seconds": new_write_seconds}
+                                  "repeat_https_write_seconds": new_write_seconds}
             print(json.dumps(record["failover"], sort_keys=True), flush=True)
     finally:
         if owned_containers() == [prefix]:
