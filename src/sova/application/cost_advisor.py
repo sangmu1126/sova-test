@@ -10,6 +10,8 @@ from datetime import datetime
 from decimal import Decimal
 import hashlib
 
+from sova_security.contracts.authority import require_accept, require_authentication
+
 from sova.domain.contracts import ContractError, ResourceScope, canonical_json, digest
 from sova.domain.costs import CostEstimate, TransitionEstimate, compare_estimates
 
@@ -67,14 +69,14 @@ class CostAdvisor:
         digest(workload_digest)
         digest(slo_digest)
         for scope in (source_scope, target_scope):
-            self.authorize(actor, scope, "cost:compare")
+            require_accept(self.authorize, actor, scope, "cost:compare")
         source = self.quote_provider(source_scope, workload_digest, slo_digest)
         target = self.quote_provider(target_scope, workload_digest, slo_digest)
         transition = self.transition_provider(
             source_scope, target_scope, workload_digest, slo_digest
         )
         for quote in (source, target, transition):
-            self.authenticate_quote(quote)
+            require_authentication(self.authenticate_quote, quote)
         if (
             not isinstance(source, CostEstimate)
             or not isinstance(target, CostEstimate)
@@ -89,7 +91,7 @@ class CostAdvisor:
                 "Quote registry returned a different app/environment/workload/SLO"
             )
         for scope in (source_scope, target_scope):
-            self.authorize(actor, scope, "cost:compare")
+            require_accept(self.authorize, actor, scope, "cost:compare")
         report = compare_estimates(
             source,
             target,

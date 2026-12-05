@@ -57,8 +57,8 @@ def advisor(scope, now):
     service = CostAdvisor(
         quote_provider=Mock(side_effect=[source_quote, target_quote]),
         transition_provider=Mock(return_value=transition),
-        authorize=Mock(),
-        authenticate_quote=Mock(),
+        authorize=Mock(return_value=None),
+        authenticate_quote=Mock(return_value=None),
         clock=lambda: now,
     )
     args = dict(
@@ -117,4 +117,16 @@ def test_untrusted_quote_never_produces_a_comparison(advisor):
     service, args, *_ = advisor
     service.authenticate_quote.side_effect = PermissionError("source not registered")
     with pytest.raises(PermissionError):
+        service.compare("operator", **args)
+
+
+def test_negative_callback_does_not_grant_access_or_authenticate_costs(advisor):
+    service, args, *_ = advisor
+    service.authorize.return_value = False
+    with pytest.raises(ContractError, match="boundary"):
+        service.compare("operator", **args)
+    service.quote_provider.assert_not_called()
+    service.authorize.return_value = None
+    service.authenticate_quote.return_value = False
+    with pytest.raises(ContractError, match="authentication"):
         service.compare("operator", **args)
