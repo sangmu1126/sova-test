@@ -378,7 +378,11 @@ def main():
                  "tests/integration/test_lifecycle_plans.py", "tests/unit/test_postgres_physical_recovery.py"]
         measured_sources.extend([*(root / test for test in tests), root / "tests/postgres_fixtures.py",
                                  root / "src/sova/service/physical_recovery.py",
+                                 root / "src/sova/service/physical_recovery_delivery.py",
                                  root / "src/sova/adapters/postgres_physical_recovery.py",
+                                 root / "src/sova/adapters/postgres_physical_recovery_route.py",
+                                 root / "src/sova/adapters/postgres_security_routes.py",
+                                 root / "src/sova/service/schema.py",
                                  root / "src/sova/adapters/postgres_effects.py", root / "src/sova/application/plans.py"])
         if args.aws_recovery_artifacts:
             tests.append("tests/integration/test_postgres_cross_host_failover_live.py")

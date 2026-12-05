@@ -4,16 +4,23 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+import httpx
 from postgres_business import Route
 import psycopg
+from psycopg import sql
+from qualification_orders import serve
 import pytest
 
 from sova.adapters.ed25519_evidence import Ed25519EvidenceSigner
 from sova.adapters.postgres_evidence_observations import PostgresEvidenceObservations
 from sova.adapters.postgres_operations import PostgresOperationRepository
 from sova.adapters.postgres_physical_recovery import PROMOTE, ROUTE, PhysicalRecoveryBinding, PostgresRecoveryState
+from sova.adapters.postgres_physical_recovery_route import PhysicalRecoveryRouteRegistration, PostgresPhysicalRecoveryRoute
 from sova.adapters.postgres_plans import PostgresLifecycleRepository
 from sova.adapters.postgres_signed_evidence import PostgresSignedEvidence
+from sova.adapters.postgres_security_routes import PostgresSecurityRoutes
 from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
 from sova.domain.contracts import ContractError, ResourceScope
 from sova.domain.evidence import EvidenceRecord, RevisionSet, VerificationResult
@@ -22,6 +29,8 @@ from sova.domain.plans import LifecyclePlan, PlanApproval, PlanPurpose
 from sova.domain.signed_evidence import VerifierTrust
 from sova.domain.verifier_registry import VerifierTrustChange
 from sova.service.physical_recovery import PhysicalRecoveryWorker, RegisteredPhysicalRecovery
+from sova.service.physical_recovery_delivery import PhysicalRecoveryDelivery
+from sova.service.schema import grant_recovery_route_writer
 
 
 pytestmark = pytest.mark.postgres
@@ -51,7 +60,8 @@ def recovery(postgres_database):
     repo = PostgresLifecycleRepository(connect, tenant_id=tenant, clock=now)
     repo.save_plan(plan)
     repo.save_approval(app, plan.plan_id, "approved", approval)
-    PostgresOperationRepository(repo).submit(OperationRequest(tenant, app, "operation", plan.plan_id,
+    operations = PostgresOperationRepository(repo)
+    operations.submit(OperationRequest(tenant, app, "operation", plan.plan_id,
         plan.fingerprint, "approved", 1, "operator", "only-this-recovery"))
     signer = Ed25519EvidenceSigner(Ed25519PrivateKey.generate(), issuer_id="recovery-observer", key_id="test-key")
     trust = VerifierTrust(signer.issuer_id, signer.key_id, signer.public_key_hex, (standby,),
@@ -89,21 +99,29 @@ def recovery(postgres_database):
         return (RegisteredPhysicalRecovery(binding, lambda: live.fenced, lambda: live.state, promote, route,
                  lambda: not live.state.in_recovery) if (asked_tenant, asked_app) == (tenant, app) else None)
 
+    def worker():
+        return PhysicalRecoveryWorker(repo, registration_for=registration, evidence_issuer=signer.issuer_id,
+                                      authenticate_approval=authorize, governance_guard=lambda *_: deadline)
+
     def drive(owner="one"):
-        worker = PhysicalRecoveryWorker(repo, registration_for=registration, evidence_issuer=signer.issuer_id,
-                                        authenticate_approval=authorize, governance_guard=lambda *_: deadline)
-        return worker.drive(app, "operation", owner_id=owner)
+        return worker().drive(app, "operation", owner_id=owner)
+
+    def deliver(*, forged=False):
+        event = operations.get_event(app, "operation")
+        if forged:
+            event = replace(event, event_id="forged-event")
+        return PhysicalRecoveryDelivery(worker()).handle(event, owner_id="delivery")
 
     def effects():
         with repo.transaction() as conn:
             return dict(conn.execute("SELECT command_document->>'step_id',status FROM sova_control.effects "
                                      "WHERE application_id=%s", (app,)).fetchall())
 
-    return live, route, add_evidence, drive, effects
+    return live, route, add_evidence, drive, effects, deliver
 
 
 def test_registered_worker_refreshes_signed_proof_and_keeps_one_promotion_across_owners(recovery):
-    live, route, add_evidence, drive, effects = recovery
+    live, route, add_evidence, drive, effects, _ = recovery
     assert drive()["status"] == "waiting_for_terminal_fence" and effects() == {}
     live.fenced = True
     assert drive()["status"] == "waiting_for_recovery_evidence" and effects() == {}
@@ -119,10 +137,83 @@ def test_registered_worker_refreshes_signed_proof_and_keeps_one_promotion_across
 
 
 def test_revoked_recovery_verifier_prevents_routing_after_promotion(recovery):
-    live, route, add_evidence, drive, effects = recovery
+    live, route, add_evidence, drive, effects, _ = recovery
     live.fenced = live.revoke_on_promotion = True
     add_evidence()
     with pytest.raises(ContractError, match="revoked|trust"):
         drive()
     assert live.calls == 1 and route.get() == "source"
     assert effects() == {PROMOTE: "confirmed_applied"}
+
+
+def test_event_is_acknowledged_only_after_both_stored_recovery_receipts(recovery):
+    live, route, add_evidence, _, effects, deliver = recovery
+    with pytest.raises(ContractError, match="stored outbox event"):
+        deliver(forged=True)
+    first = deliver()
+    assert not first.acknowledge and first.status == "waiting_for_terminal_fence" and effects() == {}
+    live.fenced = True
+    waiting = deliver()
+    assert not waiting.acknowledge and waiting.status == "waiting_for_recovery_evidence" and effects() == {}
+    add_evidence()
+    finished = deliver()
+    assert finished.acknowledge and finished.result["receipt_only"] is True
+    assert set(finished.result["receipts"]) == {PROMOTE, ROUTE}
+    add_evidence(durable_lsn="0/FE")
+    assert deliver() == finished and live.calls == 1 and route.get() == "target"
+
+
+def test_durable_route_requires_serving_readback_and_refuses_out_of_band_change(postgres_database):
+    dsn, role = postgres_database
+    tenant, app_id = uuid4().hex, "orders"
+    standby = ResourceScope(tenant, app_id, "onprem", "standby")
+    scope = replace(standby, environment_id="entry", resource_id="db-route")
+    binding = PhysicalRecoveryBinding(standby, scope, "000000000123", "ap-northeast-2",
+                                      "i-0123456789abcdef0", "123456", 2, "0/FF")
+    registered = PhysicalRecoveryRouteRegistration(scope, "aws", "onprem", 1)
+    plan = LifecyclePlan("recovery", tenant, app_id, "planner", PlanPurpose.RECOVERY,
+        RevisionSet("a" * 64, registered.fingerprint, "b" * 64, "c" * 64),
+        datetime.now(UTC) + timedelta(minutes=2), binding.steps, (binding.obligation,), "d" * 64, "Check durable routing")
+    reader = PostgresSecurityRoutes(lambda: psycopg.connect(dsn, user=role), tenant_id=tenant)
+    assert reader.register(app_id, scope.resource_id, "aws")["revision"] == 1
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        reader.switch(app_id, scope.resource_id, source="aws", target="onprem", expected_revision=1,
+                      plan_digest=plan.fingerprint)
+    writer_role = "recovery_route_" + uuid4().hex
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT").format(
+                      sql.Identifier(writer_role)))
+        grant_recovery_route_writer(admin, writer_role)
+    routes = PostgresSecurityRoutes(lambda: psycopg.connect(dsn, user=writer_role), tenant_id=tenant)
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        routes.register(app_id, "unapproved-route", "aws")
+
+    app = FastAPI()
+    available = True
+
+    @app.get("/ready")
+    def active_side():
+        selected = route.selection()
+        if not available or selected is None:
+            return JSONResponse({}, status_code=503)
+        return JSONResponse({}, headers={"x-sova-side": selected})
+
+    def observe():
+        response = client.get(origin + "/ready")
+        return response.headers.get("x-sova-side") if response.status_code == 200 else None
+
+    route = PostgresPhysicalRecoveryRoute(routes, binding, plan, registered, observe=observe)
+    with serve(app) as origin, httpx.Client(trust_env=False) as client:
+        assert route.get() == "source"
+        available = False
+        route.set("target")
+        assert route.selection() == "target" and route.get() is None
+        available = True
+        reopened = PostgresPhysicalRecoveryRoute(routes, binding, plan, registered, observe=observe)
+        assert reopened.get() == "target"
+        assert routes.get(app_id, scope.resource_id)["plan_digest"] == plan.fingerprint
+        routes.switch(app_id, scope.resource_id, source="onprem", target="unexpected", expected_revision=2,
+                      plan_digest="e" * 64)
+        assert reopened.get() is None
+        with pytest.raises(ContractError, match="revision changed"):
+            reopened.set("target")

@@ -129,3 +129,13 @@ def grant_runtime(conn, role):
             else:
                 conn.execute(sql.SQL("GRANT UPDATE ({}) ON {} TO {}").format(
                     sql.SQL(", ").join(sql.Identifier(c) for c in columns), target, who))
+
+
+def grant_recovery_route_writer(conn, role):
+    """Grant only the route CAS to a separate, non-owner deployment role."""
+    who = sql.Identifier(role)
+    with conn.transaction():
+        conn.execute(sql.SQL("GRANT USAGE ON SCHEMA sova_control TO {}").format(who))
+        conn.execute(sql.SQL("GRANT SELECT ON sova_control.security_routes TO {}").format(who))
+        conn.execute(sql.SQL("GRANT UPDATE (target_environment, revision, plan_digest, updated_at) "
+                             "ON sova_control.security_routes TO {}").format(who))
