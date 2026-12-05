@@ -421,15 +421,14 @@ def alb_pair(aws):
         ec2.authorize_security_group_ingress(GroupId=group, IpProtocol="tcp", FromPort=80,
                                              ToPort=80, CidrIp=me.strip() + "/32")
         role = f"sova-test-lambda-{run}"
-        try:
-            role_arn = iam.create_role(RoleName=role, Tags=aws["tags"], AssumeRolePolicyDocument=
-                                       json.dumps({"Version": "2012-10-17", "Statement": [{
-                                           "Effect": "Allow",
-                                           "Principal": {"Service": "lambda.amazonaws.com"},
-                                           "Action": "sts:AssumeRole"}]}))["Role"]["Arn"]
-        except iam.exceptions.EntityAlreadyExistsException:
-            role_arn = iam.get_role(RoleName=role)["Role"]["Arn"]
+        role_arn = iam.create_role(RoleName=role, Tags=aws["tags"], AssumeRolePolicyDocument=
+                                   json.dumps({"Version": "2012-10-17", "Statement": [{
+                                       "Effect": "Allow",
+                                       "Principal": {"Service": "lambda.amazonaws.com"},
+                                       "Action": "sts:AssumeRole"}]}))["Role"]["Arn"]
+        created["role"] = role
         arns = {}
+        functions = {}
         for side in ("src", "tgt"):
             name = f"sova-test-{side}-{run}-{suffix}"
             for _ in range(20):  # a new role is assumable by Lambda a little later
@@ -443,6 +442,7 @@ def alb_pair(aws):
                 except lam.exceptions.InvalidParameterValueException:
                     time.sleep(5)
             created["functions"].append(name)
+            functions[side] = function
             lam.get_waiter("function_active_v2").wait(FunctionName=name)
             target_group = elb.create_target_group(
                 Name=name, TargetType="lambda", Tags=aws["tags"])["TargetGroups"][0][
@@ -467,7 +467,11 @@ def alb_pair(aws):
         while http_marker(url, tokens) != "src":  # the name and the listener come up
             assert time.monotonic() < deadline, "the load balancer did not start serving"
             time.sleep(5)
-        yield {"elb": elb, "listener": listener, "groups": arns, "url": url, "tokens": tokens}
+        def suspend_source():
+            lam.remove_permission(FunctionName=functions["src"], StatementId="alb")
+
+        yield {"elb": elb, "listener": listener, "groups": arns, "url": url, "tokens": tokens,
+               "suspend_source": suspend_source}
     finally:
         if created.get("alb"):
             elb.delete_load_balancer(LoadBalancerArn=created["alb"])
@@ -481,8 +485,8 @@ def alb_pair(aws):
                     time.sleep(5)
         for name in created["functions"]:
             lam.delete_function(FunctionName=name)
-        if created["functions"]:
-            iam.delete_role(RoleName=f"sova-test-lambda-{run}")
+        if created.get("role"):
+            iam.delete_role(RoleName=created["role"])
         if created.get("sg"):
             for _ in range(18):
                 try:

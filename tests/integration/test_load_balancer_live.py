@@ -10,6 +10,10 @@ load balancer from this machine, the only address either admits.
 
 from datetime import UTC, datetime, timedelta
 from functools import partial
+import json
+import time
+from urllib.error import HTTPError
+from urllib.request import urlopen
 
 from aws_fixtures import http_marker
 import pytest
@@ -72,6 +76,43 @@ def test_an_alb_listener_switches_real_traffic_to_the_target(alb_pair):
         {"Type": "fixed-response", "FixedResponseConfig": {"StatusCode": "503"}}])
     with pytest.raises(ContractError, match="something else"):
         route.set(SIDES[1])
+
+
+@pytest.mark.aws_live
+def test_public_alb_recovers_from_an_unavailable_backend_at_the_same_address(alb_pair):
+    pair = alb_pair
+    route = AlbListenerRoute(pair["elb"], listener_arn=pair["listener"],
+                             sides={SIDES[0]: pair["groups"]["src"], SIDES[1]: pair["groups"]["tgt"]},
+                             observe=observer(pair))
+    adapter = adapter_with(route)
+    cmd = command(adapter)
+    assert route.get() == SIDES[0]
+
+    started = time.monotonic()
+    pair["suspend_source"]()
+    while True:
+        try:
+            with urlopen(pair["url"], timeout=5) as response:
+                assert response.status == 200
+        except HTTPError as error:
+            assert 500 <= error.code < 600
+            failure_status = error.code
+            break
+        assert time.monotonic() < started + 60, "The public edge never observed source failure"
+        time.sleep(.4)
+    failed_after = time.monotonic() - started
+    assert route.get() is None
+    assert adapter.readback(cmd, datetime.now(UTC)).status == EffectStatus.UNKNOWN
+
+    adapter.validate(cmd)
+    route.set(SIDES[1])
+    deadline = time.monotonic() + 60
+    while route.get() != SIDES[1]:
+        assert time.monotonic() < deadline, "The healthy backend did not serve through the same DNS address"
+        time.sleep(.4)
+    assert adapter.readback(cmd, datetime.now(UTC)).status == EffectStatus.APPLIED
+    print(json.dumps({"public_failure_http_status": failure_status, "failure_observed_seconds": round(failed_after, 3),
+                      "recovered_same_public_address_seconds": round(time.monotonic() - started, 3)}), flush=True)
 
 
 @pytest.mark.gcp_live
