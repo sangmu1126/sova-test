@@ -386,11 +386,13 @@ def main():
     if args.suite == "physical-recovery":
         tests = ["tests/integration/test_postgres_physical_recovery_worker.py", "tests/integration/test_postgres_execution.py",
                  "tests/integration/test_lifecycle_plans.py", "tests/integration/test_operation_delivery.py",
+                 "tests/integration/test_physical_recovery_settlement.py",
                  "tests/unit/test_postgres_physical_recovery.py", "tests/unit/test_sqs_operations.py"]
         measured_sources.extend([*(root / test for test in tests), root / "tests/postgres_fixtures.py",
                                  root / "tests/qualification_fixture_clock.py",
                                  root / "src/sova/service/physical_recovery.py",
                                  root / "src/sova/service/physical_recovery_delivery.py",
+                                 root / "src/sova/service/physical_recovery_settlement.py",
                                  root / "src/sova/service/quiescence.py",
                                  root / "src/sova/application/execution_recovery.py",
                                  root / "src/sova/adapters/postgres_physical_recovery.py",
