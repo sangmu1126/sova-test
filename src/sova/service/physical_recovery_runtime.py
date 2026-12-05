@@ -35,6 +35,7 @@ from sova.domain.operations import OperationEventReference
 from sova.service.config import _required
 from sova.service.physical_recovery import PhysicalRecoveryWorker, RegisteredPhysicalRecovery
 from sova.service.physical_recovery_delivery import PhysicalRecoveryDelivery
+from sova.service.physical_recovery_settlement import SignedPhysicalRecoverySettlement
 
 
 log = logging.getLogger("sova.physical_recovery")
@@ -61,12 +62,19 @@ class RecoveryDeployment:
     readback_token_file: str
     tenant_header: str = "x-sova-tenant"
     application_header: str = "x-sova-application"
+    settlement_issuer: str | None = None
+    settlement_public_key: str | None = None
 
     def __post_init__(self):
         for value in (self.plan_id, self.operation_id, self.approval_id, self.approver, self.evidence_issuer):
             identifier(value)
         digest(self.plan_digest)
         digest(self.readback_ca_sha256)
+        if self.settlement_issuer is not None or self.settlement_public_key is not None:
+            identifier(self.settlement_issuer, "settlement issuer")
+            digest(self.settlement_public_key)
+            if self.settlement_issuer == self.evidence_issuer:
+                raise ContractError("Separate recovery and settlement verifiers required")
         if (self.tenant_header == self.application_header or any(not re.fullmatch(r"x-[a-z0-9-]{1,50}", header)
                 for header in (self.tenant_header, self.application_header))):
             raise ContractError("Distinct scoped readback headers required")
@@ -237,8 +245,12 @@ def run_physical_recovery(env=os.environ, *, health_port=8081):
         routes = PostgresSecurityRoutes(lambda: psycopg.connect(**{**route_dsn, "connect_timeout": 5}), tenant_id=tenant)
         route = PostgresPhysicalRecoveryRoute(routes, binding, plan, deployment.route, observe=observe)
         registered = RegisteredPhysicalRecovery(binding, lambda: ec2_is_terminated(ec2, binding), inspect, promote, route, ready)
+        settlement = (SignedPhysicalRecoverySettlement(repo, plan=plan, scope=binding.standby,
+            operation_id=deployment.operation_id, issuer_id=deployment.settlement_issuer,
+            public_key=deployment.settlement_public_key) if deployment.settlement_issuer is not None else None)
         worker = PhysicalRecoveryWorker(repo, registration_for=lambda t, a: registered if (t, a) == (tenant, app) else None,
-            evidence_issuer=deployment.evidence_issuer, authenticate_approval=approved, governance_guard=governance)
+            evidence_issuer=deployment.evidence_issuer, authenticate_approval=approved, governance_guard=governance,
+            quiescence=settlement)
         event = worker.operations.get_event(app, deployment.operation_id)
         reference = OperationEventReference.from_event(event)
         if (reference.plan_id, reference.plan_digest, reference.approval_id) != (

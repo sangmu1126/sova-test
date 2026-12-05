@@ -53,6 +53,13 @@ def test_registration_requires_pinned_bytes_and_private_file(tmp_path, deploymen
         RecoveryDeployment.from_env(env)
 
 
+@pytest.mark.parametrize("issuer,key", [(None, "c" * 64), ("settlement", None), ("verifier", "c" * 64)])
+def test_independent_settlement_requires_a_distinct_pinned_issuer(deployment, issuer, key):
+    with pytest.raises(ContractError):
+        replace(deployment, settlement_issuer=issuer, settlement_public_key=key)
+    assert replace(deployment, settlement_issuer="other-verifier", settlement_public_key="c" * 64).settlement_issuer
+
+
 @pytest.mark.parametrize("change", ["region", "tenant", "same-principal", "route"])
 def test_registration_refuses_an_unrelated_scope(deployment, change):
     queue, route = deployment.queue, deployment.route
