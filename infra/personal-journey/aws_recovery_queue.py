@@ -70,6 +70,14 @@ def recovery_queue(peer, record, *, observe_ec2=False):
             if error.response["Error"]["Code"] in {"AccessDenied", "AccessDeniedException"}:
                 return False
             raise
+        except ContractError as error:
+            if str(error) != "Queue publisher/consumer policy drift":
+                raise
+            # Immediately after a run-owned CreateQueue, GetQueueAttributes
+            # may not show the new policy yet. Do not enable a transport until
+            # the production verifier accepts the exact requested policy.
+            record["sqs_initial_policy_readback_mismatches"] = record.get("sqs_initial_policy_readback_mismatches", 0) + 1
+            return False
         return True
 
     def require_denied(call):
