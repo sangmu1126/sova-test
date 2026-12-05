@@ -157,6 +157,7 @@ class ApprovedPlanExecutor:
         # A per-call executor avoids changing the shared executor's authorizer.
         # Recheck revocation, policy and evidence immediately before apply too.
         guarded = EffectExecutor(
-            self.effects.journal, authorize=authorize, clock=self.clock
+            self.effects.journal, authorize=authorize, clock=self.clock,
+            before_dispatch=self.effects.before_dispatch,
         )
         return guarded.execute(command, permit, adapter)

@@ -199,6 +199,19 @@ def test_revocation_after_claim_is_rechecked_before_apply(executor, bundle, adap
     assert not adapter.calls
 
 
+def test_approved_executor_keeps_the_registered_dispatch_guard(executor, bundle, adapter):
+    def before_dispatch(command):
+        assert executor.effects.journal.get(command).status == EffectStatus.IN_FLIGHT
+        raise ContractError("Provider fence no longer confirmed")
+
+    executor.effects.before_dispatch = before_dispatch
+    with pytest.raises(ContractError, match="Provider fence"):
+        run(executor, bundle, adapter)
+    command = bundle[0].command("isolate", operation_id="operation-1", epoch=1)
+    assert executor.effects.journal.get(command).status == EffectStatus.NOT_APPLIED
+    assert not adapter.calls
+
+
 def test_untrusted_evidence_issuer_is_rejected(executor, bundle, adapter):
     def untrusted(_):
         raise ContractError("untrusted evidence")
