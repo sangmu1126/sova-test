@@ -50,3 +50,23 @@ AWS와 Linux VM 양쪽에서 TLS로 데이터베이스 신원을 확인했다. �
 같은 Docker Engine의 두 PostgreSQL 17 인스턴스에서 TLS와 `remote_apply` 동기 복제를 사용했다. 주 인스턴스 제거 전 대기 노드가 동기 상태이고 마지막 기준점까지 재생했는지 검사했다. 제거 후 원래 컨테이너가 사라졌음을 확인하고 대기 인스턴스를 승격했다. 커밋된 주문·업무 작업·멱등 결과 32건을 보존했고, 약 1.637초 뒤 승격한 인스턴스에서 새 SQL 쓰기를 확인했다. 전환 후 데이터 집계 SHA-256 `4c43b48b74421a04ff1596df7c90a656a9363dbd33d29804946c9e57bd6a4b94`. [PostgreSQL 17 동기 복제](https://www.postgresql.org/docs/17/warm-standby.html)
 
 전용 시험의 시간이며 호스트·물리망 장애, 과반수 분리, 공개 주문 진입점의 재연결, 운영 자동 승격은 시험 범위 밖이다. [실행 시험](../../tests/integration/test_postgres_sync_failover_live.py)은 `SOVA_TEST_SYNC_FAILOVER=1`에서 실행된다.
+
+### 개인 AWS EC2와 Linux VM 간 호스트 장애 복구
+
+별도 EC2의 PostgreSQL 17을 주 DB로 사용하고, 이 Mac의 Linux VM에 물리 대기 DB를 준비한다. AWS 접속은 시험 태그를 적용한 EC2 Instance Connect와 호스트 키를 고정한 SSH 포워딩을 사용한다. 대기 DB는 `verify-full`과 시험 전용 CA로 주 DB를 확인한다. 복제 권한은 이 시험에서만 생성한 한 역할과 EC2 내부 루프백으로 제한한다. 앱 데이터의 가용성은 승격 뒤 DB에 남은 주문·업무 작업·멱등 기록과 새 쓰기로 확인한다.
+
+첫 실행은 대기 DB 준비 시간이 초과됐다. 두 번째 실행에서는 빠른 체크포인트를 적용했으나 초기 백업의 추가 연결이 시간 초과됐다. 두 실행 모두 주 DB 장애 주입이나 대기 DB 승격 전에 종료됐으며, 각 실행이 만든 AWS 자원을 정리했다. 이후 기존 백업 연결로 필요한 WAL도 함께 받도록 바꿨다. 대기 DB가 시작된 뒤 별도로 동기 스트리밍을 연결한다. 변경한 백업과 `remote_apply` 복제는 로컬 PostgreSQL 두 개로 먼저 확인했다.
+
+| 세 번째 실행 관측 | 결과 |
+| --- | --- |
+| AWS EC2와 VM의 PostgreSQL 버전·장애 경계 | PostgreSQL 17, AWS Debian x86-64에서 로컬 aarch64 Linux VM으로 물리 복제 |
+| 장애 전 | TLS 동기 상태와 `remote_apply`를 확인했다. 커밋 확인한 32개 주문의 업무·멱등 결과가 마지막 기준점까지 재생됐다. |
+| EC2 종료 | 종료 요청부터 AWS의 `terminated` 확인까지 16.039초 |
+| 대기 DB 승격 | 주문 32/32건과 업무·멱등 결과 보존, 유실·중복 0건 |
+| 새 쓰기 | 종료 요청 후 16.869초에 앱 DB 역할로 새 SQL 쓰기 성공 |
+
+16.869초는 이 시험의 DB 복구 실측값이다. 실제 앱의 새 DB 연결과 HTTPS 주문 경로 복구, 네트워크 분할, 운영 자동 승격은 후속 인수 대상이다.
+
+실환경 시험 1개가 512.06초에 통과했다. 종료 뒤 왕복 시험과 호스트 복구 시도 세 건의 실행 태그를 각각 다시 조회했다. EC2·볼륨·접속 엔드포인트·게이트웨이·서브넷·보안 그룹·VPC가 모두 0개였다. 임시 AWS 역할과 로컬 시험 DB 컨테이너도 회수했다. 최종 집계 JSON SHA-256 `d0fffdc8fb7bec02b7cecd0a2eff570411fc2e8d4041e8ccea41990bcc343936`.
+
+[호스트 장애 시험](../../tests/integration/test_postgres_cross_host_failover_live.py)은 `SOVA_TEST_AWS_PG_FAILOVER_ARTIFACTS`에 새 비공개 경로를 지정했을 때만 실행된다. `desktop-linux`의 사전 반입 PostgreSQL 17 이미지와 개인 계정용 AWS CLI가 필요하다. 시험이 직접 종료하는 대상은 현재 실행 태그와 인스턴스 ID를 모두 확인한 임시 EC2이며, 종료 상태를 읽은 뒤에만 로컬 승격을 시도한다.
