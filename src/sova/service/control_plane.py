@@ -16,7 +16,7 @@ an execution lease (``sova.service.worker``).
 """
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from enum import StrEnum
 import json
 
@@ -262,6 +262,8 @@ class ControlPlane:
                   "policy_digest": policy, "authorizes_execution": False}
         if policy is None:
             return result | {"state": "unbound"}
+        if utc(self.clock()) >= plan.valid_until:
+            return result | {"state": "expired"}
         coordinator, store = self._coordinator(tenant, application_id)
         if coordinator.protection is None:
             return result | {"state": "unavailable"}
@@ -270,6 +272,9 @@ class ControlPlane:
             held = store.active_hold(application_id)
         except ContractError:
             return result | {"state": "unavailable"}
+        deadline = min(plan.valid_until, datetime.fromisoformat(report["valid_until"]))
+        if utc(self.clock()) >= deadline:
+            return result | {"state": "expired"}
         checks = [
             {"requirement_id": row["requirement_id"], "required": row["required"],
              "source": row["source"]["state"], "target": row["target"]["state"],
@@ -277,7 +282,7 @@ class ControlPlane:
             for row in report["requirements"]
         ]
         return result | {"state": "held" if held else ("satisfied" if report["accepted"] else "blocked"),
-                         "evaluated_at": report["assessed_at"], "valid_until": report["valid_until"],
+                         "evaluated_at": report["assessed_at"], "valid_until": deadline.isoformat(),
                          "checks": checks}
 
     def register(self, principal, kind, subject_id, document, *, expected_revision):

@@ -228,6 +228,9 @@ def test_missing_protection_does_not_burn_the_next_step(postgres_database, now, 
     assert h["route"].get() == business["names"]["tgt"]
     with business["connect"](business["names"]["tgt"]) as conn:
         assert conn.execute("SELECT count(*) FROM orders").fetchone() == (50,)
+    h["plane"].clock = lambda: h["plan"].valid_until
+    expired = h["plane"].plan_protection(auditor, h["app"], h["plan"].plan_id)
+    assert expired["state"] == "expired" and "checks" not in expired
 
 
 def test_revocation_after_route_reservation_is_recorded_and_requires_failback(

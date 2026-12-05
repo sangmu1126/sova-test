@@ -25,6 +25,11 @@ describe("protected cutover read model", () => {
     );
   });
 
+  it("renders an expired plan without carrying forward its evidence snapshot", () => {
+    const data = { ...frame(), state: "expired", checks: undefined };
+    expect(checkProtection(data, "plan", "a".repeat(64)).state).toBe("expired");
+  });
+
   it.each([
     { state: "satisfied" },
     { authorizes_execution: true },

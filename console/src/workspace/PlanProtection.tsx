@@ -14,6 +14,7 @@ const summary = {
   satisfied: "현재 근거 충족",
   blocked: "근거 미충족",
   held: "보안 보류",
+  expired: "계획 또는 근거 유효기간 만료",
   unbound: "정책 미연결",
   unavailable: "현재 근거를 확인할 수 없음",
 };
@@ -56,10 +57,15 @@ export function checkProtection(raw: unknown, plan: string, digest: string) {
     return data;
   if (!/^[0-9a-f]{64}$/.test(data.policy_digest || ""))
     throw new Error(message);
-  if (data.state === "unavailable" && data.checks === undefined) return data;
+  if (
+    (data.state === "unavailable" || data.state === "expired") &&
+    data.checks === undefined
+  )
+    return data;
   if (
     data.state === "unbound" ||
     data.state === "unavailable" ||
+    data.state === "expired" ||
     !Array.isArray(data.checks) ||
     data.checks.length < 7 ||
     data.checks.length > 64 ||
