@@ -15,16 +15,17 @@ import ssl
 import subprocess
 from threading import Event
 import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi.responses import JSONResponse
 import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 import pytest
 
-from postgres_business import Route
 from qualification_orders import application, serve
 from qualification_postgres import certificates
 from sova.adapters.ed25519_evidence import Ed25519EvidenceSigner
@@ -34,9 +35,15 @@ from sova.adapters.postgres_physical_recovery import (
     PROMOTE, ROUTE, PhysicalRecoveryBinding, ec2_is_terminated,
     promote_registered_standby, read_standby_state,
 )
+from sova.adapters.postgres_physical_recovery_route import (
+    PhysicalRecoveryRouteRegistration, PostgresPhysicalRecoveryRoute,
+)
 from sova.adapters.postgres_plans import PostgresLifecycleRepository
+from sova.adapters.postgres_security_routes import PostgresSecurityRoutes
 from sova.adapters.postgres_signed_evidence import PostgresSignedEvidence
 from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
+from sova.application.operation_delivery import SQSPhaseWorker
+from sova.application.outbox import OutboxRelay
 from sova.domain.contracts import ContractError, ResourceScope, canonical_json
 from sova.domain.evidence import EvidenceRecord, RevisionSet, VerificationResult
 from sova.domain.operations import OperationRequest
@@ -46,6 +53,8 @@ from sova.domain.verifier_registry import VerifierTrustChange
 from sova.qualification.bounded_orders import BoundedOrderClient, CompletionBudget
 from sova.qualification.requests import OrderIntent, RequestJournal
 from sova.service.physical_recovery import PhysicalRecoveryWorker, RegisteredPhysicalRecovery
+from sova.service.physical_recovery_delivery import PhysicalRecoveryDelivery
+from sova.service.schema import grant_recovery_route_writer
 
 DIR = os.environ.get("SOVA_TEST_AWS_PG_FAILOVER_ARTIFACTS")
 pytestmark = [pytest.mark.aws_live, pytest.mark.skipif(not DIR, reason="Personal EC2 failover is opt-in")]
@@ -58,6 +67,7 @@ CLIENTS = 8
 def test_distinct_host_failover_preserves_remote_apply_transactions(tmp_path, postgres_database):
     from aws_direct_trial import ACCOUNT, REGION, AWSPeer, wait_for
     from aws_native_trial import aws_order_source
+    from aws_recovery_queue import recovery_queue
 
     prefix = "sova-cross-host-" + uuid4().hex[:12]
     root = Path(DIR).absolute()
@@ -81,6 +91,36 @@ hostssl source_orders {RECOVERY_ACTOR} 0.0.0.0/0 scram-sha-256
     http_tls = tmp_path / "https"
     http_tls.mkdir(mode=0o700)
     certificates(http_tls)
+    route_scope = ResourceScope("personal", prefix, "entry", prefix + "-route")
+    route_reader_role = "recovery_reader_" + uuid4().hex
+    route_writer_role = "recovery_writer_" + uuid4().hex
+    ledger_dsn, ledger_role = postgres_database
+
+    def ledger_connect():
+        return psycopg.connect(ledger_dsn, user=ledger_role)
+
+    with psycopg.connect(ledger_dsn, autocommit=True) as admin:
+        for role in (route_reader_role, route_writer_role):
+            admin.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT").format(
+                sql.Identifier(role)))
+        reader = sql.Identifier(route_reader_role)
+        admin.execute(sql.SQL("GRANT USAGE ON SCHEMA sova_control TO {}").format(reader))
+        admin.execute(sql.SQL("GRANT SELECT ON sova_control.security_routes TO {}").format(reader))
+        grant_recovery_route_writer(admin, route_writer_role)
+    route_store = PostgresSecurityRoutes(ledger_connect, tenant_id="personal")
+    route_read_store = PostgresSecurityRoutes(lambda: psycopg.connect(ledger_dsn, user=route_reader_role), tenant_id="personal")
+    route_write_store = PostgresSecurityRoutes(lambda: psycopg.connect(ledger_dsn, user=route_writer_role), tenant_id="personal")
+    route_registration = PhysicalRecoveryRouteRegistration(route_scope, "aws", "onprem", 1)
+    before_route = route_store.register(prefix, route_scope.resource_id, route_registration.source_environment)
+    assert before_route == {"environment_id": "aws", "revision": 1, "plan_digest": None}
+    bound_reader = None
+
+    def active_database():
+        if bound_reader is not None:
+            return bound_reader.selection()
+        if route_read_store.get(prefix, route_scope.resource_id) == before_route:
+            return "source"
+        return None
 
     def docker(*args, stdin=None, check=True, timeout=60):
         proc = subprocess.run(["docker", "--context", "desktop-linux", *args], input=stdin,
@@ -120,6 +160,7 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
             source, record = stack.enter_context(aws_order_source(root, run=prefix, tenant="personal", token=token,
                                                                   allow_temporary_role=True, replication_trial=True))
             cloud = AWSPeer(root, record["run_id"], "default")
+            transport = stack.enter_context(recovery_queue(cloud, record))
             peer, = cloud.instances()
             instance = record["instance"]
             assert peer["InstanceId"] == instance and peer["State"]["Name"] == "running"
@@ -176,11 +217,12 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
                                            host=target_host, port=port_mapping.split(":")[1], connect_timeout=2)
                 recovery_dsn = make_conninfo(target_dsn, user=RECOVERY_ACTOR, password=recovery_password)
                 source_dsn = make_conninfo(source.cli_dsn("source", "source_orders", source.app), connect_timeout=2)
-                route = Route("source")
                 database_dsns = {"source": source_dsn, "target": target_dsn}
 
                 def connect_as(side, role):
                     assert role == source.app
+                    if side not in database_dsns:
+                        raise psycopg.OperationalError("No admitted writer route")
                     return psycopg.connect(database_dsns[side], target_session_attrs="read-write")
 
                 with connect_as("source", source.app) as writer:
@@ -190,8 +232,22 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
                                           "WHERE pid=pg_backend_pid()").fetchone() == (True, True)
                 with pytest.raises(psycopg.OperationalError):
                     connect_as("target", source.app)
-                app = application({"app": source.app, "connect_as": connect_as}, route,
+                app = application({"app": source.app, "connect_as": connect_as}, SimpleNamespace(get=active_database),
                                   {"tenant_id": "personal", "run_id": prefix}, token)
+
+                @app.get("/ready")
+                def writer_readiness():
+                    try:
+                        selected = active_database()
+                        with connect_as(selected, source.app) as conn:
+                            ready, = conn.execute("SELECT NOT pg_is_in_recovery() AND NOT "
+                                                  "(current_setting('transaction_read_only')::boolean)").fetchone()
+                    except psycopg.Error:
+                        ready = False
+                    if not ready:
+                        return JSONResponse({}, status_code=503)
+                    return JSONResponse({}, headers={"x-sova-side": selected})
+
                 origin = stack.enter_context(serve(app, certificate=http_tls / "server/server.pem",
                                                    key=http_tls / "server/server-key.pem"))
                 client = stack.enter_context(httpx.Client(base_url=origin, trust_env=False, timeout=5,
@@ -224,7 +280,6 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
             assert owned_containers() == [prefix]
 
             binding_scope = ResourceScope("personal", prefix, "onprem", prefix + "-db")
-            route_scope = ResourceScope("personal", prefix, "entry", prefix + "-route")
             with psycopg.connect(recovery_dsn) as conn:
                 before = read_standby_state(conn)
             binding = PhysicalRecoveryBinding(binding_scope, route_scope, ACCOUNT, REGION, instance,
@@ -232,20 +287,27 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
             until = datetime.now(UTC) + timedelta(minutes=5)
             binding_revision = binding.steps[0].expected_revision
             plan = LifecyclePlan("db-recovery", "personal", prefix, "recovery-planner", PlanPurpose.RECOVERY,
-                RevisionSet(binding_revision, binding_revision, binding_revision, binding_revision),
+                RevisionSet(binding_revision, route_registration.fingerprint, binding_revision, binding_revision),
                 until, binding.steps, (binding.obligation,), source.source_digest.removeprefix("sha256:"),
                 "Personal EC2 outage qualification")
-            ledger_dsn, ledger_role = postgres_database
-            def ledger_connect():
-                return psycopg.connect(ledger_dsn, user=ledger_role)
+            def observe_route():
+                response = client.get("/ready")
+                return response.headers.get("x-sova-side") if response.status_code == 200 else None
+
+            bound_reader = PostgresPhysicalRecoveryRoute(route_read_store, binding, plan, route_registration,
+                                                         observe=observe_route)
+            route = PostgresPhysicalRecoveryRoute(route_write_store, binding, plan, route_registration,
+                                                  observe=observe_route)
 
             repo = PostgresLifecycleRepository(ledger_connect, tenant_id="personal")
             repo.save_plan(plan)
             approval_id = "recovery-approval"
             approval = PlanApproval(plan.fingerprint, "recovery-approver", plan.purpose, until)
             repo.save_approval(prefix, plan.plan_id, approval_id, approval)
-            PostgresOperationRepository(repo).submit(OperationRequest("personal", prefix, "recovery-operation", plan.plan_id,
-                plan.fingerprint, approval_id, 1, "recovery-operator", prefix))
+            operations = PostgresOperationRepository(repo)
+            op = "recovery-operation"
+            operations.submit(OperationRequest("personal", prefix, op, plan.plan_id, plan.fingerprint, approval_id, 1,
+                                               "recovery-operator", prefix))
             promotions = []
 
             def state():
@@ -273,23 +335,22 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
                     return RegisteredPhysicalRecovery(binding, lambda: ec2_is_terminated(cloud.ec2, binding),
                                                       state, promote_once, route, ready)
 
-            def builder(*, interrupt_after_promotion=False):
-                def governance(_plan, _now):
-                    if interrupt_after_promotion and promotions:
-                        raise ContractError("Fixture interrupted owner after confirmed promotion")
-                    return until
-
-                return PhysicalRecoveryWorker(repo, registration_for=register, evidence_issuer=signer.issuer_id,
-                    authenticate_approval=authenticate_approval, governance_guard=governance)
-
-            op = "recovery-operation"
-            first_worker = builder(interrupt_after_promotion=True)
-            assert first_worker.drive(prefix, op, owner_id="first-recovery-worker")["status"] == "waiting_for_terminal_fence"
+            worker = PhysicalRecoveryWorker(repo, registration_for=register, evidence_issuer=signer.issuer_id,
+                authenticate_approval=authenticate_approval, governance_guard=lambda _plan, _now: until)
+            consumer = SQSPhaseWorker(transport, PhysicalRecoveryDelivery(worker), defer_seconds=5)
+            relay = OutboxRelay(operations, transport)
+            event = operations.get_event(prefix, op)
+            sent = relay.publish_one(prefix, "recovery-relay")
+            assert sent.event_id == event.event_id
+            assert relay.publish_one(prefix, "recovery-relay") is None
+            pending = consumer.poll_once(owner_id="recovery-worker", wait_seconds=8)
+            assert not pending.acknowledge and pending.status == "waiting_for_terminal_fence"
             assert not promotions and route.get() == "source"
             started = time.monotonic()
             cloud.ec2.terminate_instances(InstanceIds=[instance])
             wait_for(lambda: ec2_is_terminated(cloud.ec2, binding), bool, seconds=150)
             fenced = time.monotonic()
+            assert route.selection() == "source" and route.get() is None
             observed_at = datetime.now(UTC)
             observation = binding.check_standby(state(), in_recovery=True)
             facts = {"fence": "terminated", "binding": binding_revision, **asdict(observation)}
@@ -340,18 +401,20 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
                 clients = client_pool.submit(client_wave)
                 assert all_rejected.wait(10), "Each independent client's first request must observe the outage"
                 rejected = time.monotonic()
-                with pytest.raises(ContractError, match="interrupted owner"):
-                    first_worker.drive(prefix, op, owner_id="first-recovery-worker")
-                assert len(promotions) == 1 and route.get() == "source"
-                outcome = builder().drive(prefix, op, owner_id="replacement-recovery-worker")
-                assert outcome["status"] == "recovery_effects_confirmed" and set(outcome["receipts"]) == {PROMOTE, ROUTE}
+                outcome = consumer.poll_once(owner_id="recovery-worker", wait_seconds=20)
+                assert outcome.acknowledge and outcome.status == "recovery_effects_confirmed"
+                assert set(outcome.result["receipts"]) == {PROMOTE, ROUTE}
                 assert len(promotions) == 1
                 route_seconds = round(time.monotonic() - started, 3)
                 results = clients.result(timeout=30)
-            with repo.transaction() as ledger:
-                ledger_epoch, = ledger.execute("SELECT epoch FROM sova_control.app_execution WHERE application_id=%s",
-                                               (prefix,)).fetchone()
-            assert ledger_epoch == 2
+            assert route.get() == "target"
+            assert route_read_store.get(prefix, route_scope.resource_id) == {
+                "environment_id": "onprem", "revision": 2, "plan_digest": plan.fingerprint,
+            }
+            resent = transport.publish(event)
+            assert resent.event_id == sent.event_id and resent.message_id != sent.message_id
+            duplicate = consumer.poll_once(owner_id="replacement-recovery-worker", wait_seconds=8)
+            assert duplicate == outcome and len(promotions) == 1
             assert len(results) == CLIENTS and all(row["result"] == "CONFIRMED" for row in results)
             first_read = client.get("/orders", params={"customer": "cloud-failover", "idempotency_key": "trial-1"})
             assert first_read.status_code == 200 and first_read.json() == receipts[0]
@@ -377,7 +440,9 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
                                   "initial_503_clients": len(initial_rejected), "final_client_failures": 0,
                                   "verified_recovery_evidence_from_postgres": True,
                                   "client_max_completion_ms": max(row["elapsed_ms"] for row in results),
-                                  "promotion_mutations": len(promotions), "recovered_ledger_epoch": ledger_epoch,
+                                  "promotion_mutations": len(promotions),
+                                  "sqs_outbox_deferred_before_fence": True, "sqs_duplicate_acknowledged": True,
+                                  "postgres_bound_https_route": True,
                                   "same_app_origin": True, "client_replayed_key_once": True,
                                   "http_503_before_promotion_seconds": round(rejected - started, 3),
                                   "fencing_seconds": round(fenced - started, 3),

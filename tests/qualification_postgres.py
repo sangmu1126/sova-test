@@ -375,19 +375,25 @@ def main():
             report['browser_executable_sha256'] = hashlib.sha256(args.browser_executable.read_bytes()).hexdigest()
     if args.suite == "physical-recovery":
         tests = ["tests/integration/test_postgres_physical_recovery_worker.py", "tests/integration/test_postgres_execution.py",
-                 "tests/integration/test_lifecycle_plans.py", "tests/unit/test_postgres_physical_recovery.py"]
+                 "tests/integration/test_lifecycle_plans.py", "tests/integration/test_operation_delivery.py",
+                 "tests/unit/test_postgres_physical_recovery.py", "tests/unit/test_sqs_operations.py"]
         measured_sources.extend([*(root / test for test in tests), root / "tests/postgres_fixtures.py",
                                  root / "src/sova/service/physical_recovery.py",
                                  root / "src/sova/service/physical_recovery_delivery.py",
                                  root / "src/sova/adapters/postgres_physical_recovery.py",
                                  root / "src/sova/adapters/postgres_physical_recovery_route.py",
                                  root / "src/sova/adapters/postgres_security_routes.py",
+                                 root / "src/sova/adapters/sqs_operations.py",
+                                 root / "src/sova/application/operation_delivery.py",
                                  root / "src/sova/service/schema.py",
                                  root / "src/sova/adapters/postgres_effects.py", root / "src/sova/application/plans.py"])
         if args.aws_recovery_artifacts:
             tests.append("tests/integration/test_postgres_cross_host_failover_live.py")
             measured_sources.extend([root / tests[-1], root / "infra/personal-journey/aws_native_trial.py",
                                      root / "infra/personal-journey/aws_direct_trial.py",
+                                     root / "infra/personal-journey/aws_recovery_queue.py",
+                                     root / "src/sova/application/outbox.py",
+                                     root / "src/sova/qualification/order_app.py",
                                      root / "infra/personal-journey/gcp_rke2_canary.py"])
     if args.suite == 'history':
         tests = ['tests/integration/test_workspace_change_history.py',
@@ -524,9 +530,12 @@ def main():
                 if code == 0 and args.aws_recovery_artifacts:
                     raw = (args.aws_recovery_artifacts / "result.json").read_bytes()
                     recovery = json.loads(raw)
-                    if not recovery.get("aws_cleanup_verified") or not recovery.get("failover", {}).get(
-                        "verified_recovery_evidence_from_postgres"
-                    ):
+                    failover = recovery.get("failover", {})
+                    if (not all(recovery.get(key) is True for key in ("aws_cleanup_verified", "sqs_cleanup_verified"))
+                            or not all(failover.get(key) is True for key in (
+                                "verified_recovery_evidence_from_postgres", "sqs_outbox_deferred_before_fence",
+                                "sqs_duplicate_acknowledged", "postgres_bound_https_route",
+                            ))):
                         raise RuntimeError("AWS recovery run did not complete and clean its real resources")
                     report["aws_recovery_artifact_sha256"] = hashlib.sha256(raw).hexdigest()
                 report["database_filesystem_usage"] = docker(
