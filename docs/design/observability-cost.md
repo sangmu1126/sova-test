@@ -25,6 +25,14 @@ trace는 샘플링되고 일부 요청은 계측되지 않을 수 있다. 관측
 
 ## 배치 제안과 폐쇄 루프
 
+### 2026-12-05 온프레미스 추정비 API와 화면
+
+감사 조회용 앱 등록에 `onprem_tco: {"file": "/절대/경로/비공개-추정서.json", "environment_id": "vm"}`을 선택적으로 추가한다. 입력은 스키마 `version: 1`, `tenant_id`, `application_id`, `environment_id`, 통화, 기간(`period_hours`), `workload_sha256`, `slo_sha256`, 관측·만료 시각(`observed_at`, `valid_until`), 배분 근거(`allocation_ref`), `compute`, `recurring`을 포함한다.
+
+`compute`는 `hardware_purchase`, `rated_lifetime_hours`, `allocation_share`, 앱에 배분된 실측 `measured_kwh`, `electricity_rate`, `source_ref`, `source_sha256`을 받는다. `recurring`에는 `storage`, `network`, `backup`, `operations`, `shared`의 같은 기간 금액과 출처(`amount`, `source_ref`, `source_sha256`)가 모두 필요하다. 수치 입력은 소수 문자열이다. 운영 인력과 지원 비용은 `operations`에 귀속하고 이미 계산한 항목을 공유 비용에 중복 포함하지 않는다.
+
+콘솔은 총 운영비와 감가상각·전력을 분리한다. 앱이나 환경이 다르거나 비용 항목이 누락되면 미확인, 기한이 지나면 과거 기록으로 표시한다. 금액 비교는 별도로 같은 부하·SLO·기간·통화를 증명해야 한다. 이번 검증은 합성 비용 입력을 사용했다. 실제 전력·장비 원가·공급자 청구는 운영자가 제공한 기록에서 수집해야 한다.
+
 보안·레지던시·가용성·기능·지연·용량을 필수 조건으로 먼저 평가한다. 통과한 후보만 동일 기간·부하·서비스 수준으로 비용을 비교한다. 절감액 범위·가격 신뢰도·전환 비용·회수 기간·감도와 탈락 이유를 제시한다.
 
 `관측 → 조건 충족의 지속 확인 → 후보 비교 → 비용/위험 검토 → 승인 → 이전 → 효과 검증`을 따른다. hysteresis·최소 유지 시간·cooldown·횟수/금액/범위 한도로 왕복 이동을 막는다. 비용 지표만으로 쓰기 이전을 즉시 실행하지 않는다. 자동 실행은 정확한 정책·기한·한도 내 사전 승인된 경로만 허용한다.

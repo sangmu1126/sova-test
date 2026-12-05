@@ -20,6 +20,7 @@ from sova.service.destination_capabilities import (
     read_destination_capabilities,
 )
 from sova.service.direct_cloud_reads import read_cross_cloud
+from sova.service.onprem_cost import read_onprem_cost
 
 
 class OperationalReadModels:
@@ -33,7 +34,7 @@ class OperationalReadModels:
         self.entries, self.clock = {}, clock
         for row in entries:
             required = {"tenant_id", "application_id", "health", "cost"}
-            if type(row) is not dict or set(row) - {"cross_cloud", "destination_capabilities"} != required:
+            if type(row) is not dict or set(row) - {"cross_cloud", "destination_capabilities", "onprem_tco"} != required:
                 raise ContractError("Exact read-model registration fields required")
             key = tuple(identifier(row[k], k) for k in ("tenant_id", "application_id"))
             if key in self.entries:
@@ -87,6 +88,12 @@ class OperationalReadModels:
                 check_capability_registration(capabilities)
                 if type(capabilities["file"]) is not str or not Path(capabilities["file"]).is_absolute():
                     raise ContractError("Operator-selected capability path required")
+            onprem = row.get("onprem_tco")
+            if onprem is not None:
+                if (type(onprem) is not dict or set(onprem) != {"file", "environment_id"}
+                        or type(onprem["file"]) is not str or not Path(onprem["file"]).is_absolute()):
+                    raise ContractError("Operator-selected on-prem cost source required")
+                identifier(onprem["environment_id"])
             self.entries[key] = row
 
     @classmethod
@@ -273,4 +280,6 @@ class OperationalReadModels:
             out["destination_capabilities"] = read_destination_capabilities(
                 entry["destination_capabilities"], key, now, self._load,
             )
+        if entry is not None and entry.get("onprem_tco") is not None:
+            out["onprem_tco"] = read_onprem_cost(entry["onprem_tco"], key, now, self._load)
         return out

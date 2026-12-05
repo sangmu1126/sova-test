@@ -3,6 +3,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { DestinationCapabilities } from "./DestinationCapabilities";
 import { checkedObservations } from "./OperationalPanel";
+import { OnPremCost } from "./OnPremCost";
 const make = () => ({
   version: 1,
   tenant_id: "t",
@@ -52,6 +53,59 @@ describe("operational measurements never authorize execution", () => {
     const row = make();
     row.health.samples[0].duration_ms = Infinity;
     expect(() => checkedObservations(row, "t", "a")).toThrow();
+  });
+  it("keeps on-prem costs separate from billed amounts and marks expiry", () => {
+    const entry = {
+      ...make(),
+      onprem_tco: {
+        state: "fresh",
+        environment_id: "vm",
+        kind: "estimated",
+        currency: "USD",
+        period_hours: "720",
+        total: "21.23",
+        depreciation: "12.0",
+        electricity: "8.0",
+        excluding_depreciation: "9.23",
+        items: [
+          "compute",
+          "storage",
+          "network",
+          "backup",
+          "operations",
+          "shared",
+        ].map((category, index) => ({
+          category,
+          amount: ["20", "0.25", "0.25", "0.25", "0.25", "0.23"][index],
+        })),
+        observed_at: "2026-11-20T00:00:00Z",
+        valid_until: "2026-11-20T00:05:00Z",
+        record_sha256: "b".repeat(64),
+        comparison_authorized: false,
+      },
+    };
+    const value = checkedObservations(entry, "t", "a");
+    expect(value.cost.amount).toBeNull();
+    const html = renderToStaticMarkup(
+      createElement(OnPremCost, {
+        data: value.onprem_tco!,
+        tick: Date.parse("2026-11-20T00:05:01Z"),
+      }),
+    );
+    expect(html).toContain("과거 기록");
+    expect(html).toContain("감가상각 제외 운영비");
+    expect(() =>
+      checkedObservations(
+        {
+          ...entry,
+          onprem_tco: { ...entry.onprem_tco, total: "0" },
+        },
+        "t",
+        "a",
+      ),
+    ).toThrow();
+    entry.onprem_tco.items[0].category = "storage";
+    expect(() => checkedObservations(entry, "t", "a")).toThrow();
   });
 });
 
