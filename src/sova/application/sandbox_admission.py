@@ -1,6 +1,9 @@
 """Harbor result admission boundary; runner integration remains separately owned."""
 
-from sova.domain.sandbox_artifacts import assess_sandbox_artifact
+from sova_security.contracts.authority import require_accept, require_authentication
+
+from sova.domain.sandbox import SandboxRequest
+from sova.domain.sandbox_artifacts import SandboxArtifact, assess_sandbox_artifact
 from sova.domain.contracts import ContractError
 from sova.domain.evidence import EvidenceRecord
 
@@ -24,9 +27,11 @@ class SandboxArtifactAdmission:
     def assess(
         self, actor, request, artifact, evidence, *, policy_digest, environment_digest
     ):
-        self.authorize(actor, request.scope, "sandbox:review-artifact")
-        self.authenticate_request(request)
-        self.authenticate_artifact(artifact)
+        if not isinstance(request, SandboxRequest) or not isinstance(artifact, SandboxArtifact):
+            raise ContractError("Typed sandbox request and output required")
+        require_accept(self.authorize, actor, request.scope, "sandbox:review-artifact")
+        require_authentication(self.authenticate_request, request)
+        require_authentication(self.authenticate_artifact, artifact)
         if (
             type(evidence) is not tuple
             or len(evidence) > 4096
@@ -34,7 +39,8 @@ class SandboxArtifactAdmission:
         ):
             raise ContractError("Bounded immutable sandbox evidence required")
         for record in evidence:
-            self.authenticate_evidence(record)
+            require_authentication(self.authenticate_evidence, record)
+        require_accept(self.authorize, actor, request.scope, "sandbox:review-artifact")
         return assess_sandbox_artifact(
             request,
             artifact,

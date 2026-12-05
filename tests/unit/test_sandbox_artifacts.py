@@ -108,9 +108,9 @@ def test_revoked_issuer_blocks_admission_before_any_success(prepared, now):
     request, artifact, evidence = prepared
     authority = Mock(side_effect=ContractError("revoked"))
     service = SandboxArtifactAdmission(
-        authorize=Mock(),
-        authenticate_request=Mock(),
-        authenticate_artifact=Mock(),
+        authorize=Mock(return_value=None),
+        authenticate_request=Mock(return_value=None),
+        authenticate_artifact=Mock(return_value=None),
         authenticate_evidence=authority,
         clock=lambda: now,
     )
@@ -124,6 +124,33 @@ def test_revoked_issuer_blocks_admission_before_any_success(prepared, now):
             environment_digest="2" * 64,
         )
     assert authority.call_count == 1
+
+
+@pytest.mark.parametrize("callback", ["authorize", "authenticate_request", "authenticate_artifact", "authenticate_evidence"])
+def test_refused_sandbox_artifact_cannot_be_advanced(prepared, now, callback):
+    checks = dict.fromkeys(("authorize", "authenticate_request", "authenticate_artifact",
+                           "authenticate_evidence"), lambda *_: None)
+    checks[callback] = lambda *_: False
+    service = SandboxArtifactAdmission(clock=lambda: now, **checks)
+    with pytest.raises(ContractError, match="did not accept"):
+        service.assess("reviewer", *prepared, policy_digest="1" * 64, environment_digest="2" * 64)
+
+
+def test_proof_predating_the_actual_sandbox_artifact_never_counts(prepared, now):
+    request, artifact, evidence = prepared
+    older = replace(evidence[0], observed_at=artifact.created_at - timedelta(seconds=1))
+    result = assess((request, artifact, (older, *evidence[1:])), now)
+    assert not result["eligible_for_approval"]
+
+
+def test_sandbox_role_is_rechecked_after_verifier_work(prepared, now):
+    authorization = Mock(side_effect=[True, False])
+    service = SandboxArtifactAdmission(
+        authorize=authorization, authenticate_request=lambda _: None,
+        authenticate_artifact=lambda _: None, authenticate_evidence=lambda row: row, clock=lambda: now,
+    )
+    with pytest.raises(ContractError, match="boundary"):
+        service.assess("reviewer", *prepared, policy_digest="1" * 64, environment_digest="2" * 64)
 
 
 def test_image_repository_alias_does_not_hide_identical_agent_and_verifier_bytes(

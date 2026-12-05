@@ -11,6 +11,7 @@ import hashlib
 from sova.domain.contracts import ContractError, canonical_json, digest, identifier, utc
 from sova.domain.evidence import (
     Gate,
+    EvidenceRecord,
     RevisionSet,
     VerificationObligation,
     evaluate_gate,
@@ -103,13 +104,14 @@ def assess_sandbox_artifact(
         raise ContractError("Agent and independent verifier images must differ")
     if not artifact.created_at <= now < artifact.valid_until <= request.valid_until:
         raise ContractError("Artifact expired, future, or outlives request")
-    if type(evidence) is not tuple:
+    if type(evidence) is not tuple or len(evidence) > 4096 or any(not isinstance(item, EvidenceRecord) for item in evidence):
         raise ContractError("Immutable independent evidence required")
     revisions = RevisionSet(
         artifact.source_digest, artifact.fingerprint, policy_digest, environment_digest
     )
     decision = evaluate_gate(
-        Gate.CHANGE, artifact_obligations(request), evidence, revisions, now=now
+        Gate.CHANGE, artifact_obligations(request),
+        tuple(item for item in evidence if item.observed_at >= artifact.created_at), revisions, now=now,
     )
     return {
         "eligible_for_approval": decision.accepted,

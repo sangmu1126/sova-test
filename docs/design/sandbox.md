@@ -41,3 +41,5 @@ prompt injection, 악성 archive/path, fork·디스크·메모리 고갈, egress
 `SandboxRequest.fingerprint`는 scope·source/tests·agent/verifier 이미지·timeout·만료 전체를 결합한다. 반환 artifact는 `request_digest`와 source/patch/tests/image digest를 포함해야 한다. 저장소 이름이 달라도 agent/verifier의 image digest가 같으면 거부한다. 요청·patch·산출물·테스트 변경은 이전 근거를 무효화한다.
 
 허용/거부 근거의 발행자와 폐기는 별도 callback이 인증한다. `eligible_for_approval`는 실행 권한이 아니다. Harbor runner는 계속 팀원 담당이며 이 계약을 runner 성공 코드나 실제 egress 시험 완료로 대체하지 않는다.
+
+개인 Sova의 산출물 검토 경계는 요청·산출물·검증 증거에 대한 거부 응답을 차단으로 처리한다. 검증기가 산출물 생성 전에 관측한 증거는 판정에 사용하지 않으며, 독립 검증 뒤 검토자 역할을 다시 확인한다. 회귀 시험에서 거부 응답, 오래된 관측, 검토 중 권한 회수에 따른 차단을 확인했다.
