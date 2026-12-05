@@ -1,8 +1,9 @@
 """Run MQ-02/MQ-03 against a run-owned PostgreSQL container with verified TLS.
 
-Uses an explicitly selected cached image ID; never pulls, resets the shared
-kind environment, changes kubeconfig, or touches a cloud account. All database
-state and certificates are disposable. This is isolation for testing, not a
+Uses an explicitly selected cached image ID and leaves the shared kind
+environment and kubeconfig alone. The optional physical recovery trial uses
+disposable personal AWS resources. All database state and certificates are
+disposable. This is isolation for testing, not a
 production PostgreSQL deployment. Test roles share a run-owned TLS client
 certificate; individual customer workload authentication is not qualified.
 """
@@ -170,6 +171,8 @@ def main():
                         help="Opt in to one disposable personal AWS host failure using a new private directory")
     parser.add_argument("--aws-recovery-lose-promotion-reply", action="store_true",
                         help="Also exercise read-only takeover after a promotion response is lost")
+    parser.add_argument("--aws-recovery-signed-settlement", action="store_true",
+                        help="Use an independent signed observation for the lost reply trial")
     parser.add_argument("--aws-recovery-service-process", action="store_true",
                         help="Run the packaged recovery consumer in independent processes")
     parser.add_argument("--http-mode", choices=("cold_deferred", "prepared_deferred", "prepared_bounded", "ready_deferred", "ready_bounded", "ready_backpressure"))
@@ -201,6 +204,8 @@ def main():
         parser.error("AWS recovery requires the physical-recovery suite and a separate new private directory")
     if args.aws_recovery_lose_promotion_reply and not args.aws_recovery_artifacts:
         parser.error("Losing a promotion reply requires the disposable AWS recovery trial")
+    if args.aws_recovery_signed_settlement and not args.aws_recovery_lose_promotion_reply:
+        parser.error("Signed settlement requires the lost promotion reply trial")
     if args.aws_recovery_service_process and (
             not args.aws_recovery_artifacts or args.aws_recovery_lose_promotion_reply):
         parser.error("The service-process recovery trial requires its own disposable AWS run")
@@ -558,6 +563,8 @@ def main():
                 env["SOVA_TEST_AWS_PG_FAILOVER_ARTIFACTS"] = str(args.aws_recovery_artifacts.resolve())
                 if args.aws_recovery_lose_promotion_reply:
                     env["SOVA_TEST_AWS_PG_FAILOVER_LOST_REPLY"] = "1"
+                if args.aws_recovery_signed_settlement:
+                    env["SOVA_TEST_AWS_PG_FAILOVER_SIGNED_SETTLEMENT"] = "1"
                 if args.aws_recovery_service_process:
                     env["SOVA_TEST_AWS_PG_FAILOVER_SERVICE"] = "1"
             if args.browser_tools:
@@ -611,6 +618,8 @@ def main():
                             "lost_promotion_reply", "mutation_blocked_before_settlement", "original_receipt_recovered",
                     )):
                         raise RuntimeError("AWS recovery run did not prove lost-reply settlement")
+                    if args.aws_recovery_signed_settlement and not failover.get("independent_settlement_readback"):
+                        raise RuntimeError("AWS recovery did not prove independent settlement validation")
                     if args.aws_recovery_service_process and (
                         failover.get("service_processes") != 3 or not failover.get("service_duplicate_acknowledged")
                     ):

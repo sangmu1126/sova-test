@@ -48,6 +48,7 @@ from sova.application.operation_delivery import SQSPhaseWorker
 from sova.application.outbox import OutboxRelay
 from sova.domain.contracts import ContractError, ResourceScope, canonical_json
 from sova.domain.evidence import EvidenceRecord, RevisionSet, VerificationResult
+from sova.domain.execution import pending_digest
 from sova.domain.operations import OperationRequest
 from sova.domain.plans import LifecyclePlan, PlanApproval, PlanPurpose
 from sova.domain.signed_evidence import VerifierTrust
@@ -56,12 +57,14 @@ from sova.qualification.bounded_orders import BoundedOrderClient, CompletionBudg
 from sova.qualification.requests import OrderIntent, RequestJournal
 from sova.service.physical_recovery import PhysicalRecoveryWorker, RegisteredPhysicalRecovery
 from sova.service.physical_recovery_delivery import PhysicalRecoveryDelivery
+from sova.service.physical_recovery_settlement import VERIFIER as SETTLEMENT_VERIFIER, SignedPhysicalRecoverySettlement
 from sova.service.quiescence import KubernetesWorkerQuiescence
 from sova.service.schema import grant_recovery_route_writer
 
 DIR = os.environ.get("SOVA_TEST_AWS_PG_FAILOVER_ARTIFACTS")
 LOSE_REPLY = os.environ.get("SOVA_TEST_AWS_PG_FAILOVER_LOST_REPLY") == "1"
 USE_SERVICE = os.environ.get("SOVA_TEST_AWS_PG_FAILOVER_SERVICE") == "1"
+SIGNED_SETTLEMENT = os.environ.get("SOVA_TEST_AWS_PG_FAILOVER_SIGNED_SETTLEMENT") == "1"
 pytestmark = [pytest.mark.aws_live, pytest.mark.skipif(not DIR, reason="Personal EC2 failover is opt-in")]
 ROLE = "sova_trial_replica"
 APP = "sova_trial_standby"
@@ -358,6 +361,11 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
                 if (name, uid) == ("recovery-first", prior_uid) else None,
                 requests_settled=remote_settled, clock=repo.clock,
             ) if LOSE_REPLY else None
+            if SIGNED_SETTLEMENT:
+                settlement_signer = Ed25519EvidenceSigner(Ed25519PrivateKey.generate(),
+                    issuer_id="settlement-observer", key_id="settlement-test-key")
+                quiescence = SignedPhysicalRecoverySettlement(repo, plan=plan, scope=binding.standby,
+                    operation_id=op, issuer_id=settlement_signer.issuer_id, public_key=settlement_signer.public_key_hex)
             worker = PhysicalRecoveryWorker(repo, registration_for=register, evidence_issuer=signer.issuer_id,
                 authenticate_approval=authenticate_approval, governance_guard=lambda _plan, _now: until,
                 quiescence=quiescence)
@@ -428,13 +436,34 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
 
                 wait_for(expired, bool, seconds=100)
                 assert provider_returned.is_set() and prior_task_ended.is_set()
+                if SIGNED_SETTLEMENT:
+                    unsigned = consumer.poll_once(owner_id="before-settlement-signature", wait_seconds=20)
+                    assert not unsigned.acknowledge and unsigned.status == "waiting_for_effect_reconciliation"
+                    assert previous_effect() == (original_fingerprint, "unknown") and route.selection() == "source"
+                    with repo.transaction() as conn:
+                        owner, epoch = conn.execute("""SELECT owner_id,epoch FROM sova_control.app_execution
+                            WHERE application_id=%s AND operation_id=%s""", (prefix, op)).fetchone()
+                    assert remote_settled(owner_id=owner)
+                    settlement_artifact = PostgresEvidenceObservations(ledger_connect, tenant_id="personal").record(
+                        prefix, quiescence.obligation, {"operation_id": op, "owner_id": owner, "epoch": epoch,
+                            "plan_digest": plan.fingerprint, "pending_effects_digest": pending_digest((original_fingerprint,)),
+                            "previous_worker_stopped": prior_task_ended.is_set(), "remote_requests_settled": provider_returned.is_set()})
+                    at = observed_database_time(ledger_connect)
+                    settlement_trust = VerifierTrust(settlement_signer.issuer_id, settlement_signer.key_id,
+                        settlement_signer.public_key_hex, (binding.standby,), (SETTLEMENT_VERIFIER,), at, until)
+                    PostgresVerifierRegistry(ledger_connect, tenant_id="personal", application_id=prefix).publish(
+                        VerifierTrustChange("personal", prefix, 1, settlement_trust, "settlement-requester",
+                            "settlement-approver", "Pin the independent verifier for the lost reply trial", at, until))
+                    settlement = EvidenceRecord("previous-mutation-settled", quiescence.obligation, binding.standby,
+                        plan.revisions, SETTLEMENT_VERIFIER, at, until, VerificationResult.PASS, "settled-effect", settlement_artifact)
+                    PostgresSignedEvidence(ledger_connect, tenant_id="personal").save_envelope(settlement_signer.sign(settlement, issued_at=at))
 
             initial_rejected = set()
             all_rejected = Event()
-            # A cold replacement includes process startup and AWS authentication.
-            # Keep the same time deadline and give lookup/resubmit pairs room to
-            # reach it before the separate attempt ceiling stops them.
-            budget = CompletionBudget(seconds=30, max_attempts=24 if USE_SERVICE else 16, attempt_seconds=4,
+            # Cold startup and independent settlement do additional reads. Keep
+            # the same time deadline and give lookup/resubmit pairs room to reach
+            # it before the separate attempt ceiling stops them.
+            budget = CompletionBudget(seconds=30, max_attempts=24 if USE_SERVICE or SIGNED_SETTLEMENT else 16, attempt_seconds=4,
                                       backoff_seconds=.2, max_backoff_seconds=.8, retry_floor_seconds=.2)
 
             def client_wave():
@@ -547,6 +576,8 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
             if LOSE_REPLY:
                 record["failover"].update(lost_promotion_reply=True, mutation_blocked_before_settlement=True,
                                           original_receipt_recovered=True)
+            if SIGNED_SETTLEMENT:
+                record["failover"]["independent_settlement_readback"] = True
             if USE_SERVICE:
                 record["failover"].update(service_processes=service.processes, service_duplicate_acknowledged=True)
             print(json.dumps(record["failover"], sort_keys=True), flush=True)
