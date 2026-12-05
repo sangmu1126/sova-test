@@ -582,6 +582,7 @@ def exercise_cutover(*, fixture_path, source, app_ca, source_ca, source_admin, r
         with CutoverTraffic(
             continuity_dir, origin=client_origin, ca=edge_certs[0],
             run=run, tenant=tenant, token=client_token, before=before, after=after, gateway=GATEWAY,
+            clients=int(os.environ.get("SOVA_TEST_NATIVE_CONTINUITY_CLIENTS", "2")),
         ) as traffic:
             outcome = run_driver(action)
             assert traffic.switched.wait(15), "No client confirmation on the new route"

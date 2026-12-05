@@ -36,12 +36,16 @@ def private_json(path, value):
 
 
 class CutoverTraffic:
-    def __init__(self, root, *, origin, ca, run, tenant, token, before, after, gateway=False):
+    def __init__(self, root, *, origin, ca, run, tenant, token, before, after, gateway=False,
+                 clients=CLIENTS):
+        if type(clients) is not int or not 1 <= clients <= 8:
+            raise ValueError("Continuity profile requires 1 to 8 clients")
         self.directory = Path(root) / before
         self.directory.mkdir(mode=0o700)
         self.origin, self.ca, self.token = origin, ca, token
         self.run, self.tenant, self.before, self.after = run, tenant, before, after
         self.gateway = gateway
+        self.clients = clients
         self.budget = SINGLE_ATTEMPT if gateway else BUDGET
         self.events, self.results = [], []
         self.ready, self.switched, self.stopping = Event(), Event(), Event()
@@ -65,7 +69,7 @@ class CutoverTraffic:
 
     def _run(self):
         try:
-            profile = {"budget": asdict(self.budget), "clients": CLIENTS, "think_seconds": THINK_SECONDS,
+            profile = {"budget": asdict(self.budget), "clients": self.clients, "think_seconds": THINK_SECONDS,
                        "initial_side": self.before, "final_side": self.after}
             fingerprint = hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
             journal = RequestJournal.create(self.directory / "client.sqlite", run_id=self.run,
@@ -103,7 +107,7 @@ class CutoverTraffic:
         async with httpx.AsyncClient(
             verify=ssl.create_default_context(cadata=self.ca),
             trust_env=False,
-            limits=httpx.Limits(max_connections=CLIENTS, max_keepalive_connections=0),
+            limits=httpx.Limits(max_connections=self.clients, max_keepalive_connections=0),
             event_hooks={"response": [record_gateway_response]} if self.gateway else None,
         ) as transport:
             client = BoundedOrderClient(
@@ -121,7 +125,7 @@ class CutoverTraffic:
                     await asyncio.sleep(THINK_SECONDS)
                 raise AssertionError("The test exhausted its fixed number of submissions")
 
-            await asyncio.gather(*(lane(n) for n in range(CLIENTS)))
+            await asyncio.gather(*(lane(n) for n in range(self.clients)))
 
     def summary(self):
         destination = [event for event in self.events if event["status"] == 200 and event["side"] == self.after]
@@ -132,10 +136,12 @@ class CutoverTraffic:
         )
         first_failures = sum(event["sequence"] == 1 and event["status"] != 200 for event in self.events)
         failed = sum(result["result"] != "CONFIRMED" for result in self.results)
-        maximum = max(result["elapsed_ms"] for result in self.results)
+        latencies = sorted(result["elapsed_ms"] for result in self.results)
+        maximum = latencies[-1]
         return {"logical_orders": len(self.results), "initial_failures": first_failures,
                 "fenced_503_attempts": len(maintenance), "final_failures": failed,
                 "gateway_waited_orders": held_by_gateway, "client_attempt_limit": self.budget.max_attempts,
+                "clients": self.clients, "p95_completion_ms": latencies[(95 * len(latencies) + 99) // 100 - 1],
                 "max_completion_ms": maximum, "deadline_ms": self.budget.seconds * 1000,
                 "client_budget_met": failed == 0 and maximum <= self.budget.seconds * 1000}
 
