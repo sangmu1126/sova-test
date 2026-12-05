@@ -45,9 +45,17 @@ def recovery_queue(peer, record):
         raise ContractError("Recovery trial queue names already exist")
 
     def create(queue_name, attributes):
-        created = client.create_queue(
-            QueueName=queue_name, Attributes={"SqsManagedSseEnabled": "true", **attributes}, tags=tags,
-        )
+        def request():
+            try:
+                return client.create_queue(
+                    QueueName=queue_name, Attributes={"SqsManagedSseEnabled": "true", **attributes}, tags=tags,
+                )
+            except ClientError as error:
+                if error.response["Error"]["Code"] in {"InternalFailure", "Throttling", "RequestThrottled"}:
+                    return None
+                raise
+
+        created = wait_for(request, bool, seconds=75)
         if created["QueueUrl"] != owned[queue_name]:
             raise ContractError("AWS returned an unregistered recovery queue")
 
