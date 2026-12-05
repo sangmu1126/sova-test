@@ -33,6 +33,18 @@ IAM과 Kubernetes RBAC를 같은 설정으로 취급하지 않는다. 공통 보
 
 이 목록은 구현된 provider probe 목록이 아니다. 아직 이 전체 프로필의 운영 자격을 통과하지 않았으며, 이름이 맞는 임의 근거를 발행해 통과시키면 안 된다. 시험용 단일 목적 프로필도 전체 프로덕션 프로필과 구분한다.
 
+### PostgreSQL TLS 상대 검증
+
+독립 검증기는 정책에 등록된 PostgreSQL IP·포트·DNS 이름·CA 번들로만 접속한다. 이 네 값의 해시를 해당 보호 항목의 `configuration_digest`로 고정한다. 정상 검증, 잘못된 호스트명 거부, 신뢰 CA가 없을 때의 거부, 동일 서버의 정상 재확인을 모두 통과해야 한다. 인증서 오류로 거부됐는지 확인하고, 응답 유실이나 시간 초과는 `UNKNOWN`으로 남긴다. TLS 시작을 명시적으로 거부하거나 정상 조건에서 인증서 검증이 실패하면 `FAIL`을 남긴다.
+
+```sh
+sova observe-postgres-tls --side source \
+  --policy policy.json --policy-digest "$SOVA_APPROVED_PROTECTION_DIGEST" \
+  --peer postgres-peer.json --ca-file postgres-ca.pem
+```
+
+`postgres-peer.json`에는 `address`, `port`, `hostname` 세 값만 넣는다. 정책, 접속 설정, 공개 CA 파일을 검증기 소유의 비공개 파일로 둔다. 명령은 비밀번호나 SQL을 전송하지 않는다. 출력의 관측을 보관하고 별도 키를 가진 검증자가 미서명 근거에 서명한 뒤 기존 `/attestations`로 제출한다. 양쪽 인증서를 정상 확인하고 각 부정 대조에서 기대한 거부를 얻은 실측은 로컬 PostgreSQL 17 두 인스턴스에서 검증했다. 고객 환경의 등록과 수집·서명 배치는 별도 인수한다.
+
 ## 실행 연결
 
 `ProtectionParityGuard`는 서버가 제공한 정책·프로필·현재 revision·발행자 인증·활성 보류로 판정한다. 요청자는 공급자나 인증 함수를 고를 수 없다. 근거 인증 후 정책과 revision을 다시 읽고, 감사 기록 후에도 기한·보류·revision 변경을 검사한다. 등록되지 않은 실행 자원은 차단한다.

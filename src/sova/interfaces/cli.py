@@ -93,6 +93,12 @@ def main(argv=None):
         "--aws-profile",
         help="Existing operator AWS profile; credentials are never accepted in registration JSON",
     )
+    tls_probe = commands.add_parser(
+        "observe-postgres-tls", help="Measure a registered PostgreSQL TLS peer for an independent verifier",
+    )
+    for option in ("policy", "policy-digest", "peer", "ca-file"):
+        tls_probe.add_argument("--" + option, required=True)
+    tls_probe.add_argument("--side", choices=("source", "target"), required=True)
     for command, action in (("onprem-vm-inspect", "Inspect"),
                             ("onprem-vm-prepare", "Prepare and inspect")):
         vm = commands.add_parser(
@@ -103,6 +109,25 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         now = datetime.now(timezone.utc)
+        if args.command == "observe-postgres-tls":
+            from sova.adapters.protection_codec import decode_protection_policy
+            from sova.adapters.tls_protection_probe import observe_postgres_tls, PostgresTLSPeer, REQUIREMENT
+            from sova.domain.signed_evidence import evidence_document
+
+            policy = decode_protection_policy(json_document(private_text(args.policy, limit=131072), 131072))
+            if policy.fingerprint != args.policy_digest:
+                raise ContractError("TLS observation policy digest differs from operator pin")
+            candidates = [req for req in policy.requirements if req.requirement_id == REQUIREMENT]
+            if len(candidates) != 1:
+                raise ContractError("Missing TLS protection requirement")
+            config = json_document(private_text(args.peer, limit=4096))
+            if type(config) is not dict or set(config) != {"address", "port", "hostname"}:
+                raise ContractError("Exact registered TLS peer configuration required")
+            endpoint = getattr(candidates[0], args.side)
+            peer = PostgresTLSPeer(endpoint.scope, ca_pem=private_text(args.ca_file), **config)
+            artifact, evidence = observe_postgres_tls(policy, args.side, peer, lambda: datetime.now(timezone.utc))
+            print(json.dumps({"observation": artifact, "unsigned_evidence": evidence_document(evidence)}, indent=2))
+            return 0 if str(evidence.result) == "pass" else 1
         if args.command in {"onprem-vm-inspect", "onprem-vm-prepare"}:
             from sova.adapters.linux_vm_runtime import LinuxVmOciRuntime
             from sova.adapters.registration.registry_codec import decode
