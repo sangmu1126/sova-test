@@ -168,6 +168,8 @@ def main():
                         help="MQ-02, service, runtime API, or worker process/fault qualification checks")
     parser.add_argument("--aws-recovery-artifacts", type=Path,
                         help="Opt in to one disposable personal AWS host failure using a new private directory")
+    parser.add_argument("--aws-recovery-lose-promotion-reply", action="store_true",
+                        help="Also exercise read-only takeover after a promotion response is lost")
     parser.add_argument("--http-mode", choices=("cold_deferred", "prepared_deferred", "prepared_bounded", "ready_deferred", "ready_bounded", "ready_backpressure"))
     parser.add_argument("--browser-tools", type=Path)
     parser.add_argument("--browser-executable", type=Path)
@@ -195,6 +197,8 @@ def main():
     if args.aws_recovery_artifacts and (args.suite != "physical-recovery" or args.aws_recovery_artifacts.exists()
             or args.aws_recovery_artifacts.resolve() == args.artifacts.resolve()):
         parser.error("AWS recovery requires the physical-recovery suite and a separate new private directory")
+    if args.aws_recovery_lose_promotion_reply and not args.aws_recovery_artifacts:
+        parser.error("Losing a promotion reply requires the disposable AWS recovery trial")
     if (args.suite in ('pool', 'pool-lifecycle')) != (args.pool_source is not None):
         parser.error('Only the pool suites require --pool-source')
     if args.pool_source and not (args.pool_source / 'psycopg_pool-3.3.3.dist-info/METADATA').is_file():
@@ -382,6 +386,8 @@ def main():
                                  root / "tests/qualification_fixture_clock.py",
                                  root / "src/sova/service/physical_recovery.py",
                                  root / "src/sova/service/physical_recovery_delivery.py",
+                                 root / "src/sova/service/quiescence.py",
+                                 root / "src/sova/application/execution_recovery.py",
                                  root / "src/sova/adapters/postgres_physical_recovery.py",
                                  root / "src/sova/adapters/postgres_physical_recovery_route.py",
                                  root / "src/sova/adapters/postgres_security_routes.py",
@@ -539,6 +545,8 @@ def main():
             if args.aws_recovery_artifacts:
                 env["PYTHONPATH"] += os.pathsep + str(root / "infra/personal-journey")
                 env["SOVA_TEST_AWS_PG_FAILOVER_ARTIFACTS"] = str(args.aws_recovery_artifacts.resolve())
+                if args.aws_recovery_lose_promotion_reply:
+                    env["SOVA_TEST_AWS_PG_FAILOVER_LOST_REPLY"] = "1"
             if args.browser_tools:
                 env.update(SOVA_TEST_RECOVERY_BROWSER_TOOLS=str(args.browser_tools),
                            SOVA_TEST_RECOVERY_BROWSER_EXECUTABLE=str(args.browser_executable),
@@ -586,6 +594,10 @@ def main():
                                 "sqs_duplicate_acknowledged", "postgres_bound_https_route",
                             ))):
                         raise RuntimeError("AWS recovery run did not complete and clean its real resources")
+                    if args.aws_recovery_lose_promotion_reply and not all(failover.get(key) is True for key in (
+                            "lost_promotion_reply", "mutation_blocked_before_settlement", "original_receipt_recovered",
+                    )):
+                        raise RuntimeError("AWS recovery run did not prove lost-reply settlement")
                     report["aws_recovery_artifact_sha256"] = hashlib.sha256(raw).hexdigest()
                 report["database_filesystem_usage"] = docker(
                     "exec", container, "df", "-k", "/var/lib/postgresql/data").splitlines()

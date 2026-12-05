@@ -31,6 +31,7 @@ from sova.domain.signed_evidence import VerifierTrust
 from sova.domain.verifier_registry import VerifierTrustChange
 from sova.service.physical_recovery import PhysicalRecoveryWorker, RegisteredPhysicalRecovery
 from sova.service.physical_recovery_delivery import PhysicalRecoveryDelivery
+from sova.service.quiescence import KubernetesWorkerQuiescence
 from sova.service.schema import grant_recovery_route_writer
 
 
@@ -82,7 +83,10 @@ def recovery(postgres_database):
         PostgresSignedEvidence(connect, tenant_id=tenant).save_envelope(signer.sign(record, issued_at=at))
 
     live = SimpleNamespace(fenced=False, state=PostgresRecoveryState("123456", True, 2, "0/FF"), calls=0,
-                           revoke_on_promotion=False)
+                           revoke_on_promotion=False, lose_promotion_response=False, prior_worker_running=True,
+                           remote_settled=False)
+    prior_uid = str(uuid4())
+    live.prior_owner = f"recovery-first.{prior_uid}.abcd1234"
     route = Route("source")
 
     def promote():
@@ -91,6 +95,8 @@ def recovery(postgres_database):
         if live.revoke_on_promotion:
             registry.publish(replace(change, revision=2, trust=replace(trust, revoked=True),
                                      approved_at=observed_database_time(connect)))
+        if live.lose_promotion_response:
+            raise TimeoutError("Provider finished promotion before losing the response")
         return True
 
     def authorize(current_plan, current_approval):
@@ -102,23 +108,38 @@ def recovery(postgres_database):
                  lambda: not live.state.in_recovery) if (asked_tenant, asked_app) == (tenant, app) else None)
 
     def worker():
+        quiescence = KubernetesWorkerQuiescence(
+            pod_running=lambda name, uid: live.prior_worker_running if (name, uid) == ("recovery-first", prior_uid) else None,
+            requests_settled=lambda **bound: live.remote_settled and bound["owner_id"] == live.prior_owner,
+            clock=now,
+        )
         return PhysicalRecoveryWorker(repo, registration_for=registration, evidence_issuer=signer.issuer_id,
-                                      authenticate_approval=authorize, governance_guard=lambda *_: deadline)
+                                      authenticate_approval=authorize, governance_guard=lambda *_: deadline,
+                                      quiescence=quiescence)
 
     def drive(owner="one"):
         return worker().drive(app, "operation", owner_id=owner)
 
-    def deliver(*, forged=False):
+    def deliver(*, forged=False, owner="delivery"):
         event = operations.get_event(app, "operation")
         if forged:
             event = replace(event, event_id="forged-event")
-        return PhysicalRecoveryDelivery(worker()).handle(event, owner_id="delivery")
+        return PhysicalRecoveryDelivery(worker()).handle(event, owner_id=owner)
 
     def effects():
         with repo.transaction() as conn:
             return dict(conn.execute("SELECT command_document->>'step_id',status FROM sova_control.effects "
                                      "WHERE application_id=%s", (app,)).fetchall())
 
+    def expire_previous_lease():
+        with repo.transaction() as conn:
+            changed = conn.execute(
+                """UPDATE sova_control.app_execution SET valid_until=clock_timestamp()-interval '1 millisecond'
+                WHERE application_id=%s AND owner_id=%s""", (app, live.prior_owner),
+            )
+            assert changed.rowcount == 1
+
+    live.expire_previous_lease = expire_previous_lease
     return live, route, add_evidence, drive, effects, deliver
 
 
@@ -164,6 +185,26 @@ def test_event_is_acknowledged_only_after_both_stored_recovery_receipts(recovery
     add_evidence(durable_lsn="0/FE")
     assert deliver() == finished and live.calls == 1 and route.get() == "target"
 
+
+def test_lost_promotion_reply_waits_for_quiescence_and_only_reads_the_prior_effect(recovery):
+    live, route, add_evidence, _, effects, deliver = recovery
+    live.fenced = live.lose_promotion_response = True
+    add_evidence()
+    lost = deliver(owner=live.prior_owner)
+    assert not lost.acknowledge and lost.status == "waiting_for_effect_reconciliation"
+    assert effects() == {PROMOTE: "unknown"} and live.calls == 1 and route.get() == "source"
+
+    assert deliver().status == "waiting_for_worker"
+    live.expire_previous_lease()
+    assert deliver() == lost
+    live.prior_worker_running = False
+    assert deliver() == lost and effects() == {PROMOTE: "unknown"}
+
+    live.remote_settled = True
+    finished = deliver()
+    assert finished.acknowledge and set(finished.result["receipts"]) == {PROMOTE, ROUTE}
+    assert deliver() == finished and live.calls == 1 and route.get() == "target"
+    assert effects() == {PROMOTE: "confirmed_applied", ROUTE: "confirmed_applied"}
 
 def test_durable_route_requires_serving_readback_and_refuses_out_of_band_change(postgres_database):
     dsn, role = postgres_database

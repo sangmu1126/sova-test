@@ -90,9 +90,14 @@ class PostgresRecoveryState:
 
 def ec2_is_terminated(ec2, binding):
     """The authorized, read-only AWS adapter never issues a stop or termination."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
     if ec2.meta.region_name != binding.source_region:
         raise ContractError("AWS source readback region differs from the recovery binding")
-    response = ec2.describe_instances(InstanceIds=[binding.source_instance])
+    try:
+        response = ec2.describe_instances(InstanceIds=[binding.source_instance])
+    except (BotoCoreError, ClientError):
+        return False
     reservations = response.get("Reservations", [])
     if response.get("NextToken") or len(reservations) != 1:
         return False

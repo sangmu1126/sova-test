@@ -13,13 +13,15 @@ from sova.adapters.postgres_physical_recovery import (
 )
 from sova.adapters.postgres_signed_evidence import PostgresSignedEvidence
 from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
-from sova.application.effects import EffectExecutor
+from sova.application.effects import EffectExecutor, UncertainEffect
+from sova.application.execution_recovery import ExecutionRecovery
 from sova.application.plans import ApprovedPlanExecutor
 from sova.application.stored_plans import StoredPlanExecutor
-from sova.domain.contracts import ContractError, EffectStatus, identifier
+from sova.domain.contracts import ContractError, EffectCommand, EffectStatus, ExecutionPermit, identifier
 from sova.domain.plans import PlanPurpose
-from sova.ports.execution import RecoveryRequired
+from sova.ports.execution import ExecutionBusy, RecoveryRequired
 from sova.ports.plans import RecordNotFound
+from sova_security.contracts.authority import require_accept
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,7 +35,8 @@ class RegisteredPhysicalRecovery:
 
 
 class PhysicalRecoveryWorker:
-    def __init__(self, lifecycle, *, registration_for, evidence_issuer, authenticate_approval, governance_guard):
+    def __init__(self, lifecycle, *, registration_for, evidence_issuer, authenticate_approval, governance_guard,
+                 quiescence=None):
         if not all(callable(f) for f in (registration_for, authenticate_approval, governance_guard)):
             raise ContractError("Operator registration, approval authority and independent governance are required")
         self.lifecycle = lifecycle
@@ -42,6 +45,54 @@ class PhysicalRecoveryWorker:
         self.registration_for = registration_for
         self.issuer = identifier(evidence_issuer)
         self.authenticate_approval, self.governance_guard = authenticate_approval, governance_guard
+        if quiescence is not None and not all(callable(getattr(quiescence, name, None))
+                                              for name in ("prove", "authenticate")):
+            raise ContractError("Registered recovery quiescence verifier required")
+        self.quiescence = quiescence
+
+    def _effects(self, lease, registered, plan):
+        journal = PostgresEffectJournal(self.ownership, lease)
+        adapter = PostgresPhysicalRecovery(registered.binding, plan, journal,
+            source_terminal=registered.source_terminal, standby_state=registered.standby_state,
+            promote=registered.promote, route=registered.route, target_ready=registered.target_ready)
+        effects = EffectExecutor(journal, authorize=journal.authorize, clock=self.lifecycle.clock,
+                                 before_dispatch=adapter.require_dispatch)
+        return effects, adapter
+
+    def _settle_issued_effect(self, plan, operation_id, owner_id, registered):
+        if self.quiescence is None:
+            return False
+        app = plan.application_id
+        with self.lifecycle.transaction() as conn:
+            rows = conn.execute(
+                """SELECT fingerprint,command_document FROM sova_control.effects
+                WHERE tenant_id=%s AND application_id=%s AND operation_id=%s
+                  AND status IN ('in_flight','unknown') LIMIT 2""",
+                (plan.tenant_id, app, operation_id),
+            ).fetchall()
+            pending = self.ownership.pending(conn, app)
+        if len(rows) != 1 or pending != (rows[0][0],):
+            return False
+        fingerprint, document = rows[0]
+        command = EffectCommand.from_document(document)
+        if (command.step_id not in (PROMOTE, ROUTE) or command.fingerprint != fingerprint
+                or command != plan.command(command.step_id, operation_id=operation_id,
+                                           epoch=command.fencing_epoch)):
+            raise ContractError("Unresolved recovery effect differs from its immutable planned command")
+        proof = self.quiescence.prove(self.lifecycle, plan.tenant_id, app, operation_id, pending)
+        if proof is None:
+            return False
+        recovery = ExecutionRecovery(self.ownership, authenticate_proof=lambda current: (
+            require_accept(self.quiescence.authenticate, current)))
+        lease = recovery.acquire(proof, owner_id, lease_seconds=60)
+        effects, adapter = self._effects(lease, registered, plan)
+        permit = ExecutionPermit(command.scope, operation_id, plan.fingerprint, fingerprint,
+                                 command.fencing_epoch, lease.valid_until)
+        observed = effects.reconcile(command, permit, adapter)
+        if observed.status != EffectStatus.APPLIED:
+            return False
+        self.ownership.release(lease)
+        return True
 
     def drive(self, application_id, operation_id, *, owner_id):
         request = self.operations.get(application_id, operation_id).request
@@ -88,14 +139,20 @@ class PhysicalRecoveryWorker:
         except RecordNotFound:
             return {"operation_id": operation_id, "status": "waiting_for_recovery_evidence"}
         authenticate_evidence(evidence[0])
-        lease = self.ownership.acquire(application_id, operation_id, owner_id, lease_seconds=90)
+        def acquire():
+            return self.ownership.acquire(application_id, operation_id, owner_id, lease_seconds=90)
+
         try:
-            journal = PostgresEffectJournal(self.ownership, lease)
-            adapter = PostgresPhysicalRecovery(binding, plan, journal, source_terminal=registered.source_terminal,
-                standby_state=registered.standby_state, promote=registered.promote, route=registered.route,
-                target_ready=registered.target_ready)
-            effects = EffectExecutor(journal, authorize=journal.authorize, clock=self.lifecycle.clock,
-                                     before_dispatch=adapter.require_dispatch)
+            try:
+                lease = acquire()
+            except RecoveryRequired:
+                if not self._settle_issued_effect(plan, operation_id, owner_id, registered):
+                    return {"operation_id": operation_id, "status": "waiting_for_effect_reconciliation"}
+                lease = acquire()
+        except ExecutionBusy:
+            return {"operation_id": operation_id, "status": "waiting_for_worker"}
+        try:
+            effects, adapter = self._effects(lease, registered, plan)
             approved = ApprovedPlanExecutor(effects, required_obligations=lambda _: (obligation,),
                 authenticate_approval=self.authenticate_approval, authenticate_evidence=authenticate_evidence,
                 governance_guard=self.governance_guard, clock=self.lifecycle.clock)
@@ -108,6 +165,8 @@ class PhysicalRecoveryWorker:
                     raise ContractError("Physical recovery step is not confirmed")
                 receipts[step] = receipt.command.fingerprint
             return {"operation_id": operation_id, "status": "recovery_effects_confirmed", "receipts": receipts}
+        except UncertainEffect:
+            return {"operation_id": operation_id, "status": "waiting_for_effect_reconciliation"}
         finally:
             try:
                 self.ownership.release(lease)

@@ -55,9 +55,11 @@ from sova.qualification.bounded_orders import BoundedOrderClient, CompletionBudg
 from sova.qualification.requests import OrderIntent, RequestJournal
 from sova.service.physical_recovery import PhysicalRecoveryWorker, RegisteredPhysicalRecovery
 from sova.service.physical_recovery_delivery import PhysicalRecoveryDelivery
+from sova.service.quiescence import KubernetesWorkerQuiescence
 from sova.service.schema import grant_recovery_route_writer
 
 DIR = os.environ.get("SOVA_TEST_AWS_PG_FAILOVER_ARTIFACTS")
+LOSE_REPLY = os.environ.get("SOVA_TEST_AWS_PG_FAILOVER_LOST_REPLY") == "1"
 pytestmark = [pytest.mark.aws_live, pytest.mark.skipif(not DIR, reason="Personal EC2 failover is opt-in")]
 ROLE = "sova_trial_replica"
 APP = "sova_trial_standby"
@@ -310,6 +312,10 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
             operations.submit(OperationRequest("personal", prefix, op, plan.plan_id, plan.fingerprint, approval_id, 1,
                                                "recovery-operator", prefix))
             promotions = []
+            prior_uid = str(uuid4())
+            prior_owner = f"recovery-first.{prior_uid}.abcd1234"
+            prior_task_ended = Event()
+            provider_returned = Event()
 
             def state():
                 with psycopg.connect(recovery_dsn) as conn:
@@ -318,7 +324,11 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
             def promote_once():
                 promotions.append(True)
                 with psycopg.connect(recovery_dsn, autocommit=True) as conn:
-                    return promote_registered_standby(conn, binding, database="source_orders", role=RECOVERY_ACTOR)
+                    promoted = promote_registered_standby(conn, binding, database="source_orders", role=RECOVERY_ACTOR)
+                if LOSE_REPLY and promoted:
+                    provider_returned.set()
+                    raise TimeoutError("Trial discarded the reply after real PostgreSQL promotion")
+                return promoted
 
             def ready():
                 with connect_as("target", source.app) as conn:
@@ -336,8 +346,18 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
                     return RegisteredPhysicalRecovery(binding, lambda: ec2_is_terminated(cloud.ec2, binding),
                                                       state, promote_once, route, ready)
 
+            def remote_settled(**observed):
+                return (observed["owner_id"] == prior_owner and prior_task_ended.is_set() and provider_returned.is_set()
+                        and ec2_is_terminated(cloud.ec2, binding) and state().in_recovery is False)
+
+            quiescence = KubernetesWorkerQuiescence(
+                pod_running=lambda name, uid: not prior_task_ended.is_set()
+                if (name, uid) == ("recovery-first", prior_uid) else None,
+                requests_settled=remote_settled, clock=repo.clock,
+            ) if LOSE_REPLY else None
             worker = PhysicalRecoveryWorker(repo, registration_for=register, evidence_issuer=signer.issuer_id,
-                authenticate_approval=authenticate_approval, governance_guard=lambda _plan, _now: until)
+                authenticate_approval=authenticate_approval, governance_guard=lambda _plan, _now: until,
+                quiescence=quiescence)
             consumer = SQSPhaseWorker(consuming_transport, PhysicalRecoveryDelivery(worker), defer_seconds=5)
             relay = OutboxRelay(operations, publishing_transport)
             event = operations.get_event(prefix, op)
@@ -367,6 +387,31 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
                 VerifierTrustChange("personal", prefix, 1, trust, "observer-requester", "observer-approver",
                                     "Independent recovery verifier for one test", observed_at, until))
             PostgresSignedEvidence(ledger_connect, tenant_id="personal").save_envelope(envelope)
+            if LOSE_REPLY:
+                with ThreadPoolExecutor(max_workers=1) as prior:
+                    uncertain = prior.submit(consumer.poll_once, owner_id=prior_owner, wait_seconds=20).result(timeout=35)
+                prior_task_ended.set()
+                assert not uncertain.acknowledge and uncertain.status == "waiting_for_effect_reconciliation"
+                assert len(promotions) == 1 and state().in_recovery is False and route.selection() == "source"
+
+                def previous_effect():
+                    with repo.transaction() as conn:
+                        return conn.execute("""SELECT fingerprint,status FROM sova_control.effects
+                            WHERE application_id=%s AND command_document->>'step_id'=%s""", (prefix, PROMOTE)).fetchone()
+
+                original_fingerprint, status = previous_effect()
+                assert status == "unknown"
+                waiting = consumer.poll_once(owner_id="too-early-worker", wait_seconds=20)
+                assert not waiting.acknowledge and waiting.status == "waiting_for_worker"
+                assert route.selection() == "source" and previous_effect() == (original_fingerprint, "unknown")
+
+                def expired():
+                    with repo.transaction() as conn:
+                        return conn.execute("""SELECT valid_until<=clock_timestamp() FROM sova_control.app_execution
+                            WHERE application_id=%s AND owner_id=%s""", (prefix, prior_owner)).fetchone() == (True,)
+
+                wait_for(expired, bool, seconds=100)
+                assert provider_returned.is_set() and prior_task_ended.is_set()
 
             initial_rejected = set()
             all_rejected = Event()
@@ -405,6 +450,9 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
                 outcome = consumer.poll_once(owner_id="recovery-worker", wait_seconds=20)
                 assert outcome.acknowledge and outcome.status == "recovery_effects_confirmed"
                 assert set(outcome.result["receipts"]) == {PROMOTE, ROUTE}
+                if LOSE_REPLY:
+                    assert outcome.result["receipts"][PROMOTE] == original_fingerprint
+                    assert previous_effect() == (original_fingerprint, "confirmed_applied")
                 assert len(promotions) == 1
                 route_seconds = round(time.monotonic() - started, 3)
                 results = clients.result(timeout=30)
@@ -445,11 +493,14 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
                                   "sqs_outbox_deferred_before_fence": True, "sqs_duplicate_acknowledged": True,
                                   "postgres_bound_https_route": True,
                                   "same_app_origin": True, "client_replayed_key_once": True,
-                                  "http_503_before_promotion_seconds": round(rejected - started, 3),
+                                  "first_client_wave_503_seconds": round(rejected - started, 3),
                                   "fencing_seconds": round(fenced - started, 3),
                                   "route_readback_seconds": route_seconds,
                                   "existing_https_read_seconds": read_seconds,
                                   "repeat_https_write_seconds": new_write_seconds}
+            if LOSE_REPLY:
+                record["failover"].update(lost_promotion_reply=True, mutation_blocked_before_settlement=True,
+                                          original_receipt_recovered=True)
             print(json.dumps(record["failover"], sort_keys=True), flush=True)
     finally:
         if owned_containers() == [prefix]:

@@ -33,7 +33,10 @@ class PhysicalRecoveryDelivery:
         result = self.worker.drive(app, operation, owner_id=owner_id)
         if result.get("operation_id") != operation:
             raise ContractError("Recovery worker returned another operation")
-        if result.get("status") in {"waiting_for_terminal_fence", "waiting_for_recovery_evidence"}:
+        if result.get("status") in {
+            "waiting_for_terminal_fence", "waiting_for_recovery_evidence",
+            "waiting_for_worker", "waiting_for_effect_reconciliation",
+        }:
             return DeliveryOutcome(False, result["status"], operation)
         receipts = self._confirmed(plan, operation)
         if result.get("status") != "recovery_effects_confirmed" or receipts is None or result.get("receipts") != receipts:

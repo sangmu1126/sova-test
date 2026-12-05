@@ -3,6 +3,7 @@ from datetime import timedelta
 from types import SimpleNamespace
 import sqlite3
 
+from botocore.exceptions import ClientError, EndpointConnectionError
 from postgres_business import Route
 from psycopg.pq import TransactionStatus
 from support import permit_for
@@ -129,6 +130,17 @@ def test_ec2_fence_accepts_only_matching_owner_instance_region_and_terminal_stat
     with pytest.raises(ContractError, match="region"):
         ec2_is_terminated(ec2, binding)
 
+
+@pytest.mark.parametrize("error", [
+    EndpointConnectionError(endpoint_url="https://ec2.ap-northeast-2.amazonaws.com"),
+    ClientError({"Error": {"Code": "UnauthorizedOperation"}}, "DescribeInstances"),
+])
+def test_aws_readback_failure_does_not_confirm_a_source_fence(binding, error):
+    def unavailable(**_):
+        raise error
+
+    ec2 = SimpleNamespace(meta=SimpleNamespace(region_name=binding.source_region), describe_instances=unavailable)
+    assert ec2_is_terminated(ec2, binding) is False
 
 @pytest.mark.parametrize("mode,privileged,durable,allowed", [
     ("require", False, "0/FF", False), ("verify-full", True, "0/FF", False),
