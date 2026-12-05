@@ -26,6 +26,7 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 import pytest
 
+from qualification_fixture_clock import observed_database_time
 from qualification_orders import application, serve
 from qualification_postgres import certificates
 from sova.adapters.ed25519_evidence import Ed25519EvidenceSigner
@@ -160,7 +161,7 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
             source, record = stack.enter_context(aws_order_source(root, run=prefix, tenant="personal", token=token,
                                                                   allow_temporary_role=True, replication_trial=True))
             cloud = AWSPeer(root, record["run_id"], "default")
-            transport = stack.enter_context(recovery_queue(cloud, record))
+            publishing_transport, consuming_transport = stack.enter_context(recovery_queue(cloud, record))
             peer, = cloud.instances()
             instance = record["instance"]
             assert peer["InstanceId"] == instance and peer["State"]["Name"] == "running"
@@ -337,8 +338,8 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
 
             worker = PhysicalRecoveryWorker(repo, registration_for=register, evidence_issuer=signer.issuer_id,
                 authenticate_approval=authenticate_approval, governance_guard=lambda _plan, _now: until)
-            consumer = SQSPhaseWorker(transport, PhysicalRecoveryDelivery(worker), defer_seconds=5)
-            relay = OutboxRelay(operations, transport)
+            consumer = SQSPhaseWorker(consuming_transport, PhysicalRecoveryDelivery(worker), defer_seconds=5)
+            relay = OutboxRelay(operations, publishing_transport)
             event = operations.get_event(prefix, op)
             sent = relay.publish_one(prefix, "recovery-relay")
             assert sent.event_id == event.event_id
@@ -351,8 +352,8 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
             wait_for(lambda: ec2_is_terminated(cloud.ec2, binding), bool, seconds=150)
             fenced = time.monotonic()
             assert route.selection() == "source" and route.get() is None
-            observed_at = datetime.now(UTC)
             observation = binding.check_standby(state(), in_recovery=True)
+            observed_at = observed_database_time(ledger_connect)
             facts = {"fence": "terminated", "binding": binding_revision, **asdict(observation)}
             artifact = PostgresEvidenceObservations(ledger_connect, tenant_id="personal").record(
                 prefix, binding.obligation.obligation_id, facts)
@@ -411,7 +412,7 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
             assert route_read_store.get(prefix, route_scope.resource_id) == {
                 "environment_id": "onprem", "revision": 2, "plan_digest": plan.fingerprint,
             }
-            resent = transport.publish(event)
+            resent = publishing_transport.publish(event)
             assert resent.event_id == sent.event_id and resent.message_id != sent.message_id
             duplicate = consumer.poll_once(owner_id="replacement-recovery-worker", wait_seconds=8)
             assert duplicate == outcome and len(promotions) == 1

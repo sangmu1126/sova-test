@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 import re
 
 from aws_direct_trial import ACCOUNT, REGION, SDK, TAG, wait_for
-from botocore.config import Config
+from aws_recovery_queue_roles import recovery_queue_roles
 from botocore.exceptions import ClientError
 
 from sova.adapters.sqs_operations import SQSOperationTransport, SQSQueueRegistration
@@ -22,11 +22,12 @@ def recovery_queue(peer, record):
         raise ContractError("Use the registered personal test principal")
     now = datetime.now(UTC)
     name = f"sova-pg-recovery-{peer.run_id}"
+    role_arn = f"arn:aws:iam::{ACCOUNT}:role/sova-recovery/{name}"
     registration = SQSQueueRegistration(
-        ACCOUNT, REGION, name, name + "-dead", principal, principal,
+        ACCOUNT, REGION, name, name + "-dead", role_arn + "-publisher", role_arn + "-consumer",
         ("personal",), now, now + timedelta(minutes=30), max_receives=20,
     )
-    client = peer.session.client("sqs", config=SDK.merge(Config(read_timeout=25)), verify=True)
+    client = peer.session.client("sqs", config=SDK, verify=True)
     owned = {registration.queue_name: registration.queue_url, registration.dead_letter_name: registration.dead_letter_url}
     tags = {TAG: peer.run_id}
     record["sqs_cleanup_verified"] = False
@@ -54,24 +55,51 @@ def recovery_queue(peer, record):
         if candidate != registration:
             raise ContractError("Recovery queue registration differs")
 
+    def verify_initialized(transport):
+        try:
+            transport.verify()
+        except ClientError as error:
+            if error.response["Error"]["Code"] in {"AccessDenied", "AccessDeniedException"}:
+                return False
+            raise
+        return True
+
+    def require_denied(call):
+        try:
+            call()
+        except ClientError as error:
+            if error.response["Error"]["Code"] in {"AccessDenied", "AccessDeniedException"}:
+                return
+            raise
+        raise ContractError("A recovery queue identity has a forbidden capability")
+
     try:
-        create(registration.dead_letter_name, {
-            "MessageRetentionPeriod": "345600",
-            "RedriveAllowPolicy": canonical_json({
-                "redrivePermission": "byQueue", "sourceQueueArns": [registration.queue_arn],
-            }),
-        })
-        create(registration.queue_name, {
-            "Policy": canonical_json(registration.policy),
-            "MessageRetentionPeriod": "86400",
-            "VisibilityTimeout": str(registration.visibility_seconds),
-            "RedrivePolicy": canonical_json({
-                "deadLetterTargetArn": registration.dead_letter_arn, "maxReceiveCount": registration.max_receives,
-            }),
-        })
-        transport = SQSOperationTransport(registration, client, authenticate_registration=authenticate)
-        transport.verify()
-        yield transport
+        with recovery_queue_roles(peer, registration, principal, record) as clients:
+            create(registration.dead_letter_name, {
+                "MessageRetentionPeriod": "345600",
+                "RedriveAllowPolicy": canonical_json({
+                    "redrivePermission": "byQueue", "sourceQueueArns": [registration.queue_arn],
+                }),
+            })
+            create(registration.queue_name, {
+                "Policy": canonical_json(registration.policy),
+                "MessageRetentionPeriod": "86400",
+                "VisibilityTimeout": str(registration.visibility_seconds),
+                "RedrivePolicy": canonical_json({
+                    "deadLetterTargetArn": registration.dead_letter_arn, "maxReceiveCount": registration.max_receives,
+                }),
+            })
+            publisher = SQSOperationTransport(registration, clients["publisher"], authenticate_registration=authenticate)
+            consumer = SQSOperationTransport(registration, clients["consumer"], authenticate_registration=authenticate)
+            for transport in (publisher, consumer):
+                wait_for(lambda: verify_initialized(transport), bool, seconds=75)
+            require_denied(lambda: publisher.receive_one(wait_seconds=0))
+            require_denied(lambda: clients["consumer"].send_message(
+                QueueUrl=registration.queue_url, MessageBody="scope-check",
+            ))
+            require_denied(lambda: client.send_message(QueueUrl=registration.queue_url, MessageBody="scope-check"))
+            record["sqs_runtime_permission_denials"] = 3
+            yield publisher, consumer
     finally:
         for queue_name, registered_url in owned.items():
             url = lookup(queue_name)

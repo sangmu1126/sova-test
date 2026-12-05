@@ -10,6 +10,7 @@ import httpx
 from postgres_business import Route
 import psycopg
 from psycopg import sql
+from qualification_fixture_clock import observed_database_time
 from qualification_orders import serve
 import pytest
 
@@ -67,7 +68,7 @@ def recovery(postgres_database):
     trust = VerifierTrust(signer.issuer_id, signer.key_id, signer.public_key_hex, (standby,),
                           (binding.obligation.verifier_version,), now() - timedelta(seconds=5), deadline)
     change = VerifierTrustChange(tenant, app, 1, trust, "key-requester", "key-reviewer", "Independent recovery proof",
-                                now(), deadline)
+                                observed_database_time(connect), deadline)
     registry = PostgresVerifierRegistry(connect, tenant_id=tenant, application_id=app)
     registry.publish(change)
 
@@ -75,7 +76,7 @@ def recovery(postgres_database):
         artifact = {"binding": revision, "fence": "terminated", "system_identifier": "123456", "in_recovery": True,
                     "timeline": 2, "durable_lsn": "0/FF"} | changes
         checksum = PostgresEvidenceObservations(connect, tenant_id=tenant).record(app, binding.obligation.obligation_id, artifact)
-        at = now()
+        at = observed_database_time(connect)
         record = EvidenceRecord(uuid4().hex, binding.obligation.obligation_id, standby, plan.revisions,
             binding.obligation.verifier_version, at, deadline, VerificationResult.PASS, "artifact", checksum)
         PostgresSignedEvidence(connect, tenant_id=tenant).save_envelope(signer.sign(record, issued_at=at))
@@ -88,7 +89,8 @@ def recovery(postgres_database):
         live.calls += 1
         live.state = PostgresRecoveryState("123456", False, 3, "0/100")
         if live.revoke_on_promotion:
-            registry.publish(replace(change, revision=2, trust=replace(trust, revoked=True), approved_at=now()))
+            registry.publish(replace(change, revision=2, trust=replace(trust, revoked=True),
+                                     approved_at=observed_database_time(connect)))
         return True
 
     def authorize(current_plan, current_approval):
