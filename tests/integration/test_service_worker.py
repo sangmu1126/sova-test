@@ -3,6 +3,7 @@ the effect ledger, every obligation measured by a probe and signed, the
 authority advanced only by the coordinator. One worker holds a handoff at a
 time; one that dies during a step is replaced only on proof it is gone."""
 
+from dataclasses import replace
 import json
 import os
 import subprocess
@@ -12,13 +13,16 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
-from contract_world import build_world
+from contract_world import build_world, profiles
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi.testclient import TestClient
 from handoff_drive import without_transport_control
 from qualification_fixture_placement import FixturePlacement
 from postgres_business import PROBE_INSERT, SCHEMA, TABLES, Route
 import psycopg
 import pytest
+from sova_security.domain.protection_parity import Availability, ProtectionEndpoint, ProtectionPolicy, ProtectionRequirement
+from sova_security.domain.protection_profiles import production_protection_profile
 from test_service_control_plane import feeds_complete, register_everything, request_of
 
 from sova.adapters.ed25519_evidence import Ed25519EvidenceSigner
@@ -26,13 +30,17 @@ from sova.adapters.postgres_execution import PostgresExecutionOwnership
 from sova.adapters.postgres_governance import PostgresSecurityHolds
 from sova.adapters.postgres_plans import PostgresLifecycleRepository
 from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
+from sova.application.handoff_coordinator import ProtectionBlocked
 from sova.application.service_contracts import example_service_contract
+from sova.domain.contracts import ResourceScope
+from sova.domain.evidence import EvidenceRecord, VerificationResult
 from sova.domain.signed_evidence import VerifierTrust
 from sova.domain.governance import SecurityHold
 from sova.domain.handoff_authority import HandoffState
 from sova.domain.service_contracts import ServiceContract
 from sova.domain.verifier_registry import VerifierTrustChange
 from sova.ports.plans import RepositoryConflict
+from sova.service.api import create_app
 from sova.service.control_plane import ControlPlane, Principal, Role, Settings
 from sova.service.postgres_execution import postgres_factory
 from sova.service.quiescence import KubernetesWorkerQuiescence
@@ -42,13 +50,42 @@ pytestmark = pytest.mark.postgres
 CHILD = Path(__file__).resolve().parents[1] / "worker_crash_child.py"
 
 
-def admitted(postgres_database, now, business, *, witness_dir):
+def protection_for(tenant, app, now):
+    baseline = production_protection_profile()
+    source, target = profiles()
+
+    def endpoint(environment, objective):
+        return ProtectionEndpoint(
+            ResourceScope(tenant, app, environment.profile_id,
+                          f"{environment.profile_id}.{objective.objective_id}"),
+            str(environment.provider), "test-observation", Availability.AVAILABLE,
+            Availability.AVAILABLE, "a" * 64, "b" * 64, environment.fingerprint,
+            objective.accepted_verifiers[0],
+        )
+
+    requirements = tuple(ProtectionRequirement(
+        o.objective_id, o.family, o.objective_id, endpoint(source, o), endpoint(target, o),
+    ) for o in baseline.objectives)
+    return ProtectionPolicy(tenant, app, 1, requirements, now - timedelta(seconds=1),
+                            now + timedelta(minutes=5), baseline.fingerprint)
+
+
+def admitted(postgres_database, now, business, *, witness_dir, protected=False):
     """A handoff admitted through the service, its evidence producer trusted."""
     dsn, role = postgres_database
     tenant = "tenant-" + uuid4().hex
     data = example_service_contract().document
     data["metadata"]["tenant_id"] = tenant
     without_transport_control(data)  # the local reference server has no TLS
+    policy = None
+    if protected:
+        app = ServiceContract.from_document(data).service_id
+        policy = protection_for(tenant, app, now)
+        source, target = profiles()
+        data["spec"]["security"]["protection_policies"] = [{
+            "source_environment": source.profile_id, "target_environment": target.profile_id,
+            "policy_sha256": policy.fingerprint,
+        }]
     world = build_world(now, contract=ServiceContract.from_document(data))
 
     def connect():
@@ -66,6 +103,7 @@ def admitted(postgres_database, now, business, *, witness_dir):
     settings = Settings(registry_verifier_version="registry-attestor-1",
                         evidence_verifier="handoff-verifier-1",
                         evidence_issuer="handoff-producer",
+                        protection_evidence_issuer="protection-fixture" if protected else None,
                         witness_for=lambda t: FileAuthorityWitness(witness_dir / f"{t}.log",
                                                                    tenant_id=t))
     plane = ControlPlane(connect, settings=settings, clock=clock)
@@ -73,6 +111,9 @@ def admitted(postgres_database, now, business, *, witness_dir):
     s = {"plane": plane, "world": world, "people": people, "tenant": tenant,
          "connect": connect, "app": app}
     register_everything(s)
+    if policy is not None:
+        plane.publish_protection_policy(people[Role.PROTECTION_PUBLISHER], app,
+                                        policy.document, expected_revision=0)
     compiled = plane.compile(people[Role.PLANNER], request_of(world))
     assert compiled["status"] == "COMPILED", compiled["blockers"]
     plane.approve(people[Role.APPROVER], app, compiled["plan_id"], "approval-1")
@@ -108,7 +149,7 @@ def admitted(postgres_database, now, business, *, witness_dir):
     catalog = AdapterCatalog({adapter_id: postgres_factory(adapter_id, resolve)})
     return {**s, "settings": settings, "catalog": catalog, "signer": signer, "key": key,
             "unit": unit, "plan": plan, "route": route, "clock": clock, "dsn": dsn,
-            "role": role}
+            "role": role, "policy": policy}
 
 
 def worker(h, owner, **extra):
@@ -126,6 +167,109 @@ def test_a_worker_takes_an_admitted_handoff_to_completion(postgres_database, now
     assert h["route"].get() == business["names"]["tgt"]
     assert (h["app"], h["unit"]) not in w.open_units(h["tenant"])  # done: nothing to take
 
+
+def protection_attestations(h):
+    # These seven paired observations are the contract inputs for this worker
+    # exercise. The migrated PostgreSQL data, approval, and ledger are real.
+    policy = h["policy"]
+    obligations = [(row.obligation(side), getattr(row, side))
+                   for row in policy.requirements for side in ("source", "target")]
+    now = h["clock"]()
+    signer = Ed25519EvidenceSigner(Ed25519PrivateKey.generate(), issuer_id="protection-fixture",
+                                   key_id="isolated-key")
+    trust = VerifierTrust(signer.issuer_id, signer.key_id, signer.public_key_hex,
+                          tuple(o.scope for o, _ in obligations),
+                          tuple(sorted({o.verifier_version for o, _ in obligations})),
+                          now - timedelta(seconds=1), now + timedelta(minutes=3))
+    change = VerifierTrustChange(h["tenant"], h["app"], 1, trust, "security-requester",
+                                 "security-approver", "Worker protection fixture", now,
+                                 now + timedelta(minutes=1))
+    registry = PostgresVerifierRegistry(h["connect"], tenant_id=h["tenant"], application_id=h["app"])
+    registry.publish(change)
+    envelopes = []
+    for obligation, endpoint in obligations:
+        record = EvidenceRecord(
+            "fixture-" + obligation.obligation_id, obligation.obligation_id, obligation.scope,
+            endpoint.revisions(policy.fingerprint), obligation.verifier_version,
+            now, now + timedelta(minutes=2), VerificationResult.PASS, "test-observation", "c" * 64,
+        )
+        envelopes.append(signer.sign(record, issued_at=now))
+    return registry, change, envelopes
+
+
+def test_missing_protection_does_not_burn_the_next_step(postgres_database, now, business, tmp_path):
+    h = admitted(postgres_database, now, business, witness_dir=tmp_path, protected=True)
+    _, _, envelopes = protection_attestations(h)
+    attestor = h["people"][Role.ATTESTOR]
+    for envelope in envelopes[:-1]:
+        h["plane"].attest(attestor, envelope.document)
+    auditor = h["people"][Role.AUDITOR]
+    root = f"/v1/tenants/{h['tenant']}/applications/{h['app']}/plans/{h['plan'].plan_id}"
+    with TestClient(create_app(h["plane"], lambda _: auditor)) as api:
+        snapshot = api.get(root + "/protection")
+        assert snapshot.status_code == 200
+        assert api.get(root.replace(h["tenant"], "unrelated-tenant") + "/protection").status_code == 403
+        assert api.get(root.replace("/applications/" + h["app"] + "/", "/applications/other-app/")
+                       + "/protection").status_code == 404
+    waiting = snapshot.json()
+    assert waiting["state"] == "blocked" and not waiting["authorizes_execution"]
+    assert sum(row["comparison"] == "unverified" for row in waiting["checks"]) == 1
+    with pytest.raises(ProtectionBlocked, match="Current protection evidence required"):
+        worker(h, "worker-waiting").drive(h["tenant"], h["app"], h["unit"])
+    lifecycle = PostgresLifecycleRepository(h["connect"], tenant_id=h["tenant"])
+    with lifecycle.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM sova_control.effects WHERE application_id=%s AND command_document ->> 'action' = 'pause_admission'", (h["app"],)).fetchone() == (0,)
+    assert h["route"].get() == business["names"]["src"]
+    h["plane"].attest(attestor, envelopes[-1].document)
+    ready = h["plane"].plan_protection(auditor, h["app"], h["plan"].plan_id)
+    assert ready["state"] == "satisfied" and ready["plan_digest"] == h["plan"].fingerprint
+    record = worker(h, "worker-restarted").drive(h["tenant"], h["app"], h["unit"])
+    assert record.state == HandoffState.HANDOFF_COMPLETE, (record.reason, record.held_from)
+    assert h["route"].get() == business["names"]["tgt"]
+    with business["connect"](business["names"]["tgt"]) as conn:
+        assert conn.execute("SELECT count(*) FROM orders").fetchone() == (50,)
+
+
+def test_revocation_after_route_reservation_is_recorded_and_requires_failback(
+    postgres_database, now, business, tmp_path, monkeypatch,
+):
+    h = admitted(postgres_database, now, business, witness_dir=tmp_path, protected=True)
+    registry, trust_change, envelopes = protection_attestations(h)
+    for envelope in envelopes:
+        h["plane"].attest(h["people"][Role.ATTESTOR], envelope.document)
+    adapter_id = h["world"]["manifest"].adapter_id
+    build = h["catalog"].factories[adapter_id]
+    validation_calls = 0
+
+    def instrumented(*args):
+        execution = build(*args)
+        original = execution.adapter.validate
+
+        def validate(command):
+            nonlocal validation_calls
+            original(command)
+            if command.action == "commit_route":
+                validation_calls += 1
+                if validation_calls == 2:
+                    at = h["clock"]()
+                    registry.publish(replace(trust_change, revision=2,
+                                             trust=replace(trust_change.trust, revoked=True),
+                                             approved_at=at, approval_until=at + timedelta(minutes=1)))
+
+        monkeypatch.setattr(execution.adapter, "validate", validate)
+        return execution
+
+    monkeypatch.setitem(h["catalog"].factories, adapter_id, instrumented)
+    record = worker(h, "worker-before-revocation").drive(h["tenant"], h["app"], h["unit"])
+    assert validation_calls == 2
+    assert record.state == HandoffState.FAILBACK_REQUIRED and record.activation_possible
+    assert h["route"].get() == business["names"]["src"]
+    assert worker(h, "worker-restarted").drive(h["tenant"], h["app"], h["unit"]) == record
+    snapshot = h["plane"].plan_protection(h["people"][Role.AUDITOR], h["app"], h["plan"].plan_id)
+    assert snapshot["state"] == "blocked" and not snapshot["authorizes_execution"]
+    lifecycle = PostgresLifecycleRepository(h["connect"], tenant_id=h["tenant"])
+    with lifecycle.transaction() as conn:
+        assert conn.execute("SELECT status FROM sova_control.effects WHERE application_id=%s AND command_document ->> 'action' = 'commit_route'", (h["app"],)).fetchall() == [("confirmed_not_applied",)]
 
 
 def test_worker_rechecks_hold_after_reserving_route_change(postgres_database, now, business,

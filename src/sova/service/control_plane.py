@@ -252,6 +252,34 @@ class ControlPlane:
         tenant = self._require(principal, *WORKSPACE_ROLES)
         return workspace.plan_detail(self.connect,self._lifecycle(tenant),application_id,plan_id)
 
+    def plan_protection(self, principal, application_id, plan_id):
+        tenant = self._require(principal, *WORKSPACE_ROLES)
+        plan = self._lifecycle(tenant).get_plan(application_id, plan_id)
+        compiled = PostgresCompiledPlans(self.connect, tenant_id=tenant).for_plan(plan)
+        document = json.loads(compiled.canonical)
+        policy = document["inputs"].get("protection_policy_digest")
+        result = {"plan_id": plan_id, "plan_digest": plan.fingerprint,
+                  "policy_digest": policy, "authorizes_execution": False}
+        if policy is None:
+            return result | {"state": "unbound"}
+        coordinator, store = self._coordinator(tenant, application_id)
+        if coordinator.protection is None:
+            return result | {"state": "unavailable"}
+        try:
+            report = coordinator.protection.assess(document)
+            held = store.active_hold(application_id)
+        except ContractError:
+            return result | {"state": "unavailable"}
+        checks = [
+            {"requirement_id": row["requirement_id"], "required": row["required"],
+             "source": row["source"]["state"], "target": row["target"]["state"],
+             "comparison": row["comparison"]}
+            for row in report["requirements"]
+        ]
+        return result | {"state": "held" if held else ("satisfied" if report["accepted"] else "blocked"),
+                         "evaluated_at": report["assessed_at"], "valid_until": report["valid_until"],
+                         "checks": checks}
+
     def register(self, principal, kind, subject_id, document, *, expected_revision):
         tenant = self._require(principal, Role.REGISTRAR)
         return self._registrations(tenant).register(

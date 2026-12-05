@@ -16,6 +16,14 @@ class MigrationProtection:
         self.clock = clock
 
     def __call__(self, document):
+        report = self.assess(document)
+        if not report["accepted"]:
+            missing = [row["requirement_id"] for row in report["requirements"]
+                       if row["required"] and not row["accepted"]]
+            raise ContractError("Current protection evidence required: " + ",".join(missing))
+
+    def assess(self, document):
+        """Current observations for the approved scope; no execution authority."""
         inputs = document["inputs"]
         expected = inputs.get("protection_policy_digest")
         if expected is None:
@@ -40,11 +48,7 @@ class MigrationProtection:
         evidence = tuple(record for obligation in obligations for record in signed(obligation)
                          if record.observed_at >= policy.issued_at)
         self._policy(document, expected)
-        report = assess_protection(policy, evidence, now=self.clock())
-        if not report["accepted"]:
-            missing = [row["requirement_id"] for row in report["requirements"]
-                       if row["required"] and not row["accepted"]]
-            raise ContractError("Current protection evidence required: " + ",".join(missing))
+        return assess_protection(policy, evidence, now=self.clock())
 
     def _policy(self, document, expected):
         try:

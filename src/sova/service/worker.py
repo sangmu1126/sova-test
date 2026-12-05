@@ -44,9 +44,9 @@ from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
 from sova.adapters.ed25519_evidence import Ed25519EvidenceVerifier
 from sova.application.effects import EffectExecutor, UncertainEffect
 from sova.application.execution_recovery import ExecutionRecovery
-from sova.application.handoff_coordinator import _BLOCKED
+from sova.application.handoff_coordinator import _BLOCKED, CUTOVER_PROTECTION_STEPS, ProtectionBlocked
 from sova.application.signed_evidence import SignedEvidenceAuthority
-from sova.domain.contracts import ContractError, ExecutionPermit, identifier, utc
+from sova.domain.contracts import ContractError, EffectStatus, ExecutionPermit, identifier, utc
 from sova.domain.evidence import EvidenceRecord, VerificationResult
 from sova.domain.handoff_authority import HandoffState
 from sova.ports.execution import ExecutionBusy, RecoveryRequired
@@ -313,8 +313,18 @@ class HandoffWorker:
                                                op["adapter"]["adapter_id"], revision)
             command = coordinator.next_command(revision, plan, operation_id=operation,
                                                epoch=lease.epoch)
+            if op["kind"] in CUTOVER_PROTECTION_STEPS:
+                # Before reserving the step, absent evidence may still be supplied.
+                # The dispatch guard checks it again after the durable claim.
+                coordinator.require_protection(doc)
             try:
                 effect = engine.execute(command, permit_for(command), execution.adapter)
+            except ProtectionBlocked:
+                if journal.get(command).status != EffectStatus.NOT_APPLIED:
+                    raise
+                held = coordinator.protection_lost_after_reservation(revision, plan,
+                                                                    actor_id=self.owner_id)
+                return held, recovered, execution, True
             except UncertainEffect:
                 held = journal.get(command)
                 return (coordinator.advance_from_ledger(revision, plan, effect=held,

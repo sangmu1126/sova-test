@@ -51,6 +51,11 @@ _BLOCKED = TERMINAL | {
     HandoffState.ABORTING_PRE_ACTIVATION,
     HandoffState.RESTORING_SOURCE,
 }
+CUTOVER_PROTECTION_STEPS = frozenset({"pause_admission", "activate_target", "commit_route"})
+
+
+class ProtectionBlocked(ContractError):
+    """The registered cutover protection policy is not currently satisfied."""
 
 
 def _bounded(action):
@@ -282,6 +287,23 @@ class HandoffCoordinator:
         self._impact(revision, plan, doc, record).require_commands_allowed()
         return plan.command(op["operation_id"], operation_id=operation_id, epoch=epoch)
 
+    def require_protection(self, document):
+        if self.protection is not None:
+            try:
+                self.protection(document)
+            except ContractError as exc:
+                raise ProtectionBlocked(str(exc)) from exc
+        elif "protection_policy_digest" in document["inputs"]:
+            raise ProtectionBlocked("Independent protection evidence issuer is not configured")
+
+    def protection_lost_after_reservation(self, revision, plan, *, actor_id):
+        _, record = self._current(revision, plan)
+        after = escalate(record, revision, outcome=EffectOutcome.CONTRACT_BREACH)
+        if after == record:
+            return record
+        return self.store.transition(record, after, action="protection_lost_after_reservation",
+                                     actor_id=actor_id)
+
     def require_current_dispatch(self, revision, plan, command):
         """Check the latest authority, hold and earlier proofs before mutation.
 
@@ -297,9 +319,14 @@ class HandoffCoordinator:
                 or command.plan_digest != plan.fingerprint):
             raise ContractError("Effect dispatch does not match the current handoff step")
         self.store.require_no_hold(plan.application_id)
+        cutover = current["kind"] in CUTOVER_PROTECTION_STEPS
+        if cutover:
+            # Identify independent verifier expiry/revocation before a generic
+            # registry change can hide the reason for keeping writes closed.
+            self.require_protection(doc)
         impact = self._impact(revision, plan, doc, record)
         impact.require_commands_allowed()
-        if current["kind"] not in {"pause_admission", "activate_target", "commit_route"}:
+        if not cutover:
             return
         required = {
             obligation
@@ -310,10 +337,7 @@ class HandoffCoordinator:
         if missing:
             raise ContractError("Current prerequisite evidence required: " + ",".join(missing))
         if self.protection is not None:
-            self.protection(doc)
             self.store.require_no_hold(plan.application_id)
-        elif "protection_policy_digest" in doc["inputs"]:
-            raise ContractError("Independent protection evidence issuer is not configured")
 
     def advance_from_ledger(self, revision, plan, *, effect, actor_id):
         """Advance the next step from its effect-ledger record (None for platform steps)."""
