@@ -17,6 +17,7 @@ import { ChangeHistory } from "./ChangeHistory";
 import { checkedBlockers, PlanBlockers } from "./PlanBlockers";
 import type { PlanBlocker } from "./PlanBlockers";
 import { TrustPanel } from "./TrustPanel";
+import { PlanProtection } from "./PlanProtection";
 import { NativePlanView } from "../features/native/NativePlanPanel";
 import { nativeStatus } from "../features/native/status";
 import type { NativeStatus } from "../features/native/status";
@@ -872,6 +873,12 @@ export function WorkspaceApp() {
                     검증 의무 {detail.plan.obligations.length}개 · 계획 조회는
                     실행 허가가 아닙니다.
                   </p>
+                  <PlanProtection
+                    key={detail.plan_digest}
+                    path={`${base}/plans/${segment(detail.plan_id)}`}
+                    plan={detail.plan_id}
+                    digest={detail.plan_digest}
+                  />
                 </section>
               )}
               {tab === "execute" && detail && (

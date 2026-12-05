@@ -9,6 +9,11 @@ const controls = {
   "observability-delivery": "관측 데이터 수집·전달",
   "availability-recovery": "장애 복구·가용성",
 } as const;
+export function controlTitle(id: string) {
+  return Object.hasOwn(controls, id)
+    ? controls[id as keyof typeof controls]
+    : id;
+}
 const options = {
   managed_database: "관리형 데이터베이스",
   managed_object_storage: "관리형 객체 저장소",
