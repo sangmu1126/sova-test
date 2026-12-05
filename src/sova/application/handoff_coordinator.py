@@ -20,12 +20,14 @@ adapter step's settled effect is still recorded, because it already happened.
 """
 
 import json
+from hashlib import sha256
 
 from sova.adapters.ed25519_evidence import Ed25519EvidenceVerifier
 from sova.domain.change_impact import ImpactAssessment
-from sova.domain.contracts import ContractError, EffectRecord, EffectStatus, identifier, utc
-from sova.domain.evidence import Gate, VerificationResult, evaluate_gate
+from sova.domain.contracts import ContractError, EffectRecord, EffectStatus, ResourceScope, canonical_json, identifier, utc
+from sova.domain.evidence import Gate, VerificationObligation, VerificationResult, evaluate_gate
 from sova.domain.handoff_authority import (
+    ROLLBACK_RECOVERY,
     TERMINAL,
     EffectOutcome,
     HandoffState,
@@ -52,6 +54,20 @@ _BLOCKED = TERMINAL | {
     HandoffState.RESTORING_SOURCE,
 }
 CUTOVER_PROTECTION_STEPS = frozenset({"pause_admission", "activate_target", "commit_route"})
+AUTHORITY_RECOVERY_VERIFIER = "authority-recovery-v1"
+
+
+def rollback_recovery_obligation(record, outcome):
+    """Bind independent settlement evidence to this recovery incarnation and result."""
+    if (record.state != HandoffState.SAFE_HOLD or record.reason != ROLLBACK_RECOVERY
+            or not isinstance(outcome, EffectOutcome)
+            or outcome not in (EffectOutcome.EFFECT_CONFIRMED, EffectOutcome.EFFECT_NOT_APPLIED)):
+        raise ContractError("A held rollback and a settled result are required")
+    binding = {"unit": record.unit_digest, "plan": record.plan_digest, "epoch": record.epoch,
+               "revision": record.revision, "operation": record.hold_operation, "outcome": str(outcome)}
+    obligation_id = "recovery-" + sha256(canonical_json(binding).encode()).hexdigest()
+    scope = ResourceScope(record.tenant_id, record.application_id, "control", "handoff-authority")
+    return VerificationObligation(obligation_id, scope, Gate.POSTFLIGHT, AUTHORITY_RECOVERY_VERIFIER)
 
 
 class ProtectionBlocked(ContractError):
@@ -222,6 +238,15 @@ class HandoffCoordinator:
 
     def reconcile(self, revision, plan, *, outcome, actor_id):
         doc, record = self._current(revision, plan)
+        if record.reason == ROLLBACK_RECOVERY and outcome in (
+            EffectOutcome.EFFECT_CONFIRMED, EffectOutcome.EFFECT_NOT_APPLIED,
+        ):
+            obligation = rollback_recovery_obligation(record, outcome)
+            created_at = self.store.rollback_hold_started(record)
+            readings = tuple(reading for reading in self.evidence(obligation) if reading.observed_at > created_at)
+            decision = evaluate_gate(Gate.POSTFLIGHT, (obligation,), readings, plan.revisions, now=utc(self.clock()))
+            if decision.decisions[0].result != VerificationResult.PASS:
+                raise ContractError("Fresh signed rollback settlement evidence is required")
         required = doc["operations"][record.next_operation]["required_evidence"]
         satisfied = frozenset()
         if outcome == EffectOutcome.EFFECT_CONFIRMED:

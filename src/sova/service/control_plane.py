@@ -39,7 +39,7 @@ from sova.adapters.registration import registry_codec as codecs
 from sova.adapters.signed_evidence_codec import decode_envelope
 from sova.application.change_monitor import ChangeImpactSource
 from sova.application.handoff_admission import HandoffAdmission
-from sova.application.handoff_coordinator import HandoffCoordinator, SignedObligationEvidence
+from sova.application.handoff_coordinator import AUTHORITY_RECOVERY_VERIFIER, HandoffCoordinator, SignedObligationEvidence
 from sova.application.migration_protection import MigrationProtection
 from sova.application.registry_authentication import postgres_registry_authenticator
 from sova.application.signed_evidence import SignedEvidenceAuthority
@@ -152,12 +152,19 @@ class Settings:
     witness_for: object             # tenant_id -> authority witness
     max_approval: timedelta = timedelta(hours=4)
     protection_evidence_issuer: str | None = None
+    recovery_evidence_issuer: str | None = None
 
     def __post_init__(self):
         if self.protection_evidence_issuer is not None:
             identifier(self.protection_evidence_issuer, "protection evidence issuer")
             if self.protection_evidence_issuer == self.evidence_issuer:
                 raise ContractError("Protection issuer must be independent of the worker issuer")
+        if self.evidence_verifier == AUTHORITY_RECOVERY_VERIFIER:
+            raise ContractError("Rollback settlement verifier version is reserved")
+        if self.recovery_evidence_issuer is not None:
+            identifier(self.recovery_evidence_issuer, "recovery evidence issuer")
+            if self.recovery_evidence_issuer in (self.evidence_issuer, self.protection_evidence_issuer):
+                raise ContractError("Recovery issuer must be independent")
 
 
 class ControlPlane:
@@ -199,10 +206,13 @@ class ControlPlane:
         store = PostgresHandoffAuthority(connect, tenant_id=tenant,
                                          witness=self.settings.witness_for(tenant))
         signed = PostgresSignedEvidence(connect, tenant_id=tenant)
+        issuers = {self.settings.evidence_verifier: self.settings.evidence_issuer}
+        if self.settings.recovery_evidence_issuer is not None:
+            issuers[AUTHORITY_RECOVERY_VERIFIER] = self.settings.recovery_evidence_issuer
         evidence = SignedObligationEvidence(
             current_envelope=signed.current_envelope,
             resolve_trust=registry.resolve,
-            issuers={self.settings.evidence_verifier: self.settings.evidence_issuer},
+            issuers=issuers,
             clock=self.clock)
         protection = None
         if self.settings.protection_evidence_issuer is not None:

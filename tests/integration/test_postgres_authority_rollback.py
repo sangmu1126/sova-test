@@ -7,6 +7,7 @@ Synthetic inputs and local keys; no live environment is changed.
 
 import json
 
+from authority_restore_support import register_restore_observer
 from handoff_support import admitted_handoff
 import psycopg
 from psycopg.types.json import Jsonb
@@ -78,6 +79,11 @@ def test_restored_authority_stops_commands_until_a_recovery_incarnation(running)
     copy = next(op for op in h["ops"] if op["kind"] == "copy_content")
     for obligation_id in copy["required_evidence"]:
         h["prove"](obligation_id)
+    with pytest.raises(ContractError, match="Fresh signed rollback settlement"):
+        h["coordinator"].reconcile(h["revision"], h["plan"], outcome=EffectOutcome.EFFECT_NOT_APPLIED,
+                                   actor_id="coordinator")
+    attest = register_restore_observer(h["coordinator"], h["connect"], recovered, h["plan"])
+    attest(EffectOutcome.EFFECT_NOT_APPLIED)
     resumed = h["coordinator"].reconcile(h["revision"], h["plan"],
                                          outcome=EffectOutcome.EFFECT_NOT_APPLIED,
                                          actor_id="coordinator")

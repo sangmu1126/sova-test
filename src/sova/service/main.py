@@ -64,7 +64,8 @@ def _settings(config):
                     evidence_verifier=config.evidence_verifier,
                     evidence_issuer=config.evidence_issuer,
                     witness_for=config.witness_for(),
-                    protection_evidence_issuer=config.protection_evidence_issuer)
+                    protection_evidence_issuer=config.protection_evidence_issuer,
+                    recovery_evidence_issuer=config.recovery_evidence_issuer)
 
 
 def schema_ready(connect):

@@ -164,7 +164,7 @@ def main():
     parser.add_argument("--security-source", type=Path, required=True)
     parser.add_argument("--pool-source", type=Path, help="Private pinned psycopg_pool source for pool suite only")
     parser.add_argument("--artifacts", type=Path, required=True, help="New private output directory")
-    parser.add_argument("--suite", choices=("requests", "service", "runtime", "worker", "startup", "pods", "pod-http", "authority", "bootstrap", "clocks", "backpressure", "restore", "timing", "profile", "pool", "pool-lifecycle", "settlement", "physical-recovery", "journey", "history"), default="requests",
+    parser.add_argument("--suite", choices=("requests", "service", "runtime", "worker", "startup", "pods", "pod-http", "authority", "bootstrap", "clocks", "backpressure", "restore", "timing", "profile", "pool", "pool-lifecycle", "settlement", "physical-recovery", "control-restore", "journey", "history"), default="requests",
                         help="MQ-02, service, runtime API, or worker process/fault qualification checks")
     parser.add_argument("--aws-recovery-artifacts", type=Path,
                         help="Opt in to one disposable personal AWS host failure using a new private directory")
@@ -206,7 +206,7 @@ def main():
     root = Path(__file__).resolve().parents[1]
     args.artifacts.mkdir(parents=True, mode=0o700, exist_ok=False)
     run = {"requests": "mq02-", "service": "mq03-", "runtime": "mq03-runtime-",
-           "worker": "mq04-worker-", "startup": "worker-startup-", "pods": "worker-pods-", "pod-http": "worker-http-", "authority": "authority-read-", "bootstrap": "database-bootstrap-", "clocks": "clock-observation-", "backpressure": "lookup-backpressure-", "restore": "restore-snapshot-", "timing": "cutover-timing-", "profile": "worker-profile-", "pool": "control-pool-", "pool-lifecycle": "pool-lifecycle-", "settlement": "effect-settlement-", "physical-recovery": "physical-recovery-", "journey": "workspace-journey-", "history": "change-history-"}[args.suite] + uuid4().hex
+           "worker": "mq04-worker-", "startup": "worker-startup-", "pods": "worker-pods-", "pod-http": "worker-http-", "authority": "authority-read-", "bootstrap": "database-bootstrap-", "clocks": "clock-observation-", "backpressure": "lookup-backpressure-", "restore": "restore-snapshot-", "timing": "cutover-timing-", "profile": "worker-profile-", "pool": "control-pool-", "pool-lifecycle": "pool-lifecycle-", "settlement": "effect-settlement-", "physical-recovery": "physical-recovery-", "control-restore": "control-restore-", "journey": "workspace-journey-", "history": "change-history-"}[args.suite] + uuid4().hex
     container, network = "sova-" + run, "sova-network-" + run
     report = {"run_id": run, "image_id": args.image, "shared_environment_used": False,
               "qualification_issued": False, "network_created": False, "container_created": False,
@@ -378,6 +378,7 @@ def main():
                  "tests/integration/test_lifecycle_plans.py", "tests/integration/test_operation_delivery.py",
                  "tests/unit/test_postgres_physical_recovery.py", "tests/unit/test_sqs_operations.py"]
         measured_sources.extend([*(root / test for test in tests), root / "tests/postgres_fixtures.py",
+                                 root / "tests/qualification_fixture_clock.py",
                                  root / "src/sova/service/physical_recovery.py",
                                  root / "src/sova/service/physical_recovery_delivery.py",
                                  root / "src/sova/adapters/postgres_physical_recovery.py",
@@ -392,9 +393,20 @@ def main():
             measured_sources.extend([root / tests[-1], root / "infra/personal-journey/aws_native_trial.py",
                                      root / "infra/personal-journey/aws_direct_trial.py",
                                      root / "infra/personal-journey/aws_recovery_queue.py",
+                                     root / "infra/personal-journey/aws_recovery_queue_roles.py",
                                      root / "src/sova/application/outbox.py",
                                      root / "src/sova/qualification/order_app.py",
                                      root / "infra/personal-journey/gcp_rke2_canary.py"])
+    if args.suite == "control-restore":
+        tests = ["tests/integration/test_control_database_restore.py",
+                 "tests/integration/test_postgres_authority_rollback.py"]
+        measured_sources.extend([*(root / test for test in tests), root / "tests/handoff_support.py",
+                                 root / "tests/authority_restore_support.py",
+                                 root / "src/sova/adapters/postgres_handoff_authority.py",
+                                 root / "src/sova/adapters/file_authority_witness.py",
+                                 root / "src/sova/domain/handoff_authority.py",
+                                 root / "src/sova/application/handoff_coordinator.py",
+                                 root / "src/sova/service/control_plane.py"])
     if args.suite == 'history':
         tests = ['tests/integration/test_workspace_change_history.py',
                  'tests/integration/test_workspace_change_history_browser.py',
@@ -429,7 +441,8 @@ def main():
     report["test_files"] = tests
     report["working_tree_sources_sha256"] = {
         str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in measured_sources}
-    network_created = container_attempted = False
+    network_created = container_attempted = restore_attempted = False
+    restore_container = container + "-target"
 
     def interrupted(signum, frame):
         raise SystemExit(128 + signum)
@@ -451,28 +464,30 @@ def main():
                        "chown postgres:postgres /run/sova-tls/*; "
                        "chmod 0600 /run/sova-tls/server-key.pem; "
                        'exec docker-entrypoint.sh "$@"')
+            def start_database(name, cluster_name, database, directory):
+                docker("run", "--detach", "--name", name, "--label", "sova.qualification=" + run,
+                       "--network", network, "--publish", "127.0.0.1::5432", "--memory", f"{memory_mib}m", "--cpus", "1",
+                       "--pids-limit", "128", "--security-opt", "no-new-privileges",
+                       "--tmpfs", f"/var/lib/postgresql/data:rw,nosuid,size={data_mib}m",
+                       "--tmpfs", "/run/sova-tls:rw,noexec,nosuid,size=1m",
+                       "--mount", f"type=bind,src={directory / 'server'},dst=/sova-input,readonly",
+                       "--env", "POSTGRES_DB=" + database, "--env", "POSTGRES_HOST_AUTH_METHOD=trust",
+                       "--entrypoint", "sh", args.image, "-ec", wrapper, "qualification",
+                       "postgres", "-c", "cluster_name=" + cluster_name, "-c", "ssl=on",
+                       "-c", "ssl_cert_file=/run/sova-tls/server.pem", "-c", "ssl_key_file=/run/sova-tls/server-key.pem",
+                       "-c", "ssl_ca_file=/run/sova-tls/ca.pem", "-c", "hba_file=/run/sova-tls/pg_hba.conf",
+                       "-c", "wal_level=logical", "-c", "max_prepared_transactions=10")
+                port = docker("port", name, "5432/tcp")
+                if not re.fullmatch(r"127\.0\.0\.1:[0-9]+", port):
+                    raise RuntimeError("The test database must bind one loopback address")
+                return make_conninfo(host="localhost", hostaddr="127.0.0.1", port=port.split(":")[1],
+                                     user="postgres", dbname=database, connect_timeout=2,
+                                     sslmode="verify-full", sslrootcert=str(directory / "ca.pem"),
+                                     sslcert=str(directory / "client.pem"), sslkey=str(directory / "client-key.pem"))
+
             container_attempted = True
-            docker("run", "--detach", "--name", container, "--label", "sova.qualification=" + run,
-                   "--network", network, "--publish", "127.0.0.1::5432", "--memory", f"{memory_mib}m", "--cpus", "1",
-                   "--pids-limit", "128", "--security-opt", "no-new-privileges",
-                   "--tmpfs", f"/var/lib/postgresql/data:rw,nosuid,size={data_mib}m",
-                   "--tmpfs", "/run/sova-tls:rw,noexec,nosuid,size=1m",
-                   "--mount", f"type=bind,src={tls / 'server'},dst=/sova-input,readonly",
-                   "--env", "POSTGRES_DB=sova_test", "--env", "POSTGRES_HOST_AUTH_METHOD=trust",
-                   "--entrypoint", "sh", args.image, "-ec", wrapper, "qualification",
-                   "postgres", "-c", "cluster_name=sova-persistence-test", "-c", "ssl=on",
-                   "-c", "ssl_cert_file=/run/sova-tls/server.pem",
-                   "-c", "ssl_key_file=/run/sova-tls/server-key.pem",
-                   "-c", "ssl_ca_file=/run/sova-tls/ca.pem", "-c", "hba_file=/run/sova-tls/pg_hba.conf",
-                   "-c", "wal_level=logical", "-c", "max_prepared_transactions=10")
+            dsn = start_database(container, "sova-persistence-test", "sova_test", tls)
             report["container_created"] = True
-            port = docker("port", container, "5432/tcp")
-            if not re.fullmatch(r"127\.0\.0\.1:[0-9]+", port):
-                raise RuntimeError("The test database must bind one loopback address")
-            dsn = make_conninfo(host="localhost", hostaddr="127.0.0.1", port=port.split(":")[1],
-                                user="postgres", dbname="sova_test", connect_timeout=2,
-                                sslmode="verify-full", sslrootcert=str(tls / "ca.pem"),
-                                sslcert=str(tls / "client.pem"), sslkey=str(tls / "client-key.pem"))
             deadline = time.monotonic() + 45
             while True:
                 try:
@@ -499,6 +514,25 @@ def main():
             env.update(PYTHONPATH=str(root / "src") + os.pathsep + str(args.security_source.resolve()),
                        AWS_EC2_METADATA_DISABLED="true", SOVA_TEST_POSTGRES_DSN=dsn,
                        SOVA_TEST_QUALIFICATION_ARTIFACTS=str(args.artifacts.resolve()))
+            if args.suite == "control-restore":
+                restore_tls = tls / "restore"
+                restore_tls.mkdir(mode=0o700)
+                certificates(restore_tls)
+                restore_attempted = True
+                restored_dsn = start_database(restore_container, "sova-persistence-target-test", "sova_target_test", restore_tls)
+                deadline = time.monotonic() + 45
+                while True:
+                    try:
+                        with psycopg.connect(restored_dsn) as conn:
+                            assert conn.execute("SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()").fetchone() == (True,)
+                        break
+                    except psycopg.OperationalError:
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("Dedicated restore database did not become ready") from None
+                        time.sleep(.2)
+                env.update(SOVA_TEST_SECOND_POSTGRES_DSN=restored_dsn, SOVA_TEST_CONTROL_SOURCE_CONTAINER=container,
+                           SOVA_TEST_CONTROL_RESTORE_CONTAINER=restore_container, SOVA_TEST_CONTROL_RUN=run,
+                           SOVA_TEST_CONTROL_DOCKER_CONTEXT=os.environ.get("DOCKER_CONTEXT", ""))
             if args.pool_source:
                 env['PYTHONPATH'] += os.pathsep + str(args.pool_source.resolve())
             if args.aws_recovery_artifacts:
@@ -527,11 +561,24 @@ def main():
                                        "--junitxml=" + str(args.artifacts.resolve() / "results.xml")],
                                       cwd=root, env=env, check=False).returncode
                 report["pytest_exit_code"] = code
+                if code == 0 and args.suite == "control-restore":
+                    raw = (args.artifacts / "control-restore.json").read_bytes()
+                    restored = json.loads(raw)
+                    if not all(restored.get(key) is True for key in (
+                            "restored_separate_cluster", "restored_plan_and_approval", "stale_original_denied",
+                            "previously_issued_effect_denied",
+                            "restored_commands_denied_before_evidence", "reconciled_with_fresh_signed_evidence",
+                    )):
+                        raise RuntimeError("Control restore completed without all recovery observations")
+                    report["control_restore_artifact_sha256"] = hashlib.sha256(raw).hexdigest()
                 if code == 0 and args.aws_recovery_artifacts:
                     raw = (args.aws_recovery_artifacts / "result.json").read_bytes()
                     recovery = json.loads(raw)
                     failover = recovery.get("failover", {})
-                    if (not all(recovery.get(key) is True for key in ("aws_cleanup_verified", "sqs_cleanup_verified"))
+                    if (not all(recovery.get(key) is True for key in (
+                                "aws_cleanup_verified", "sqs_cleanup_verified", "sqs_roles_cleanup_verified",
+                                "sqs_roles_isolated",
+                            )) or recovery.get("sqs_runtime_permission_denials") != 3
                             or not all(failover.get(key) is True for key in (
                                 "verified_recovery_evidence_from_postgres", "sqs_outbox_deferred_before_fence",
                                 "sqs_duplicate_acknowledged", "postgres_bound_https_route",
@@ -562,14 +609,17 @@ def main():
         raise
     finally:
         # Names alone are not authority to delete anything.
-        if container_attempted:
-            found = subprocess.run(["docker", "inspect", container], text=True, capture_output=True)
+        for attempted, name, key in ((container_attempted, container, "container_removed"),
+                                     (restore_attempted, restore_container, "restore_container_removed")):
+            if not attempted:
+                continue
+            found = subprocess.run(["docker", "inspect", name], text=True, capture_output=True)
             if found.returncode == 0:
                 actual = json.loads(found.stdout)[0]
                 if actual["Config"].get("Labels", {}).get("sova.qualification") != run:
                     raise RuntimeError("Refusing to remove an unowned container")
-                docker("rm", "--force", container)
-                report["container_removed"] = True
+                docker("rm", "--force", name)
+                report[key] = True
         if network_created:
             actual = json.loads(docker("network", "inspect", network))[0]
             if actual.get("Labels", {}).get("sova.qualification") != run:
