@@ -12,7 +12,7 @@ from sova.domain.contracts import ContractError, canonical_json
 
 
 @contextmanager
-def recovery_queue_roles(peer, registration, operator, record):
+def recovery_queue_roles(peer, registration, operator, record, *, observe_ec2=False):
     names = {
         registration.publisher_principal_arn: ("publisher", ["sqs:SendMessage"]),
         registration.consumer_principal_arn: (
@@ -68,13 +68,16 @@ def recovery_queue_roles(peer, registration, operator, record):
             created[role_name] = role["RoleId"]
             if role["Arn"] != arn:
                 raise ContractError("IAM returned an unregistered role")
+            statements = [
+                {"Effect": "Allow", "Action": "sqs:GetQueueAttributes",
+                 "Resource": [registration.queue_arn, registration.dead_letter_arn]},
+                {"Effect": "Allow", "Action": actions, "Resource": registration.queue_arn},
+            ]
+            if observe_ec2 and role_kind == "consumer":
+                statements.append({"Effect": "Allow", "Action": "ec2:DescribeInstances", "Resource": "*",
+                                   "Condition": {"StringEquals": {"aws:RequestedRegion": REGION}}})
             identity.put_role_policy(RoleName=role_name, PolicyName=policy_name, PolicyDocument=canonical_json({
-                "Version": "2012-10-17",
-                "Statement": [
-                    {"Effect": "Allow", "Action": "sqs:GetQueueAttributes",
-                     "Resource": [registration.queue_arn, registration.dead_letter_arn]},
-                    {"Effect": "Allow", "Action": actions, "Resource": registration.queue_arn},
-                ],
+                "Version": "2012-10-17", "Statement": statements,
             }))
             clients[role_kind] = wait_for(
                 lambda: assume(arn, role_kind, external_id, role["RoleId"]), bool, seconds=75,

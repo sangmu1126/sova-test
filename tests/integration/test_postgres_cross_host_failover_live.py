@@ -28,6 +28,7 @@ import pytest
 
 from qualification_fixture_clock import observed_database_time
 from qualification_orders import application, serve
+from qualification_physical_recovery_process import RecoveryService
 from qualification_postgres import certificates
 from sova.adapters.ed25519_evidence import Ed25519EvidenceSigner
 from sova.adapters.postgres_evidence_observations import PostgresEvidenceObservations
@@ -60,6 +61,7 @@ from sova.service.schema import grant_recovery_route_writer
 
 DIR = os.environ.get("SOVA_TEST_AWS_PG_FAILOVER_ARTIFACTS")
 LOSE_REPLY = os.environ.get("SOVA_TEST_AWS_PG_FAILOVER_LOST_REPLY") == "1"
+USE_SERVICE = os.environ.get("SOVA_TEST_AWS_PG_FAILOVER_SERVICE") == "1"
 pytestmark = [pytest.mark.aws_live, pytest.mark.skipif(not DIR, reason="Personal EC2 failover is opt-in")]
 ROLE = "sova_trial_replica"
 APP = "sova_trial_standby"
@@ -163,7 +165,8 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
             source, record = stack.enter_context(aws_order_source(root, run=prefix, tenant="personal", token=token,
                                                                   allow_temporary_role=True, replication_trial=True))
             cloud = AWSPeer(root, record["run_id"], "default")
-            publishing_transport, consuming_transport = stack.enter_context(recovery_queue(cloud, record))
+            publishing_transport, consuming_transport = stack.enter_context(
+                recovery_queue(cloud, record, observe_ec2=USE_SERVICE))
             peer, = cloud.instances()
             instance = record["instance"]
             assert peer["InstanceId"] == instance and peer["State"]["Name"] == "running"
@@ -364,8 +367,21 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
             sent = relay.publish_one(prefix, "recovery-relay")
             assert sent.event_id == event.event_id
             assert relay.publish_one(prefix, "recovery-relay") is None
-            pending = consumer.poll_once(owner_id="recovery-worker", wait_seconds=8)
-            assert not pending.acknowledge and pending.status == "waiting_for_terminal_fence"
+            if USE_SERVICE:
+                service = RecoveryService(tmp_path / "worker-process", binding=binding, route=route_registration,
+                    queue=consuming_transport.registration, plan=plan, operation=op, approval=approval_id,
+                    issuer=signer.issuer_id, credentials=consuming_transport.client._request_signer._credentials.get_frozen_credentials(),
+                    ledger=make_conninfo(ledger_dsn, user=ledger_role),
+                    routing=make_conninfo(ledger_dsn, user=route_writer_role), standby=recovery_dsn,
+                    application=target_dsn, origin=origin, ca=(http_tls / "ca.pem").read_text(), token=token)
+                stack.callback(service.clear_private_inputs)
+                with service.launch() as process:
+                    process.wait_for_outcome("waiting_for_terminal_fence")
+                    process.check_ready()
+                assert process.process.returncode == 0
+            else:
+                pending = consumer.poll_once(owner_id="recovery-worker", wait_seconds=8)
+                assert not pending.acknowledge and pending.status == "waiting_for_terminal_fence"
             assert not promotions and route.get() == "source"
             started = time.monotonic()
             cloud.ec2.terminate_instances(InstanceIds=[instance])
@@ -415,11 +431,14 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
 
             initial_rejected = set()
             all_rejected = Event()
+            # A cold replacement includes process startup and AWS authentication.
+            # Keep the same time deadline and give lookup/resubmit pairs room to
+            # reach it before the separate attempt ceiling stops them.
+            budget = CompletionBudget(seconds=30, max_attempts=24 if USE_SERVICE else 16, attempt_seconds=4,
+                                      backoff_seconds=.2, max_backoff_seconds=.8, retry_floor_seconds=.2)
 
             def client_wave():
                 async def run():
-                    budget = CompletionBudget(seconds=30, max_attempts=16, attempt_seconds=4,
-                                              backoff_seconds=.2, max_backoff_seconds=.8, retry_floor_seconds=.2)
                     profile = sha256(canonical_json({"budget": asdict(budget), "clients": CLIENTS}).encode()).hexdigest()
                     journal = RequestJournal.create(root / "recovery-clients.sqlite", run_id=prefix,
                                                     tenant_id="personal", profile_digest=profile)
@@ -447,23 +466,50 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
                 clients = client_pool.submit(client_wave)
                 assert all_rejected.wait(10), "Each independent client's first request must observe the outage"
                 rejected = time.monotonic()
-                outcome = consumer.poll_once(owner_id="recovery-worker", wait_seconds=20)
-                assert outcome.acknowledge and outcome.status == "recovery_effects_confirmed"
-                assert set(outcome.result["receipts"]) == {PROMOTE, ROUTE}
-                if LOSE_REPLY:
-                    assert outcome.result["receipts"][PROMOTE] == original_fingerprint
-                    assert previous_effect() == (original_fingerprint, "confirmed_applied")
-                assert len(promotions) == 1
-                route_seconds = round(time.monotonic() - started, 3)
-                results = clients.result(timeout=30)
+                if USE_SERVICE:
+                    with service.launch() as process:
+                        process.wait_for_outcome("recovery_effects_confirmed")
+                        process.check_ready()
+                        route_seconds = round(time.monotonic() - started, 3)
+                        results = clients.result(timeout=30)
+                    assert process.process.returncode == 0
+                else:
+                    outcome = consumer.poll_once(owner_id="recovery-worker", wait_seconds=20)
+                    assert outcome.acknowledge and outcome.status == "recovery_effects_confirmed"
+                    assert set(outcome.result["receipts"]) == {PROMOTE, ROUTE}
+                    if LOSE_REPLY:
+                        assert outcome.result["receipts"][PROMOTE] == original_fingerprint
+                        assert previous_effect() == (original_fingerprint, "confirmed_applied")
+                    assert len(promotions) == 1
+                    route_seconds = round(time.monotonic() - started, 3)
+                    results = clients.result(timeout=30)
             assert route.get() == "target"
             assert route_read_store.get(prefix, route_scope.resource_id) == {
                 "environment_id": "onprem", "revision": 2, "plan_digest": plan.fingerprint,
             }
             resent = publishing_transport.publish(event)
             assert resent.event_id == sent.event_id and resent.message_id != sent.message_id
-            duplicate = consumer.poll_once(owner_id="replacement-recovery-worker", wait_seconds=8)
-            assert duplicate == outcome and len(promotions) == 1
+            if USE_SERVICE:
+                with service.launch() as process:
+                    process.wait_for_outcome("recovery_effects_confirmed")
+                assert process.process.returncode == 0
+                with repo.transaction() as conn:
+                    applied = conn.execute("""SELECT command_document->>'step_id',fingerprint FROM sova_control.effects
+                        WHERE application_id=%s AND operation_id=%s AND status='confirmed_applied'""", (prefix, op)).fetchall()
+                    assert {row[0] for row in applied} == {PROMOTE, ROUTE}
+                    promotion, = (fingerprint for step, fingerprint in applied if step == PROMOTE)
+                    mutation_attempts, = conn.execute("""SELECT count(*) FROM sova_control.effect_events events
+                        JOIN sova_control.effects effects USING (tenant_id,application_id,idempotency_key)
+                        WHERE effects.application_id=%s AND effects.fingerprint=%s AND events.status='in_flight'""",
+                        (prefix, promotion)).fetchone()
+                assert mutation_attempts == 1
+            else:
+                duplicate = consumer.poll_once(owner_id="replacement-recovery-worker", wait_seconds=8)
+                assert duplicate == outcome and len(promotions) == 1
+                mutation_attempts = len(promotions)
+            record["client_budget_result"] = {"seconds": budget.seconds, "max_attempts": budget.max_attempts,
+                                              "confirmed": sum(row["result"] == "CONFIRMED" for row in results),
+                                              "total": len(results)}
             assert len(results) == CLIENTS and all(row["result"] == "CONFIRMED" for row in results)
             first_read = client.get("/orders", params={"customer": "cloud-failover", "idempotency_key": "trial-1"})
             assert first_read.status_code == 200 and first_read.json() == receipts[0]
@@ -489,7 +535,7 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
                                   "initial_503_clients": len(initial_rejected), "final_client_failures": 0,
                                   "verified_recovery_evidence_from_postgres": True,
                                   "client_max_completion_ms": max(row["elapsed_ms"] for row in results),
-                                  "promotion_mutations": len(promotions),
+                                  "promotion_mutations": mutation_attempts,
                                   "sqs_outbox_deferred_before_fence": True, "sqs_duplicate_acknowledged": True,
                                   "postgres_bound_https_route": True,
                                   "same_app_origin": True, "client_replayed_key_once": True,
@@ -501,6 +547,8 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
             if LOSE_REPLY:
                 record["failover"].update(lost_promotion_reply=True, mutation_blocked_before_settlement=True,
                                           original_receipt_recovered=True)
+            if USE_SERVICE:
+                record["failover"].update(service_processes=service.processes, service_duplicate_acknowledged=True)
             print(json.dumps(record["failover"], sort_keys=True), flush=True)
     finally:
         if owned_containers() == [prefix]:

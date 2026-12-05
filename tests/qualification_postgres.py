@@ -170,6 +170,8 @@ def main():
                         help="Opt in to one disposable personal AWS host failure using a new private directory")
     parser.add_argument("--aws-recovery-lose-promotion-reply", action="store_true",
                         help="Also exercise read-only takeover after a promotion response is lost")
+    parser.add_argument("--aws-recovery-service-process", action="store_true",
+                        help="Run the packaged recovery consumer in independent processes")
     parser.add_argument("--http-mode", choices=("cold_deferred", "prepared_deferred", "prepared_bounded", "ready_deferred", "ready_bounded", "ready_backpressure"))
     parser.add_argument("--browser-tools", type=Path)
     parser.add_argument("--browser-executable", type=Path)
@@ -199,6 +201,9 @@ def main():
         parser.error("AWS recovery requires the physical-recovery suite and a separate new private directory")
     if args.aws_recovery_lose_promotion_reply and not args.aws_recovery_artifacts:
         parser.error("Losing a promotion reply requires the disposable AWS recovery trial")
+    if args.aws_recovery_service_process and (
+            not args.aws_recovery_artifacts or args.aws_recovery_lose_promotion_reply):
+        parser.error("The service-process recovery trial requires its own disposable AWS run")
     if (args.suite in ('pool', 'pool-lifecycle')) != (args.pool_source is not None):
         parser.error('Only the pool suites require --pool-source')
     if args.pool_source and not (args.pool_source / 'psycopg_pool-3.3.3.dist-info/METADATA').is_file():
@@ -404,6 +409,10 @@ def main():
                                      root / "src/sova/application/outbox.py",
                                      root / "src/sova/qualification/order_app.py",
                                      root / "infra/personal-journey/gcp_rke2_canary.py"])
+        if args.aws_recovery_service_process:
+            measured_sources.extend([root / "tests/qualification_physical_recovery_process.py",
+                                     root / "src/sova/service/physical_recovery_runtime.py",
+                                     root / "src/sova/service/main.py"])
     if args.suite == "control-restore":
         tests = ["tests/integration/test_control_database_restore.py",
                  "tests/integration/test_postgres_authority_rollback.py"]
@@ -547,6 +556,8 @@ def main():
                 env["SOVA_TEST_AWS_PG_FAILOVER_ARTIFACTS"] = str(args.aws_recovery_artifacts.resolve())
                 if args.aws_recovery_lose_promotion_reply:
                     env["SOVA_TEST_AWS_PG_FAILOVER_LOST_REPLY"] = "1"
+                if args.aws_recovery_service_process:
+                    env["SOVA_TEST_AWS_PG_FAILOVER_SERVICE"] = "1"
             if args.browser_tools:
                 env.update(SOVA_TEST_RECOVERY_BROWSER_TOOLS=str(args.browser_tools),
                            SOVA_TEST_RECOVERY_BROWSER_EXECUTABLE=str(args.browser_executable),
@@ -598,6 +609,10 @@ def main():
                             "lost_promotion_reply", "mutation_blocked_before_settlement", "original_receipt_recovered",
                     )):
                         raise RuntimeError("AWS recovery run did not prove lost-reply settlement")
+                    if args.aws_recovery_service_process and (
+                        failover.get("service_processes") != 3 or not failover.get("service_duplicate_acknowledged")
+                    ):
+                        raise RuntimeError("AWS recovery did not prove service restart and duplicate delivery")
                     report["aws_recovery_artifact_sha256"] = hashlib.sha256(raw).hexdigest()
                 report["database_filesystem_usage"] = docker(
                     "exec", container, "df", "-k", "/var/lib/postgresql/data").splitlines()

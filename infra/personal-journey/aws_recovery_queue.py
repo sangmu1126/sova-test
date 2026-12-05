@@ -13,7 +13,7 @@ from sova.domain.contracts import ContractError, canonical_json
 
 
 @contextmanager
-def recovery_queue(peer, record):
+def recovery_queue(peer, record, *, observe_ec2=False):
     identity = peer.session.client("sts", config=SDK).get_caller_identity()
     principal = identity["Arn"]
     if identity["Account"] != ACCOUNT or not re.fullmatch(
@@ -82,7 +82,7 @@ def recovery_queue(peer, record):
         raise ContractError("A recovery queue identity has a forbidden capability")
 
     try:
-        with recovery_queue_roles(peer, registration, principal, record) as clients:
+        with recovery_queue_roles(peer, registration, principal, record, observe_ec2=observe_ec2) as clients:
             create(registration.dead_letter_name, {
                 "MessageRetentionPeriod": "345600",
                 "RedriveAllowPolicy": canonical_json({
