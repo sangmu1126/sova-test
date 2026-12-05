@@ -1,0 +1,128 @@
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from uuid import uuid4
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from postgres_business import Route
+import psycopg
+import pytest
+
+from sova.adapters.ed25519_evidence import Ed25519EvidenceSigner
+from sova.adapters.postgres_evidence_observations import PostgresEvidenceObservations
+from sova.adapters.postgres_operations import PostgresOperationRepository
+from sova.adapters.postgres_physical_recovery import PROMOTE, ROUTE, PhysicalRecoveryBinding, PostgresRecoveryState
+from sova.adapters.postgres_plans import PostgresLifecycleRepository
+from sova.adapters.postgres_signed_evidence import PostgresSignedEvidence
+from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
+from sova.domain.contracts import ContractError, ResourceScope
+from sova.domain.evidence import EvidenceRecord, RevisionSet, VerificationResult
+from sova.domain.operations import OperationRequest
+from sova.domain.plans import LifecyclePlan, PlanApproval, PlanPurpose
+from sova.domain.signed_evidence import VerifierTrust
+from sova.domain.verifier_registry import VerifierTrustChange
+from sova.service.physical_recovery import PhysicalRecoveryWorker, RegisteredPhysicalRecovery
+
+
+pytestmark = pytest.mark.postgres
+
+
+@pytest.fixture
+def recovery(postgres_database):
+    dsn, role = postgres_database
+
+    def now():
+        return datetime.now(UTC)
+
+    tenant, app = uuid4().hex, "orders"
+    standby = ResourceScope(tenant, app, "onprem", "standby")
+    binding = PhysicalRecoveryBinding(standby, replace(standby, resource_id="route"), "000000000123",
+                                      "ap-northeast-2", "i-0123456789abcdef0", "123456", 2, "0/FF")
+    revision = binding.steps[0].expected_revision
+    deadline = now() + timedelta(minutes=2)
+    plan = LifecyclePlan("recover", tenant, app, "planner", PlanPurpose.RECOVERY,
+        RevisionSet(revision, revision, revision, revision), deadline, binding.steps, (binding.obligation,),
+        "a" * 64, "Test a separately approved restoration from host failure")
+    approval = PlanApproval(plan.fingerprint, "reviewer", plan.purpose, deadline)
+
+    def connect():
+        return psycopg.connect(dsn, user=role)
+
+    repo = PostgresLifecycleRepository(connect, tenant_id=tenant, clock=now)
+    repo.save_plan(plan)
+    repo.save_approval(app, plan.plan_id, "approved", approval)
+    PostgresOperationRepository(repo).submit(OperationRequest(tenant, app, "operation", plan.plan_id,
+        plan.fingerprint, "approved", 1, "operator", "only-this-recovery"))
+    signer = Ed25519EvidenceSigner(Ed25519PrivateKey.generate(), issuer_id="recovery-observer", key_id="test-key")
+    trust = VerifierTrust(signer.issuer_id, signer.key_id, signer.public_key_hex, (standby,),
+                          (binding.obligation.verifier_version,), now() - timedelta(seconds=5), deadline)
+    change = VerifierTrustChange(tenant, app, 1, trust, "key-requester", "key-reviewer", "Independent recovery proof",
+                                now(), deadline)
+    registry = PostgresVerifierRegistry(connect, tenant_id=tenant, application_id=app)
+    registry.publish(change)
+
+    def add_evidence(**changes):
+        artifact = {"binding": revision, "fence": "terminated", "system_identifier": "123456", "in_recovery": True,
+                    "timeline": 2, "durable_lsn": "0/FF"} | changes
+        checksum = PostgresEvidenceObservations(connect, tenant_id=tenant).record(app, binding.obligation.obligation_id, artifact)
+        at = now()
+        record = EvidenceRecord(uuid4().hex, binding.obligation.obligation_id, standby, plan.revisions,
+            binding.obligation.verifier_version, at, deadline, VerificationResult.PASS, "artifact", checksum)
+        PostgresSignedEvidence(connect, tenant_id=tenant).save_envelope(signer.sign(record, issued_at=at))
+
+    live = SimpleNamespace(fenced=False, state=PostgresRecoveryState("123456", True, 2, "0/FF"), calls=0,
+                           revoke_on_promotion=False)
+    route = Route("source")
+
+    def promote():
+        live.calls += 1
+        live.state = PostgresRecoveryState("123456", False, 3, "0/100")
+        if live.revoke_on_promotion:
+            registry.publish(replace(change, revision=2, trust=replace(trust, revoked=True), approved_at=now()))
+        return True
+
+    def authorize(current_plan, current_approval):
+        if (plan, approval) != (current_plan, current_approval):
+            raise ContractError("Approval differs from this recovery")
+
+    def registration(asked_tenant, asked_app):
+        return (RegisteredPhysicalRecovery(binding, lambda: live.fenced, lambda: live.state, promote, route,
+                 lambda: not live.state.in_recovery) if (asked_tenant, asked_app) == (tenant, app) else None)
+
+    def drive(owner="one"):
+        worker = PhysicalRecoveryWorker(repo, registration_for=registration, evidence_issuer=signer.issuer_id,
+                                        authenticate_approval=authorize, governance_guard=lambda *_: deadline)
+        return worker.drive(app, "operation", owner_id=owner)
+
+    def effects():
+        with repo.transaction() as conn:
+            return dict(conn.execute("SELECT command_document->>'step_id',status FROM sova_control.effects "
+                                     "WHERE application_id=%s", (app,)).fetchall())
+
+    return live, route, add_evidence, drive, effects
+
+
+def test_registered_worker_refreshes_signed_proof_and_keeps_one_promotion_across_owners(recovery):
+    live, route, add_evidence, drive, effects = recovery
+    assert drive()["status"] == "waiting_for_terminal_fence" and effects() == {}
+    live.fenced = True
+    assert drive()["status"] == "waiting_for_recovery_evidence" and effects() == {}
+    add_evidence(durable_lsn="0/FE")
+    with pytest.raises(ContractError, match="WAL"):
+        drive()
+    assert effects() == {} and live.calls == 0 and route.get() == "source"
+    add_evidence()
+    first = drive()
+    assert first["status"] == "recovery_effects_confirmed"
+    assert effects() == {PROMOTE: "confirmed_applied", ROUTE: "confirmed_applied"}
+    assert drive("replacement") == first and live.calls == 1 and route.get() == "target"
+
+
+def test_revoked_recovery_verifier_prevents_routing_after_promotion(recovery):
+    live, route, add_evidence, drive, effects = recovery
+    live.fenced = live.revoke_on_promotion = True
+    add_evidence()
+    with pytest.raises(ContractError, match="revoked|trust"):
+        drive()
+    assert live.calls == 1 and route.get() == "source"
+    assert effects() == {PROMOTE: "confirmed_applied"}
