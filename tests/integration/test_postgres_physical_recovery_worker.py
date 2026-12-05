@@ -201,7 +201,8 @@ def test_lost_promotion_reply_waits_for_quiescence_and_only_reads_the_prior_effe
     assert not lost.acknowledge and lost.status == "waiting_for_effect_reconciliation"
     assert effects() == {PROMOTE: "unknown"} and live.calls == 1 and route.get() == "source"
 
-    assert deliver().status == "waiting_for_worker"
+    busy = deliver()
+    assert busy.status == "waiting_for_worker" and busy.retry_after_seconds == 30
     live.expire_previous_lease()
     assert deliver() == lost
     live.prior_worker_running = False

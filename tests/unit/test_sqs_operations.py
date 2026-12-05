@@ -332,11 +332,13 @@ def test_foreign_queue_receipt_cannot_be_acknowledged_or_deferred(
         stub.assert_no_pending_responses()
 
 
-@pytest.mark.parametrize("worker_options, expected_delay", [({}, 30), ({"defer_seconds": 5}, 5)])
+@pytest.mark.parametrize("worker_options, retry_after, expected_delay", [
+    ({}, None, 30), ({"defer_seconds": 5}, None, 5), ({"defer_seconds": 5}, 30, 30),
+])
 def test_waiting_worker_defers_with_its_registered_delay(
-    registration, event, client, now, worker_options, expected_delay
+    registration, event, client, now, worker_options, retry_after, expected_delay
 ):
-    pending = DeliveryOutcome(False, "waiting_for_terminal_fence", "op")
+    pending = DeliveryOutcome(False, "waiting_for_worker", "op", retry_after_seconds=retry_after)
     handler = SimpleNamespace(allowed_tenants=registration.allowed_tenants, handle=lambda *_args, **_kwargs: pending)
     consumer = SQSPhaseWorker(transport(registration, client, now), handler, **worker_options)
     with Stubber(client) as stub:

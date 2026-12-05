@@ -17,6 +17,7 @@ class DeliveryOutcome:
     status: str
     operation_id: str
     result: dict | None = None
+    retry_after_seconds: int | None = None
 
     def __post_init__(self):
         if type(self.acknowledge) is not bool:
@@ -25,6 +26,11 @@ class DeliveryOutcome:
         identifier(self.operation_id, "operation ID")
         if self.result is not None:
             canonical_json(self.result)
+        if self.retry_after_seconds is not None and (
+            self.acknowledge or type(self.retry_after_seconds) is not int
+            or not 1 <= self.retry_after_seconds <= 900
+        ):
+            raise ContractError("Retry delay requires a pending outcome and a bounded interval")
 
 
 class MigrationOperationDelivery:
@@ -140,5 +146,6 @@ class SQSPhaseWorker:
         if outcome.acknowledge:
             self.transport.acknowledge(delivery)
         else:
-            self.transport.defer(delivery, seconds=self.defer_seconds)
+            delay = max(self.defer_seconds, outcome.retry_after_seconds or self.defer_seconds)
+            self.transport.defer(delivery, seconds=delay)
         return outcome

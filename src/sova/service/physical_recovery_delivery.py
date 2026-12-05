@@ -37,7 +37,8 @@ class PhysicalRecoveryDelivery:
             "waiting_for_terminal_fence", "waiting_for_recovery_evidence",
             "waiting_for_worker", "waiting_for_effect_reconciliation",
         }:
-            return DeliveryOutcome(False, result["status"], operation)
+            retry_after = 30 if result["status"] == "waiting_for_worker" else None
+            return DeliveryOutcome(False, result["status"], operation, retry_after_seconds=retry_after)
         receipts = self._confirmed(plan, operation)
         if result.get("status") != "recovery_effects_confirmed" or receipts is None or result.get("receipts") != receipts:
             raise ContractError("Recovery worker has no matching immutable completion receipts")
