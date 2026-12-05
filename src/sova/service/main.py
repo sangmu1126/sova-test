@@ -4,6 +4,7 @@
                              run before each rollout, as the schema owner)
     sova-service serve-api   the HTTP API (a Deployment, any number of replicas)
     sova-service run-worker  a handoff worker (a Deployment, any number of replicas)
+    sova-service run-physical-recovery  a scoped SQS recovery consumer
 
 Every replica is stateless: the database holds registrations, plans,
 authority, leases and the effect ledger; the authority witness is shared.
@@ -153,7 +154,9 @@ def _health_server(worker, stall_seconds, port, *, host="0.0.0.0"):
     class Health(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802 - http.server API
             stalled = time.monotonic() - worker.progressed > stall_seconds
-            ok = self.path == "/healthz" and not stalled
+            ok = not stalled and (
+                self.path == "/healthz" or (self.path == "/readyz" and getattr(worker, "ready", False))
+            )
             self.send_response(200 if ok else 503)
             self.send_header("content-type", "application/json")
             self.end_headers()
@@ -237,6 +240,8 @@ def main(argv=None):
     worker = commands.add_parser("run-worker", help="Run a handoff worker")
     worker.add_argument("--health-port", type=int, default=8081)
     worker.add_argument("--poll-seconds", type=float, default=5.0)
+    recovery = commands.add_parser("run-physical-recovery", help="Run a registered physical recovery consumer")
+    recovery.add_argument("--health-port", type=int, default=8081)
     args = parser.parse_args(argv)
     _logging()
     try:
@@ -244,6 +249,10 @@ def main(argv=None):
             return migrate()
         if args.command == "serve-api":
             return serve_api(host=args.host, port=args.port)
+        if args.command == "run-physical-recovery":
+            from sova.service.physical_recovery_runtime import run_physical_recovery
+
+            return run_physical_recovery(health_port=args.health_port)
         return run_worker(health_port=args.health_port, poll_seconds=args.poll_seconds)
     except Exception:
         log.exception("%s failed", args.command)

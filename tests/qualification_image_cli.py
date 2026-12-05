@@ -27,9 +27,15 @@ CASES = (
      "Worker poll_seconds must be positive and below the stall timeout"),
     ("empty-catalog", [], {}, "At least one application is required"),
 )
+RECOVERY_CASES = (
+    ("recovery-invalid-health-port", ["--health-port", "0"], {}, "Invalid recovery health port"),
+    ("recovery-missing-registration", [], {}, "SOVA_PHYSICAL_RECOVERY_FILE is required"),
+    ("recovery-nonprivate-registration", [], {"SOVA_PHYSICAL_RECOVERY_FILE": "/run/fixture/execution"},
+     "Private operator file permissions required"),
+)
 
 
-def accepted_rejection(returncode, output, expected):
+def accepted_rejection(returncode, output, expected, *, service="run-worker"):
     if returncode != 1:
         return False
     try:
@@ -40,7 +46,7 @@ def accepted_rejection(returncode, output, expected):
         return False
     errors = [line for line in logs if line.get("level") == "ERROR"]
     exception = errors[0].get("exc", "") if len(errors) == 1 else ""
-    return (len(errors) == 1 and errors[0].get("msg") == "run-worker failed"
+    return (len(errors) == 1 and errors[0].get("msg") == f"{service} failed"
             and type(exception) is str and bool(exception.splitlines())
             and exception.splitlines()[-1].endswith("ContractError: " + expected)
             and not any("serving" in line.get("msg", "") for line in logs))
@@ -82,10 +88,12 @@ def main():
     parser.add_argument("--image", required=True)
     parser.add_argument("--architecture", required=True, choices=("arm64", "amd64"))
     parser.add_argument("--artifacts", required=True, type=Path)
+    parser.add_argument("--service", choices=("run-worker", "run-physical-recovery"), default="run-worker")
     args = parser.parse_args()
     identity = inspect_image(args.image, args.architecture)
     args.artifacts.mkdir(mode=0o700, parents=True, exist_ok=False)
     report = {"schema_version": "worker-image-startup.v1", "observed_at": datetime.now(UTC).isoformat(),
+              "service": args.service,
               **identity, "qualification_issued": False, "authorizes_execution": False,
               "pod_observed": False, "healthy_worker_observed": False,
               "source_overlay": False, "network": "none", "cases": []}
@@ -93,7 +101,8 @@ def main():
         fixtures = Path(tmp)
         fixtures.chmod(0o755)
         base = fixture_files(fixtures)
-        for case, arguments, changes, expected in CASES:
+        cases = RECOVERY_CASES if args.service == "run-physical-recovery" else CASES
+        for case, arguments, changes, expected in cases:
             name = "sova-image-cli-" + uuid4().hex
             command = ["docker", "run", "--rm", "--pull", "never", "--name", name,
                        "--label", "sova.image-cli=" + name, "--network", "none", "--read-only",
@@ -104,7 +113,7 @@ def main():
             for key, value in {**base, **changes}.items():
                 command.extend(("--env", key + "=" + value))
             # Use the image's actual ENTRYPOINT, not Python source injection.
-            command.extend((args.image, "run-worker", *arguments))
+            command.extend((args.image, args.service, *arguments))
             output, code, error = "", None, None
             try:
                 run = subprocess.run(command, text=True, stdout=subprocess.PIPE,
@@ -125,7 +134,7 @@ def main():
             log.chmod(0o600)
             report["cases"].append({"name": case, "exit_code": code, "error": error,
                                      "expected_contract_error": expected,
-                                     "passed": accepted_rejection(code, output, expected),
+                                     "passed": accepted_rejection(code, output, expected, service=args.service),
                                      "log_sha256": hashlib.sha256(output.encode()).hexdigest()})
     report["passed"] = all(case["passed"] for case in report["cases"])
     path = args.artifacts / "run.json"

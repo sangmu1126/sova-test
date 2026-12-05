@@ -1,0 +1,260 @@
+"""Production assembly for a deployment-pinned physical recovery operation."""
+
+from dataclasses import dataclass
+from datetime import datetime
+from hashlib import sha256
+import logging
+import os
+import re
+import secrets
+import signal
+import ssl
+import threading
+import time
+from urllib.parse import urlsplit
+
+import boto3
+from botocore.config import Config
+import httpx
+import psycopg
+from psycopg.conninfo import conninfo_to_dict
+
+from sova.adapters.kubernetes.https import private_text
+from sova.adapters.postgres_handoff_claims import require_no_security_hold
+from sova.adapters.postgres_physical_recovery import (
+    PhysicalRecoveryBinding, ec2_is_terminated, promote_registered_standby, read_standby_state,
+)
+from sova.adapters.postgres_physical_recovery_route import PhysicalRecoveryRouteRegistration, PostgresPhysicalRecoveryRoute
+from sova.adapters.postgres_plans import PostgresLifecycleRepository
+from sova.adapters.postgres_security_routes import PostgresSecurityRoutes
+from sova.adapters.registration.graph_codec import json_document
+from sova.adapters.sqs_operations import SQSOperationTransport, SQSQueueRegistration
+from sova.application.operation_delivery import SQSPhaseWorker
+from sova.domain.contracts import ContractError, ResourceScope, digest, identifier
+from sova.domain.operations import OperationEventReference
+from sova.service.config import _required
+from sova.service.physical_recovery import PhysicalRecoveryWorker, RegisteredPhysicalRecovery
+from sova.service.physical_recovery_delivery import PhysicalRecoveryDelivery
+
+
+log = logging.getLogger("sova.physical_recovery")
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryDeployment:
+    binding: PhysicalRecoveryBinding
+    route: PhysicalRecoveryRouteRegistration
+    queue: SQSQueueRegistration
+    plan_id: str
+    plan_digest: str
+    operation_id: str
+    approval_id: str
+    approver: str
+    evidence_issuer: str
+    ledger_dsn_file: str
+    route_dsn_file: str
+    standby_dsn_file: str
+    target_app_dsn_file: str
+    readback_url: str
+    readback_ca_file: str
+    readback_ca_sha256: str
+    readback_token_file: str
+    tenant_header: str = "x-sova-tenant"
+    application_header: str = "x-sova-application"
+
+    def __post_init__(self):
+        for value in (self.plan_id, self.operation_id, self.approval_id, self.approver, self.evidence_issuer):
+            identifier(value)
+        digest(self.plan_digest)
+        digest(self.readback_ca_sha256)
+        if (self.tenant_header == self.application_header or any(not re.fullmatch(r"x-[a-z0-9-]{1,50}", header)
+                for header in (self.tenant_header, self.application_header))):
+            raise ContractError("Distinct scoped readback headers required")
+        if (self.binding.route != self.route.scope
+                or (self.binding.source_account, self.binding.source_region) != (self.queue.account_id, self.queue.region)
+                or self.queue.allowed_tenants != (self.binding.standby.tenant_id,)
+                or self.queue.publisher_principal_arn == self.queue.consumer_principal_arn):
+            raise ContractError("Queue, route and physical recovery deployment scopes differ")
+        endpoint = urlsplit(self.readback_url)
+        if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username or endpoint.password
+                or endpoint.query or endpoint.fragment or not endpoint.path.startswith("/") or endpoint.port == 0):
+            raise ContractError("An explicit HTTPS serving readback is required")
+
+    @classmethod
+    def from_env(cls, env):
+        raw = private_text(_required("SOVA_PHYSICAL_RECOVERY_FILE", env))
+        expected = _required("SOVA_PHYSICAL_RECOVERY_SHA256", env)
+        digest(expected)
+        if sha256(raw.encode()).hexdigest() != expected:
+            raise ContractError("Physical recovery registration digest mismatch")
+        try:
+            document = json_document(raw)
+            binding, route, queue = (document.pop(key) for key in ("binding", "route", "queue"))
+            binding = PhysicalRecoveryBinding(
+                **{**binding, "standby": ResourceScope(**binding["standby"]), "route": ResourceScope(**binding["route"])})
+            route = PhysicalRecoveryRouteRegistration(**{**route, "scope": ResourceScope(**route["scope"])})
+            queue = SQSQueueRegistration(**{**queue, "allowed_tenants": tuple(queue["allowed_tenants"]),
+                "issued_at": datetime.fromisoformat(queue["issued_at"]), "valid_until": datetime.fromisoformat(queue["valid_until"])})
+            return cls(binding=binding, route=route, queue=queue, **document)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise ContractError("Invalid physical recovery deployment document") from None
+
+
+def _db_parameters(path):
+    try:
+        values = conninfo_to_dict(private_text(path, limit=16384).strip())
+    except psycopg.Error:
+        raise ContractError("Invalid recovery DSN") from None
+    if (values.get("sslmode") != "verify-full" or values.get("service")
+            or any(not values.get(key) for key in ("host", "dbname", "user", "sslrootcert"))
+            or any("," in values.get(key, "") for key in ("host", "hostaddr", "port"))):
+        raise ContractError("A single certificate-verified PostgreSQL endpoint is required")
+    return values
+
+
+def _paired_connections(admin_file, reader_file):
+    admin, reader = map(_db_parameters, (admin_file, reader_file))
+    for key in ("host", "hostaddr", "port", "dbname", "sslrootcert"):
+        if admin.get(key) != reader.get(key):
+            raise ContractError("Recovery role endpoints do not name the same database")
+    if admin["user"] == reader["user"]:
+        raise ContractError("Recovery roles must be separate")
+    return admin, reader
+
+
+def _consume_identity(session, queue, sdk):
+    account = queue.account_id
+    caller = session.client("sts", endpoint_url=f"https://sts.{queue.region}.amazonaws.com",
+                            config=sdk, verify=True).get_caller_identity()
+    principal = queue.consumer_principal_arn
+    assumed = rf"arn:aws:sts::{account}:assumed-role/{re.escape(principal.rsplit('/', 1)[1])}/[^/]+"
+    if caller.get("Account") != account or not (
+        caller.get("Arn") == principal or (":role/" in principal and re.fullmatch(assumed, caller.get("Arn", "")))
+    ):
+        raise ContractError("AWS caller differs from the registered queue consumer")
+
+
+class RecoveryProcess:
+    def __init__(self, poller):
+        self.poller = poller
+        self.progressed = time.monotonic()
+        self.stopping = threading.Event()
+        self.ready = False
+
+    def run(self):
+        owner = f"physical-recovery-{secrets.token_hex(12)}"
+        while not self.stopping.is_set():
+            self.progressed = time.monotonic()
+            try:
+                outcome = self.poller.poll_once(owner_id=owner, wait_seconds=5)
+            except Exception as error:  # leave the queue's receipt outstanding on any uncertain result
+                self.ready = False
+                log.warning("recovery poll paused (%s)", type(error).__name__)
+                self.stopping.wait(2)
+            else:
+                self.ready = True
+                if outcome is not None:
+                    log.info("recovery outcome %s", outcome.status)
+
+
+def run_physical_recovery(env=os.environ, *, health_port=8081):
+    from sova.service.main import _health_server, schema_ready
+
+    if type(health_port) is not int or not 1 <= health_port <= 65535:
+        raise ContractError("Invalid recovery health port")
+    deployment = RecoveryDeployment.from_env(env)
+    ledger, route_dsn = _paired_connections(deployment.ledger_dsn_file, deployment.route_dsn_file)
+    standby, target_app = _paired_connections(deployment.standby_dsn_file, deployment.target_app_dsn_file)
+
+    def connect():
+        return psycopg.connect(**{**ledger, "connect_timeout": 5})
+
+    if not schema_ready(connect):
+        raise ContractError("Recovery control schema migrations are incomplete")
+    binding, queue = deployment.binding, deployment.queue
+    tenant, app = binding.standby.tenant_id, binding.standby.application_id
+    repo = PostgresLifecycleRepository(connect, tenant_id=tenant)
+    plan = repo.get_plan(app, deployment.plan_id)
+    if plan.fingerprint != deployment.plan_digest:
+        raise ContractError("Stored recovery plan differs from its registration")
+    session = boto3.Session(region_name=queue.region)
+    sdk = Config(connect_timeout=3, read_timeout=12, retries={"total_max_attempts": 2, "mode": "standard"})
+    _consume_identity(session, queue, sdk)
+    ec2 = session.client("ec2", endpoint_url=f"https://ec2.{queue.region}.amazonaws.com", config=sdk, verify=True)
+    sqs = session.client("sqs", endpoint_url=queue.endpoint, config=sdk, verify=True)
+    def authenticate(candidate):
+        if candidate != queue:
+            raise ContractError("Recovery queue differs from the pinned operator registration")
+
+    transport = SQSOperationTransport(queue, sqs, authenticate_registration=authenticate)
+    transport.verify()
+
+    ca = private_text(deployment.readback_ca_file, limit=16384)
+    if sha256(ca.encode()).hexdigest() != deployment.readback_ca_sha256:
+        raise ContractError("Serving readback CA differs from registration")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(cadata=ca)
+    client = httpx.Client(verify=context, trust_env=False, follow_redirects=False, timeout=4)
+    token = private_text(deployment.readback_token_file, limit=4096).strip()
+    if not token or any(c in token for c in "\r\n"):
+        raise ContractError("A single private readback token is required")
+
+    def observe():
+        try:
+            headers = {"authorization": f"Bearer {token}", deployment.tenant_header: tenant,
+                       deployment.application_header: app}
+            with client.stream("GET", deployment.readback_url, headers=headers) as response:
+                if response.status_code == 200:
+                    side, = response.headers.get_list("x-sova-side")
+                    return side if side in ("source", "target") else None
+        except (httpx.HTTPError, ValueError):
+            return None
+        return None
+
+    def inspect():
+        with psycopg.connect(**{**standby, "connect_timeout": 5}) as conn:
+            return read_standby_state(conn)
+
+    def promote():
+        with psycopg.connect(**{**standby, "connect_timeout": 5}, autocommit=True) as conn:
+            return promote_registered_standby(conn, binding, database=standby["dbname"], role=standby["user"])
+
+    def ready():
+        with psycopg.connect(**{**target_app, "connect_timeout": 5, "target_session_attrs": "read-write"}) as conn:
+            return conn.execute("SELECT NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean").fetchone() == (True,)
+
+    def approved(current, approval):
+        saved = repo.get_approval(app, deployment.approval_id)
+        if current != plan or saved.approval != approval or saved.revoked or approval.approved_by != deployment.approver:
+            raise ContractError("Recovery approval differs from the registered approval")
+
+    def governance(_plan, _now):
+        with repo.transaction() as conn:
+            require_no_security_hold(conn, connect, tenant, app)
+        return min(plan.valid_until, queue.valid_until)
+
+    try:
+        routes = PostgresSecurityRoutes(lambda: psycopg.connect(**{**route_dsn, "connect_timeout": 5}), tenant_id=tenant)
+        route = PostgresPhysicalRecoveryRoute(routes, binding, plan, deployment.route, observe=observe)
+        registered = RegisteredPhysicalRecovery(binding, lambda: ec2_is_terminated(ec2, binding), inspect, promote, route, ready)
+        worker = PhysicalRecoveryWorker(repo, registration_for=lambda t, a: registered if (t, a) == (tenant, app) else None,
+            evidence_issuer=deployment.evidence_issuer, authenticate_approval=approved, governance_guard=governance)
+        event = worker.operations.get_event(app, deployment.operation_id)
+        reference = OperationEventReference.from_event(event)
+        if (reference.plan_id, reference.plan_digest, reference.approval_id) != (
+            deployment.plan_id, deployment.plan_digest, deployment.approval_id,
+        ):
+            raise ContractError("Outbox operation differs from the registered recovery")
+        poller = SQSPhaseWorker(transport, PhysicalRecoveryDelivery(worker, reference=reference), defer_seconds=5)
+        process = RecoveryProcess(poller)
+        signal.signal(signal.SIGTERM, lambda *_: process.stopping.set())
+        signal.signal(signal.SIGINT, lambda *_: process.stopping.set())
+        health = _health_server(process, 100, health_port, host="127.0.0.1")
+        try:
+            process.run()
+        finally:
+            health.shutdown()
+            health.server_close()
+    finally:
+        client.close()
+    return 0

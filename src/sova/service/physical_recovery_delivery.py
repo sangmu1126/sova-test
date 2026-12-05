@@ -10,13 +10,18 @@ from sova.domain.plans import PlanPurpose
 
 
 class PhysicalRecoveryDelivery:
-    def __init__(self, worker):
+    def __init__(self, worker, *, reference=None):
+        if reference is not None and not isinstance(reference, OperationEventReference):
+            raise ContractError("Typed registered recovery operation required")
         self.worker = worker
+        self.reference = reference
         self.allowed_tenants = (worker.operations.tenant_id,)
 
     def handle(self, event, *, owner_id):
         identifier(owner_id, "owner_id")
         reference = OperationEventReference.from_event(event)
+        if self.reference is not None and reference != self.reference:
+            raise ContractError("Recovery message is outside the registered operation")
         repo = self.worker.operations
         if reference.tenant_id != repo.tenant_id:
             raise ContractError("Recovery message cannot select another tenant")
