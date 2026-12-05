@@ -18,6 +18,7 @@ from sova.application.execution_recovery import ExecutionRecovery
 from sova.application.plans import ApprovedPlanExecutor
 from sova.application.stored_plans import StoredPlanExecutor
 from sova.domain.contracts import ContractError, EffectCommand, EffectStatus, ExecutionPermit, identifier
+from sova.domain.execution import QuiescenceProof
 from sova.domain.plans import PlanPurpose
 from sova.ports.execution import ExecutionBusy, RecoveryRequired
 from sova.ports.plans import RecordNotFound
@@ -82,6 +83,9 @@ class PhysicalRecoveryWorker:
         proof = self.quiescence.prove(self.lifecycle, plan.tenant_id, app, operation_id, pending)
         if proof is None:
             return False
+        if (not isinstance(proof, QuiescenceProof)
+                or (proof.tenant_id, proof.application_id, proof.operation_id) != (plan.tenant_id, app, operation_id)):
+            raise ContractError("Quiescence proof is outside the physical recovery operation")
         recovery = ExecutionRecovery(self.ownership, authenticate_proof=lambda current: (
             require_accept(self.quiescence.authenticate, current)))
         lease = recovery.acquire(proof, owner_id, lease_seconds=60)

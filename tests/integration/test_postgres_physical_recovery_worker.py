@@ -84,7 +84,7 @@ def recovery(postgres_database):
 
     live = SimpleNamespace(fenced=False, state=PostgresRecoveryState("123456", True, 2, "0/FF"), calls=0,
                            revoke_on_promotion=False, lose_promotion_response=False, prior_worker_running=True,
-                           remote_settled=False)
+                           remote_settled=False, wrong_proof_scope=False)
     prior_uid = str(uuid4())
     live.prior_owner = f"recovery-first.{prior_uid}.abcd1234"
     route = Route("source")
@@ -113,6 +113,13 @@ def recovery(postgres_database):
             requests_settled=lambda **bound: live.remote_settled and bound["owner_id"] == live.prior_owner,
             clock=now,
         )
+        if live.wrong_proof_scope:
+            scoped_verifier = quiescence
+
+            def wrong_scope(*args):
+                return replace(scoped_verifier.prove(*args), application_id="other-app")
+
+            quiescence = SimpleNamespace(prove=wrong_scope, authenticate=scoped_verifier.authenticate)
         return PhysicalRecoveryWorker(repo, registration_for=registration, evidence_issuer=signer.issuer_id,
                                       authenticate_approval=authorize, governance_guard=lambda *_: deadline,
                                       quiescence=quiescence)
@@ -201,6 +208,11 @@ def test_lost_promotion_reply_waits_for_quiescence_and_only_reads_the_prior_effe
     assert deliver() == lost and effects() == {PROMOTE: "unknown"}
 
     live.remote_settled = True
+    live.wrong_proof_scope = True
+    with pytest.raises(ContractError, match="outside the physical recovery operation"):
+        deliver()
+    assert effects() == {PROMOTE: "unknown"}
+    live.wrong_proof_scope = False
     finished = deliver()
     assert finished.acknowledge and set(finished.result["receipts"]) == {PROMOTE, ROUTE}
     assert deliver() == finished and live.calls == 1 and route.get() == "target"
