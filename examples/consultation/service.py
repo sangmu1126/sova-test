@@ -26,7 +26,7 @@ import psycopg
 from .private_files import private_text
 from .objects import LocalObjects, S3Objects
 from .storage import AccessDenied, AppError, ConsultationStore
-from .telemetry import WorkloadTelemetry
+from .telemetry import configured_telemetry
 
 
 class TooLarge(AppError):
@@ -167,7 +167,7 @@ def create_app(
         )
     owns_objects = objects is None
     objects = objects if objects is not None else configured_objects()
-    telemetry = telemetry or WorkloadTelemetry(
+    telemetry = telemetry or configured_telemetry(
         application_id="consultation",
         environment=store.environment,
         deployment_revision=os.environ.get(
@@ -232,6 +232,8 @@ def create_app(
                 span.set_attribute("http.route", route)
                 span.set_attribute("http.request.method", request.method)
                 span.set_attribute("http.response.status_code", response.status_code)
+                if route == "/health" and request.method == "GET":
+                    telemetry.observe_health(response.status_code)
         response.headers.update(
             {
                 "Cache-Control": "no-store",

@@ -112,7 +112,7 @@ def certificates(root):
 
 
 @pytest.mark.parametrize("operational_signals", [False, True])
-def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operational_signals):
+def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operational_signals, monkeypatch):
     requests = pytest.importorskip("requests")
     pytest.importorskip("opentelemetry.proto")
     from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
@@ -465,6 +465,52 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
         )
         time.sleep(0.7)
         assert len(observations) == 3
+        if operational_signals:
+            from fastapi.testclient import TestClient
+            from examples.consultation.service import create_app
+            from examples.consultation.storage import DatabaseBoundary
+
+            route = tmp_path / "producer.json"
+            route.write_text(json.dumps({"origin": endpoints["source"].removesuffix("/v1/traces"),
+                "ca_file": str(tmp_path / "tls/ca.pem"), "cert_file": str(tmp_path / "tls/producer.pem"),
+                "key_file": str(tmp_path / "tls/producer.key"), "token_file": str(tokens / "source.token")}))
+            route.chmod(0o600)
+            monkeypatch.setenv("CONSULTATION_OTLP_CONFIG_FILE", str(route))
+
+            class ReadinessStore:
+                environment = "source"
+                ready = True
+
+                def health(self):
+                    if not self.ready:
+                        raise DatabaseBoundary()
+                    return {"status": "ready"}
+
+            store = ReadinessStore()
+            origin = "http://127.0.0.1:8794"
+            consultation = create_app(store, origin=origin, objects=object())
+            with TestClient(consultation, base_url=origin) as client:
+                assert client.get("/health").status_code == client.get("/health").status_code == 200
+                store.ready = False
+                assert client.get("/health").status_code == client.get("/health").status_code == 503
+                store.ready = True
+                assert client.get("/health").status_code == 200
+                assert consultation.state.telemetry.log_provider.force_flush(timeout_millis=5000)
+                assert consultation.state.telemetry.provider.force_flush(timeout_millis=5000)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and not errors:
+                with lock:
+                    workload_logs = [record for payload in operational["logs"] for r in payload.resource_logs
+                                     for group in r.scope_logs for record in group.log_records
+                                     if record.trace_id != span.trace_id]
+                if len(workload_logs) >= 3 and len(observations) >= 8:
+                    break
+                time.sleep(.1)
+            assert not errors, errors
+            assert [record.event_name for record in workload_logs] == [
+                "sova.workload.ready", "sova.workload.degraded", "sova.workload.recovered",
+            ]
+            assert {record.trace_id.hex() for record in workload_logs} <= {item.trace_id for item in observations}
     finally:
         try:
             docker("rm", "-f", name, name + "-validate", check=False)
