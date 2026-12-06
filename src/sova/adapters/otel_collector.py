@@ -13,10 +13,10 @@ import re
 from urllib.parse import urlsplit
 
 from sova.domain.contracts import ContractError, ResourceScope, digest, utc
+from sova.domain.telemetry import OPERATIONAL_EVENTS
 
 
 COLLECTOR_IMAGE = "otel/opentelemetry-collector-contrib@sha256:340c9ca6a36617084c6661bdc4f0fe92b7cda5a805d61673ec8db375fddc522b"
-OPERATIONAL_EVENTS = ("sova.workload.ready", "sova.workload.degraded", "sova.workload.recovered")
 
 
 @dataclass(frozen=True, slots=True)

@@ -12,6 +12,35 @@ import re
 
 from sova.domain.contracts import ContractError, ResourceScope, digest, identifier, utc
 
+OPERATIONAL_EVENTS = ("sova.workload.ready", "sova.workload.degraded", "sova.workload.recovered")
+
+
+def _verify_trace_context(trace_id, span_id):
+    for value, size in ((trace_id, 32), (span_id, 16)):
+        if (type(value) is not str or not re.fullmatch(f"[0-9a-f]{{{size}}}", value)
+                or set(value) == {"0"}):
+            raise ContractError("Nonzero OTel trace/span identifiers required")
+
+
+@dataclass(frozen=True, slots=True)
+class WorkloadHealthEvent:
+    scope: ResourceScope
+    deployment_digest: str
+    trace_id: str
+    span_id: str
+    timestamp_ns: int
+    event: str
+
+    def __post_init__(self):
+        if not isinstance(self.scope, ResourceScope):
+            raise ContractError("Authenticated observation scope required")
+        digest(self.deployment_digest)
+        _verify_trace_context(self.trace_id, self.span_id)
+        if type(self.timestamp_ns) is not int or not 0 < self.timestamp_ns < 2**63:
+            raise ContractError("Operational event timestamp required")
+        if type(self.event) is not str or self.event not in OPERATIONAL_EVENTS:
+            raise ContractError("Known workload health event required")
+
 
 @dataclass(frozen=True, slots=True)
 class SpanObservation:
@@ -28,13 +57,7 @@ class SpanObservation:
         if not isinstance(self.scope, ResourceScope):
             raise ContractError("Authenticated observation scope required")
         digest(self.deployment_digest)
-        for value, size in ((self.trace_id, 32), (self.span_id, 16)):
-            if (
-                type(value) is not str
-                or not re.fullmatch(f"[0-9a-f]{{{size}}}", value)
-                or set(value) == {"0"}
-            ):
-                raise ContractError("Nonzero OTel trace/span identifiers required")
+        _verify_trace_context(self.trace_id, self.span_id)
         if (
             type(self.start_ns) is not int
             or type(self.end_ns) is not int

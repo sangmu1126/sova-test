@@ -125,7 +125,7 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
         COLLECTOR_IMAGE,
         collector_configuration,
     )
-    from sova.adapters.otlp_projection import project_otlp
+    from sova.adapters.otlp_projection import project_otlp, project_otlp_health_events
     from sova.domain.contracts import ResourceScope
 
     candidate = os.environ.get("SOVA_TEST_COLLECTOR_IMAGE", COLLECTOR_IMAGE)
@@ -159,6 +159,7 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
     )
     observations = []
     operational = {"logs": [], "metrics": []}
+    projected_events = []
     raw_safe = []
     errors = []
     lock = Lock()
@@ -199,8 +200,11 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
                 else:
                     message = ExportLogsServiceRequest() if signal == "logs" else ExportMetricsServiceRequest()
                     message.ParseFromString(payload)
+                    events = project_otlp_health_events(payload, (source, target), authenticate_collector=lambda: None,
+                                                       now=datetime.now(UTC)) if signal == "logs" else ()
                     with lock:
                         operational[signal].append(message)
+                        projected_events.extend(events)
             except Exception as exc:
                 with lock:
                     errors.append(type(exc).__name__ + ": " + str(exc))
@@ -405,6 +409,7 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
             logs = [record for resource in log_resources for group in resource.scope_logs for record in group.log_records]
             assert [record.event_name for record in logs] == ["sova.workload.degraded"] * 2
             assert all(record.trace_id == span.trace_id and not record.attributes and not record.body.string_value for record in logs)
+            assert {event.scope.environment_id for event in projected_events} == {"source", "target"}
             metrics = [metric for r in metric_resources for group in r.scope_metrics for metric in group.metrics]
             assert metrics and all(metric.name.startswith("sova.sampled_http.") for metric in metrics)
             assert {metric.WhichOneof("data") for metric in metrics} == {"sum", "histogram"}

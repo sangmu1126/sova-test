@@ -4,7 +4,7 @@ from datetime import timedelta
 import pytest
 
 from sova.adapters.otel_collector import TelemetryProducer, collector_configuration
-from sova.adapters.otlp_projection import project_otlp
+from sova.adapters.otlp_projection import project_otlp, project_otlp_health_events
 from sova.domain.contracts import ContractError
 
 
@@ -156,3 +156,44 @@ def test_client_or_internal_span_cannot_inflate_server_request_counts(producer, 
                 authenticate_collector=lambda: None,
                 now=now,
             )
+
+
+@pytest.mark.parametrize("fault", [None, "body", "attributes", "event", "future", "old", "scope", "opt-out", "conflict", "trace", "authorization"])
+def test_projected_health_event_has_registered_scope_and_trace(producer, now, fault):
+    module = pytest.importorskip("opentelemetry.proto.collector.logs.v1.logs_service_pb2")
+    producer = replace(producer, operational_signals=fault != "opt-out")
+    message = module.ExportLogsServiceRequest()
+    resource = message.resource_logs.add()
+    for key, value in producer.labels.items():
+        attr = resource.resource.attributes.add(key=key)
+        attr.value.string_value = value
+    group = resource.scope_logs.add()
+    event = group.log_records.add(event_name="sova.workload.degraded", trace_id=b"\x01" * 16, span_id=b"\x02" * 8,
+                                  time_unix_nano=int(now.timestamp() * 10**9))
+    if fault == "body":
+        event.body.string_value = "private payload"
+    if fault == "attributes":
+        event.attributes.add(key="device.id").value.string_value = "private attribute"
+    if fault == "event":
+        event.event_name = "unknown.event"
+    if fault == "future":
+        event.time_unix_nano += 60 * 10**9
+    if fault == "old":
+        event.time_unix_nano -= 1800 * 10**9
+    if fault == "scope":
+        resource.resource.attributes[0].value.string_value = "foreign-tenant"
+    if fault == "trace":
+        event.trace_id = bytes(16)
+    duplicate = group.log_records.add()
+    duplicate.CopyFrom(event)
+    if fault == "conflict":
+        duplicate.event_name = "sova.workload.recovered"
+    args = (message.SerializeToString(), (producer,))
+    if fault is not None:
+        with pytest.raises(ContractError):
+            project_otlp_health_events(*args, authenticate_collector=lambda: fault != "authorization", now=now)
+        return
+    clean, = project_otlp_health_events(*args, authenticate_collector=lambda: True, now=now)
+    assert clean.scope == producer.scope and clean.deployment_digest == producer.deployment_digest
+    assert (clean.trace_id, clean.span_id, clean.timestamp_ns, clean.event) == (
+        "01" * 16, "02" * 8, event.time_unix_nano, event.event_name)

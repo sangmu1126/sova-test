@@ -1,4 +1,4 @@
-"""Normalize a bounded protobuf batch from an authenticated, registered Collector.
+"""Normalize bounded HTTP traces and health events from an authenticated Collector.
 
 Not a general OTLP server. The transport must authenticate the collector first;
 resource labels alone never authenticate a producer. Unknown fields, schema URLs,
@@ -8,7 +8,7 @@ events, links, names and raw attributes are not retained in the projection.
 from sova_security.contracts.authority import require_accept
 
 from sova.domain.contracts import ContractError, utc
-from sova.domain.telemetry import normalize_http_span
+from sova.domain.telemetry import WorkloadHealthEvent, normalize_http_span
 from sova.adapters.otel_collector import TelemetryProducer
 
 
@@ -27,7 +27,7 @@ def _attributes(items):
     return result
 
 
-def project_otlp(raw, producers, *, authenticate_collector, now):
+def _authenticate_batch(raw, producers, authenticate_collector):
     require_accept(authenticate_collector)
     if (
         type(raw) is not bytes
@@ -37,20 +37,37 @@ def project_otlp(raw, producers, *, authenticate_collector, now):
         or any(not isinstance(p, TelemetryProducer) for p in producers)
     ):
         raise ContractError("Bounded OTLP protobuf and registered producers required")
-    try:
-        from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
-            ExportTraceServiceRequest,
-        )
-        from google.protobuf.message import DecodeError
-    except ImportError as exc:
-        raise ContractError(
-            "OTLP projection requires the observability/demo extra"
-        ) from exc
-    message = ExportTraceServiceRequest()
+
+
+def _decode(message, raw):
+    from google.protobuf.message import DecodeError
+
     try:
         message.ParseFromString(raw)
     except DecodeError as exc:
         raise ContractError("Invalid OTLP protobuf") from exc
+    return message
+
+
+def _producer(resource, producers, now):
+    labels = _attributes(resource.attributes)
+    matches = [p for p in producers if labels == p.labels and now < p.valid_until]
+    if len(matches) != 1:
+        raise ContractError("Collector resource identity is unregistered or expired")
+    return matches[0]
+
+
+def project_otlp(raw, producers, *, authenticate_collector, now):
+    _authenticate_batch(raw, producers, authenticate_collector)
+    try:
+        from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+            ExportTraceServiceRequest,
+        )
+    except ImportError as exc:
+        raise ContractError(
+            "OTLP projection requires the observability/demo extra"
+        ) from exc
+    message = _decode(ExportTraceServiceRequest(), raw)
     total = sum(
         len(group.spans)
         for resource in message.resource_spans
@@ -58,17 +75,11 @@ def project_otlp(raw, producers, *, authenticate_collector, now):
     )
     if total > 4096:
         raise ContractError("OTLP span capacity exceeded")
+    now = utc(now)
+    future_limit = int(now.timestamp() * 10**9) + 5 * 10**9
     output = []
     for resource in message.resource_spans:
-        labels = _attributes(resource.resource.attributes)
-        matches = [
-            p for p in producers if labels == p.labels and utc(now) < p.valid_until
-        ]
-        if len(matches) != 1:
-            raise ContractError(
-                "Collector resource identity is unregistered or expired"
-            )
-        p = matches[0]
+        p = _producer(resource.resource, producers, now)
         for group in resource.scope_spans:
             for span in group.spans:
                 if span.kind != 2:
@@ -88,7 +99,42 @@ def project_otlp(raw, producers, *, authenticate_collector, now):
                     deployment_digest=p.deployment_digest,
                     allowed_routes=p.routes,
                 )
-                if projected.end_ns > int(utc(now).timestamp() * 10**9) + 5 * 10**9:
+                if projected.end_ns > future_limit:
                     raise ContractError("Future telemetry observation rejected")
                 output.append(projected)
     return tuple(output)
+
+
+def project_otlp_health_events(raw, producers, *, authenticate_collector, now):
+    _authenticate_batch(raw, producers, authenticate_collector)
+    try:
+        from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
+    except ImportError as exc:
+        raise ContractError("OTLP projection requires the observability/demo extra") from exc
+
+    message = _decode(ExportLogsServiceRequest(), raw)
+    if sum(len(group.log_records) for resource in message.resource_logs for group in resource.scope_logs) > 512:
+        raise ContractError("OTLP event capacity exceeded")
+    now = utc(now)
+    now_ns = int(now.timestamp() * 10**9)
+    output = {}
+    for resource in message.resource_logs:
+        producer = _producer(resource.resource, producers, now)
+        upper = min(now_ns + 5 * 10**9, int(producer.valid_until.timestamp() * 10**9) - 1)
+        if not producer.operational_signals:
+            raise ContractError("Operational telemetry is disabled for this producer")
+        for group in resource.scope_logs:
+            for record in group.log_records:
+                if (record.attributes or record.severity_text or record.severity_number or record.flags
+                        or record.body.WhichOneof("value") not in (None, "string_value") or record.body.string_value):
+                    raise ContractError("Unfiltered operational event payload rejected")
+                if not now_ns - 900 * 10**9 <= record.time_unix_nano <= upper:
+                    raise ContractError("Operational event outside the ingestion window")
+                event = WorkloadHealthEvent(producer.scope, producer.deployment_digest,
+                                            record.trace_id.hex(), record.span_id.hex(),
+                                            record.time_unix_nano, record.event_name)
+                key = (event.scope, event.deployment_digest, event.trace_id, event.span_id)
+                if key in output and output[key] != event:
+                    raise ContractError("Conflicting operational health events for one span")
+                output[key] = event
+    return tuple(output.values())
