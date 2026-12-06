@@ -111,12 +111,15 @@ def certificates(root):
         path.chmod(0o600)
 
 
-def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path):
+@pytest.mark.parametrize("operational_signals", [False, True])
+def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operational_signals):
     requests = pytest.importorskip("requests")
     pytest.importorskip("opentelemetry.proto")
     from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
         ExportTraceServiceRequest,
     )
+    from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
+    from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import ExportMetricsServiceRequest
     from sova.adapters.otel_collector import (
         TelemetryProducer,
         COLLECTOR_IMAGE,
@@ -145,6 +148,7 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path):
         "/secrets/source.token",
         ("/health",),
         now + timedelta(minutes=5),
+        operational_signals=operational_signals,
     )
     target = replace(
         source,
@@ -154,6 +158,7 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path):
         token_file="/secrets/target.token",
     )
     observations = []
+    operational = {"logs": [], "metrics": []}
     raw_safe = []
     errors = []
     lock = Lock()
@@ -167,11 +172,9 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path):
             cn = dict(pair for group in cert.get("subject", ()) for pair in group).get(
                 "commonName"
             )
-            if (
-                self.path != "/v1/traces"
-                or cn != "collector"
-                or self.headers.get("Authorization") != "Bearer " + values["backend"]
-            ):
+            signal = self.path.rsplit("/", 1)[-1]
+            paths = {"/v1/traces", "/v1/logs", "/v1/metrics"} if operational_signals else {"/v1/traces"}
+            if self.path not in paths or cn != "collector" or self.headers.get("Authorization") != "Bearer " + values["backend"]:
                 self.send_response(403)
                 self.end_headers()
                 return
@@ -182,20 +185,22 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path):
                 return
             payload = self.rfile.read(size)
             try:
-                rows = project_otlp(
-                    payload,
-                    (source, target),
-                    authenticate_collector=lambda: None,
-                    now=datetime.now(UTC),
-                )
                 # Memory-only privacy assertion; raw telemetry is never persisted.
                 assert (
                     b"private-content" not in payload
                     and b"attacker-tenant" not in payload
                 )
-                with lock:
-                    observations.extend(rows)
-                    raw_safe.append(True)
+                if signal == "traces":
+                    rows = project_otlp(payload, (source, target), authenticate_collector=lambda: None,
+                                        now=datetime.now(UTC))
+                    with lock:
+                        observations.extend(rows)
+                        raw_safe.append(True)
+                else:
+                    message = ExportLogsServiceRequest() if signal == "logs" else ExportMetricsServiceRequest()
+                    message.ParseFromString(payload)
+                    with lock:
+                        operational[signal].append(message)
             except Exception as exc:
                 with lock:
                     errors.append(type(exc).__name__ + ": " + str(exc))
@@ -306,7 +311,7 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path):
         span.attributes.add(key="authorization").value.string_value = "private-content"
         data = msg.SerializeToString()
 
-        def send(name, token, certificate=True, payload=data):
+        def send(name, token, certificate=True, payload=data, *, signal="traces"):
             class VerifiedTLS(requests.adapters.HTTPAdapter):
                 def init_poolmanager(self, *args, **kwargs):
                     ctx = ssl.create_default_context(
@@ -323,7 +328,7 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path):
             local.mount("https://", VerifiedTLS())
             try:
                 return local.post(
-                    endpoints[name],
+                    endpoints[name].rsplit("/", 1)[0] + "/" + signal,
                     data=payload,
                     headers={
                         "Content-Type": "application/x-protobuf",
@@ -370,6 +375,44 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path):
             all(s.scope.tenant_id == "tenant-test" for s in observations)
             and len(raw_safe) >= 1
         )
+        if operational_signals:
+            logs = ExportLogsServiceRequest()
+            group = logs.resource_logs.add().scope_logs.add()
+            group.scope.name = "private-content"
+            for code in ("sova.workload.degraded", "private-content"):
+                record = group.log_records.add(event_name=code, severity_text="private-content",
+                                               time_unix_nano=time.time_ns(), trace_id=span.trace_id, span_id=span.span_id)
+                record.body.string_value = "private-content"
+                record.attributes.add(key="customer").value.string_value = "private-content"
+            for producer in ("source", "target"):
+                assert send(producer, values[producer], payload=logs.SerializeToString(), signal="logs").status_code == 200
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and not errors:
+                with lock:
+                    log_resources = [r for payload in operational["logs"] for r in payload.resource_logs]
+                    metric_resources = [r for payload in operational["metrics"] for r in payload.resource_metrics]
+                if len(log_resources) >= 2 and len(metric_resources) >= 2:
+                    break
+                time.sleep(.1)
+            assert not errors, errors
+
+            def labels(resource):
+                return {a.key: a.value.string_value for a in resource.resource.attributes}
+
+            for resources in (log_resources, metric_resources):
+                assert {labels(resource)["sova.environment.id"] for resource in resources} == {"source", "target"}
+                assert all(labels(resource)["sova.tenant.id"] == "tenant-test" for resource in resources)
+            logs = [record for resource in log_resources for group in resource.scope_logs for record in group.log_records]
+            assert [record.event_name for record in logs] == ["sova.workload.degraded"] * 2
+            assert all(record.trace_id == span.trace_id and not record.attributes and not record.body.string_value for record in logs)
+            metrics = [metric for r in metric_resources for group in r.scope_metrics for metric in group.metrics]
+            assert metrics and all(metric.name.startswith("sova.sampled_http.") for metric in metrics)
+            assert {metric.WhichOneof("data") for metric in metrics} == {"sum", "histogram"}
+            for metric in metrics:
+                for point in getattr(metric, metric.WhichOneof("data")).data_points:
+                    assert not point.exemplars
+                    dimensions = {a.key for a in point.attributes}
+                    assert {"http.route", "http.response.status_code", "collector.instance.id"} <= dimensions
         # The actual reference workload SDK exports through the same mTLS path.
         from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
             OTLPSpanExporter,

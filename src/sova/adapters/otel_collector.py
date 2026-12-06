@@ -16,6 +16,7 @@ from sova.domain.contracts import ContractError, ResourceScope, digest, utc
 
 
 COLLECTOR_IMAGE = "otel/opentelemetry-collector-contrib@sha256:340c9ca6a36617084c6661bdc4f0fe92b7cda5a805d61673ec8db375fddc522b"
+OPERATIONAL_EVENTS = ("sova.workload.ready", "sova.workload.degraded", "sova.workload.recovered")
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +28,7 @@ class TelemetryProducer:
     token_file: str
     routes: tuple[str, ...]
     valid_until: datetime
+    operational_signals: bool = False
 
     def __post_init__(self):
         if (
@@ -53,6 +55,8 @@ class TelemetryProducer:
                 r"/[A-Za-z0-9_/{}/.-]{0,127}", route
             ):
                 raise ContractError("Bounded route template required")
+        if type(self.operational_signals) is not bool:
+            raise ContractError("Operational signal opt-in must be boolean")
         object.__setattr__(self, "valid_until", utc(self.valid_until))
 
     @property
@@ -65,6 +69,49 @@ class TelemetryProducer:
             "sova.deployment.digest": self.deployment_digest,
             "service.name": "consultation",
         }
+
+
+def _scope_statements(producer):
+    return [
+        "keep_keys(resource.attributes, [])",
+        'set(instrumentation_scope.name, "sova.registered-workload")',
+        'set(instrumentation_scope.version, "1")',
+        "keep_keys(instrumentation_scope.attributes, [])",
+        *(f"set(resource.attributes[{json.dumps(key)}], {json.dumps(value)})"
+          for key, value in producer.labels.items()),
+    ]
+
+
+def _add_operational_signals(config, producer, receiver, trace_pipeline):
+    suffix = producer.producer_id
+    reject, clean = "filter/operational-" + suffix, "transform/operational-" + suffix
+    connector = "spanmetrics/" + suffix
+    events = " or ".join(f'log.event_name == {json.dumps(code)}' for code in OPERATIONAL_EVENTS)
+    config["processors"][reject] = {"error_mode": "propagate", "log_conditions": [f"not ({events})"]}
+    config["processors"][clean] = {"error_mode": "propagate", "log_statements": [{
+        "context": "log", "statements": [
+            'set(body, "")', 'set(severity_text, "")', "set(severity_number, 0)", "set(flags, 0)",
+            "keep_keys(attributes, [])", *_scope_statements(producer),
+        ],
+    }]}
+    config.setdefault("connectors", {})[connector] = {
+        "namespace": "sova.sampled_http",
+        "add_resource_attributes": True,
+        "aggregation_cardinality_limit": 256,
+        "resource_metrics_cache_size": 1,
+        "metrics_flush_interval": "2s",
+        "metrics_expiration": "60s",
+        "exemplars": {"enabled": False},
+        "exclude_dimensions": ["span.name", "span.kind", "status.code"],
+        "dimensions": [{"name": "http.route"}, {"name": "http.response.status_code"}],
+        "histogram": {"unit": "ms", "explicit": {"buckets": ["5ms", "25ms", "100ms", "500ms", "2s", "10s"]}},
+    }
+    trace_pipeline["exporters"].append(connector)
+    pipelines = config["service"]["pipelines"]
+    pipelines["logs/" + suffix] = {"receivers": [receiver], "processors": ["memory_limiter", reject, clean, "batch"],
+                                   "exporters": ["otlp_http/backend"]}
+    pipelines["metrics/" + suffix] = {"receivers": [connector], "processors": ["memory_limiter", "batch"],
+                                      "exporters": ["otlp_http/backend"]}
 
 
 def collector_configuration(producers, *, backend_endpoint, now):
@@ -186,22 +233,18 @@ def collector_configuration(producers, *, backend_endpoint, now):
             'set(trace_state, "")',
             'set(status.message, "")',
             'keep_keys(attributes, ["http.route", "http.request.method", "http.response.status_code"])',
-            "keep_keys(resource.attributes, [])",
-            'set(instrumentation_scope.name, "sova.registered-workload")',
-            'set(instrumentation_scope.version, "1")',
-            "keep_keys(instrumentation_scope.attributes, [])",
+            *_scope_statements(p),
         ]
-        statements.extend(
-            f"set(resource.attributes[{json.dumps(key)}], {json.dumps(value)})"
-            for key, value in p.labels.items()
-        )
         config["processors"][clean] = {
             "error_mode": "propagate",
             "trace_statements": [{"context": "span", "statements": statements}],
         }
-        config["service"]["pipelines"]["traces/" + suffix] = {
+        trace_pipeline = {
             "receivers": [receiver],
             "processors": ["memory_limiter", reject, clean, "batch"],
             "exporters": ["otlp_http/backend"],
         }
+        config["service"]["pipelines"]["traces/" + suffix] = trace_pipeline
+        if p.operational_signals:
+            _add_operational_signals(config, p, receiver, trace_pipeline)
     return config
