@@ -59,7 +59,7 @@ projection은 인증된 Collector 전송만 수용한다. raw OTLP는 디스크�
 
 등록 생산자가 `operational_signals`를 활성화하면 준비·저하·복구 세 이벤트만 같은 발행자 인증을 거쳐 전송한다. Collector가 로그 본문, 문자열 심각도, 임의 속성을 제거한다. 표본 HTTP 건수와 지연 분포는 정규화한 서버 trace에서 생성한다. 분류는 등록된 경로와 HTTP 코드로 제한하며, 별도 Collector 인스턴스 식별자로 중복 기록 주체를 구분한다. 시계열 상한에 닿은 경우 overflow를 총 트래픽이나 정확한 경로별 수치로 해석해서는 안 된다.
 
-고정 upstream arm64 Collector에서 출발지와 목적지 각각의 mTLS·토큰·신원과 세 종류의 데이터 전송을 확인했다. 미등록 이벤트와 합성 민감 값을 제거했고, 지표에 trace exemplar가 실리지 않는 것을 확인했다. 단위 및 실제 Collector 시험 13개가 통과했다. 로그는 OTLP 시험 송신자, 추적은 상담 앱 SDK도 사용했다. 집계는 표본 추적에서 생성한다. 고객 로그 보존·장애 경보 배달·완전한 비용 귀속은 별도 인수 항목이다. 최소 배포용 Collector는 `spanmetrics`가 포함된 별도 빌드와 자격을 갖춰야 이 모드를 사용할 수 있다. [OTel 로그 필드](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.164.0/pkg/ottl/contexts/ottllog/README.md) · [Span Metrics 설정](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.164.0/connector/spanmetricsconnector/README.md)
+고정 upstream arm64 Collector에서 출발지와 목적지 각각의 mTLS·토큰·신원과 세 종류의 데이터 전송을 확인했다. 미등록 이벤트와 합성 민감 값을 제거했고, 지표에 trace exemplar가 실리지 않는 것을 확인했다. 단위 및 실제 Collector 시험 13개가 통과했다. 로그는 OTLP 시험 송신자, 추적은 상담 앱 SDK도 사용했다. 집계는 표본 추적에서 생성한다. 고객 로그 보존·장애 경보 배달·완전한 비용 귀속은 별도 인수 항목이다. `spanmetrics`를 포함한 [최소 배포용 빌드](../../deploy/observability/collector/README.md)에서도 동일 시험 13개가 통과했다. [OTel 로그 필드](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.164.0/pkg/ottl/contexts/ottllog/README.md) · [Span Metrics 설정](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.164.0/connector/spanmetricsconnector/README.md)
 
 비용은 같은 app·통화·기간·workload/SLO의 6개 운영비와 3개 이전비(migration/overlap/egress)를 각각 명시해야 한다. 이전비도 scope·입력·관측 시각·만료에 결합한다. authorized quote provider와 출처 인증 경계를 추가했다. 추정 절감액은 비용 한도나 이전 승인으로 쓰지 않는다.
 

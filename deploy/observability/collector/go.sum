@@ -150,6 +150,8 @@ github.com/iancoleman/strcase v0.3.0 h1:nTXanmYxhfFAMjZL34Ov6gkzEsSJZ5DbhxWjvSAS
 github.com/iancoleman/strcase v0.3.0/go.mod h1:iwCmte+B7n89clKwxIoIXy/HfoL7AsD47ZCWhYzw7ho=
 github.com/inconshreveable/mousetrap v1.1.0 h1:wN+x4NVGpMsO7ErUn/mUI3vEoE6Jt13X2s0bqwp9tc8=
 github.com/inconshreveable/mousetrap v1.1.0/go.mod h1:vpF70FUmC8bwa3OWnCshd2FqLfsEA9PFc4w1p2J65bw=
+github.com/jonboulle/clockwork v0.5.0 h1:Hyh9A8u51kptdkR+cqRpT1EebBwTn1oK9YfGYbdFz6I=
+github.com/jonboulle/clockwork v0.5.0/go.mod h1:3mZlmanh0g2NDKO5TWZVJAfofYk64M7XN3SzBPjZF60=
 github.com/json-iterator/go v1.1.12 h1:PV8peI4a0ysnczrg+LtxykD8LfKY9ML6u2jnxaEnrnM=
 github.com/json-iterator/go v1.1.12/go.mod h1:e30LSqwooZae/UwlEbR2852Gd8hjQvJoHmT4TnhNGBo=
 github.com/klauspost/compress v1.20.3 h1:zWNoFqq/lSuYQRim3dUXlXeA0IqwuZGicdG5ZTfY5j4=
@@ -186,6 +188,8 @@ github.com/modern-go/reflect2 v1.0.3-0.20250322232337-35a7c28c31ee h1:W5t00kpgFd
 github.com/modern-go/reflect2 v1.0.3-0.20250322232337-35a7c28c31ee/go.mod h1:yWuevngMOJpCy52FWWMvUC8ws7m/LJsjYzDa0/r8luk=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq1c1nUAm88MOHcQC9l5mIlSMApZMrHA=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8mK8HuQTcFwEeznm/DIxMOiR9yIdICNftLE1DvQ=
+github.com/open-telemetry/opentelemetry-collector-contrib/connector/spanmetricsconnector v0.165.0 h1:gvsrOL0EOlIRjxFUmK4US4Kb6xLOWNYL8IHet5L8TJs=
+github.com/open-telemetry/opentelemetry-collector-contrib/connector/spanmetricsconnector v0.165.0/go.mod h1:quf36w+uUqAjeW2G98J3okt/4oWM8wDN9eb9gnUsgnA=
 github.com/open-telemetry/opentelemetry-collector-contrib/extension/bearertokenauthextension v0.165.0 h1:8mpWYgqTUKmbX2t3Jsi2mRKfO5QW3XBbCFzyIOapnTE=
 github.com/open-telemetry/opentelemetry-collector-contrib/extension/bearertokenauthextension v0.165.0/go.mod h1:j4rw5EgJnPLi5scz2V4zDhdBamB8H07pzrKjTcsXlQM=
 github.com/open-telemetry/opentelemetry-collector-contrib/extension/internal/credentialsfile v0.165.0 h1:HenrdbGtMitiGNM5UxnirCzRQ0YLZhpori9bLzDOCSc=
@@ -210,6 +214,8 @@ github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/xottl v0.165.
 github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/xottl v0.165.0/go.mod h1:V82abj8x4HVhCG5GQl0cb2WxrM3MAi2tUsjHJnNlSlk=
 github.com/open-telemetry/opentelemetry-collector-contrib/pkg/pdatatest v0.165.0 h1:guriHas8uqET/zycHKkY2zd4gKvMRyXe0C9x5ptjnpQ=
 github.com/open-telemetry/opentelemetry-collector-contrib/pkg/pdatatest v0.165.0/go.mod h1:czO/Pemk3mOdlGyy3wP8IyMPGMOtr9r6o9OrhuMEl14=
+github.com/open-telemetry/opentelemetry-collector-contrib/pkg/sampling v0.165.0 h1:bOFp2Q0YYcb16/4qIbtAvHA38Ii5KPZRRe4ggTMv9pY=
+github.com/open-telemetry/opentelemetry-collector-contrib/pkg/sampling v0.165.0/go.mod h1:W2ff6YLSpzFG2+tmCG2O8cllVPbFT+acZFyhGViNMYI=
 github.com/open-telemetry/opentelemetry-collector-contrib/processor/filterprocessor v0.165.0 h1:xt/hYaSETwrU7TWkhdZez04cogM2B2jCxHCgLAdvldc=
 github.com/open-telemetry/opentelemetry-collector-contrib/processor/filterprocessor v0.165.0/go.mod h1:eJrTJcTM6AK87gW6frScpknOY8rzljGwR8I7tI8Fsok=
 github.com/open-telemetry/opentelemetry-collector-contrib/processor/transformprocessor v0.165.0 h1:O/JtVuB7HglzgR8AKZJA6rYODiJqMx1HO+/nBtA4v+U=
