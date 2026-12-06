@@ -5,6 +5,7 @@ from datetime import datetime
 from hashlib import sha256
 import logging
 import os
+from pathlib import Path
 import re
 import secrets
 import signal
@@ -30,12 +31,13 @@ from sova.adapters.postgres_security_routes import PostgresSecurityRoutes
 from sova.adapters.registration.graph_codec import json_document
 from sova.adapters.sqs_operations import SQSOperationTransport, SQSQueueRegistration
 from sova.application.operation_delivery import SQSPhaseWorker
-from sova.domain.contracts import ContractError, ResourceScope, digest, identifier
+from sova.domain.contracts import ContractError, ResourceScope, canonical_json, digest, identifier
 from sova.domain.operations import OperationEventReference
 from sova.service.config import _required
 from sova.service.physical_recovery import PhysicalRecoveryWorker, RegisteredPhysicalRecovery
 from sova.service.physical_recovery_delivery import PhysicalRecoveryDelivery
 from sova.service.physical_recovery_settlement import SignedPhysicalRecoverySettlement
+from sova.service.quiescence import pod_owner
 
 
 log = logging.getLogger("sova.physical_recovery")
@@ -64,6 +66,14 @@ class RecoveryDeployment:
     application_header: str = "x-sova-application"
     settlement_issuer: str | None = None
     settlement_public_key: str | None = None
+    worker_namespace: str | None = None
+    worker_container: str | None = None
+    ledger_endpoint_sha256: str | None = None
+    standby_endpoint_sha256: str | None = None
+
+    @property
+    def guarded(self):
+        return self.worker_namespace is not None
 
     def __post_init__(self):
         for value in (self.plan_id, self.operation_id, self.approval_id, self.approver, self.evidence_issuer):
@@ -75,6 +85,15 @@ class RecoveryDeployment:
             digest(self.settlement_public_key)
             if self.settlement_issuer == self.evidence_issuer:
                 raise ContractError("Separate recovery and settlement verifiers required")
+        guarded_fields = (self.worker_namespace, self.worker_container,
+                          self.ledger_endpoint_sha256, self.standby_endpoint_sha256)
+        if any(value is not None for value in guarded_fields):
+            if (self.settlement_issuer is None or not all(value is not None for value in guarded_fields)
+                    or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", value)
+                               for value in guarded_fields[:2])):
+                raise ContractError("Incomplete guarded recovery registration")
+            digest(self.ledger_endpoint_sha256)
+            digest(self.standby_endpoint_sha256)
         if (self.tenant_header == self.application_header or any(not re.fullmatch(r"x-[a-z0-9-]{1,50}", header)
                 for header in (self.tenant_header, self.application_header))):
             raise ContractError("Distinct scoped readback headers required")
@@ -130,6 +149,33 @@ def _paired_connections(admin_file, reader_file):
     return admin, reader
 
 
+def endpoint_fingerprint(values):
+    root = Path(values["sslrootcert"])
+    with root.open("rb") as source:
+        ca = source.read(16385)
+    if not ca or len(ca) > 16384:
+        raise ContractError("Recovery endpoint requires a bounded explicit CA")
+    public = {"host": values["host"], "hostaddr": values.get("hostaddr", ""),
+              "port": values.get("port", "5432"), "database": values["dbname"],
+              "ca_sha256": sha256(ca).hexdigest()}
+    return sha256(canonical_json(public).encode()).hexdigest()
+
+
+def require_endpoint(values, expected):
+    if endpoint_fingerprint(values) != expected:
+        raise ContractError("Recovery endpoint differs from the guarded registration")
+
+
+def worker_identity(deployment, env):
+    instance = secrets.token_hex(12)
+    if not deployment.guarded:
+        return f"physical-recovery-{instance}"
+    identity = f"{_required('POD_NAME', env)}.{_required('POD_UID', env)}.{instance}"
+    if env.get("POD_NAMESPACE") != deployment.worker_namespace or pod_owner(identity) is None:
+        raise ContractError("Guarded recovery worker requires the registered pod identity")
+    return identifier(identity)
+
+
 def _consume_identity(session, queue, sdk):
     account = queue.account_id
     caller = session.client("sts", endpoint_url=f"https://sts.{queue.region}.amazonaws.com",
@@ -143,18 +189,19 @@ def _consume_identity(session, queue, sdk):
 
 
 class RecoveryProcess:
-    def __init__(self, poller):
+    def __init__(self, poller, *, owner_id=None, stop_after_completion=False):
         self.poller = poller
+        self.owner_id = owner_id or f"physical-recovery-{secrets.token_hex(12)}"
+        self.stop_after_completion = stop_after_completion
         self.progressed = time.monotonic()
         self.stopping = threading.Event()
         self.ready = False
 
     def run(self):
-        owner = f"physical-recovery-{secrets.token_hex(12)}"
         while not self.stopping.is_set():
             self.progressed = time.monotonic()
             try:
-                outcome = self.poller.poll_once(owner_id=owner, wait_seconds=5)
+                outcome = self.poller.poll_once(owner_id=self.owner_id, wait_seconds=5)
             except Exception as error:  # leave the queue's receipt outstanding on any uncertain result
                 self.ready = False
                 log.warning("recovery poll paused (%s)", type(error).__name__)
@@ -163,6 +210,8 @@ class RecoveryProcess:
                 self.ready = True
                 if outcome is not None:
                     log.info("recovery outcome %s", outcome.status)
+                    if self.stop_after_completion and outcome.acknowledge and outcome.status == "recovery_effects_confirmed":
+                        return
 
 
 def run_physical_recovery(env=os.environ, *, health_port=8081):
@@ -171,11 +220,17 @@ def run_physical_recovery(env=os.environ, *, health_port=8081):
     if type(health_port) is not int or not 1 <= health_port <= 65535:
         raise ContractError("Invalid recovery health port")
     deployment = RecoveryDeployment.from_env(env)
+    owner = worker_identity(deployment, env)
     ledger, route_dsn = _paired_connections(deployment.ledger_dsn_file, deployment.route_dsn_file)
     standby, target_app = _paired_connections(deployment.standby_dsn_file, deployment.target_app_dsn_file)
+    if deployment.guarded:
+        require_endpoint(ledger, deployment.ledger_endpoint_sha256)
+        require_endpoint(standby, deployment.standby_endpoint_sha256)
+
+    connection_args = {"connect_timeout": 5, "gssencmode": "disable"} if deployment.guarded else {"connect_timeout": 5}
 
     def connect():
-        return psycopg.connect(**{**ledger, "connect_timeout": 5})
+        return psycopg.connect(**{**ledger, **connection_args})
 
     if not schema_ready(connect):
         raise ContractError("Recovery control schema migrations are incomplete")
@@ -220,15 +275,16 @@ def run_physical_recovery(env=os.environ, *, health_port=8081):
         return None
 
     def inspect():
-        with psycopg.connect(**{**standby, "connect_timeout": 5}) as conn:
+        with psycopg.connect(**{**standby, **connection_args}) as conn:
             return read_standby_state(conn)
 
     def promote():
-        with psycopg.connect(**{**standby, "connect_timeout": 5}, autocommit=True) as conn:
-            return promote_registered_standby(conn, binding, database=standby["dbname"], role=standby["user"])
+        with psycopg.connect(**{**standby, **connection_args}, autocommit=True) as conn:
+            return promote_registered_standby(conn, binding, database=standby["dbname"], role=standby["user"],
+                                              guarded=deployment.guarded)
 
     def ready():
-        with psycopg.connect(**{**target_app, "connect_timeout": 5, "target_session_attrs": "read-write"}) as conn:
+        with psycopg.connect(**{**target_app, **connection_args, "target_session_attrs": "read-write"}) as conn:
             return conn.execute("SELECT NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean").fetchone() == (True,)
 
     def approved(current, approval):
@@ -242,8 +298,9 @@ def run_physical_recovery(env=os.environ, *, health_port=8081):
         return min(plan.valid_until, queue.valid_until)
 
     try:
-        routes = PostgresSecurityRoutes(lambda: psycopg.connect(**{**route_dsn, "connect_timeout": 5}), tenant_id=tenant)
-        route = PostgresPhysicalRecoveryRoute(routes, binding, plan, deployment.route, observe=observe)
+        routes = PostgresSecurityRoutes(lambda: psycopg.connect(**{**route_dsn, **connection_args}), tenant_id=tenant)
+        route = PostgresPhysicalRecoveryRoute(routes, binding, plan, deployment.route, observe=observe,
+                                              guarded=deployment.guarded)
         registered = RegisteredPhysicalRecovery(binding, lambda: ec2_is_terminated(ec2, binding), inspect, promote, route, ready)
         settlement = (SignedPhysicalRecoverySettlement(repo, plan=plan, scope=binding.standby,
             operation_id=deployment.operation_id, issuer_id=deployment.settlement_issuer,
@@ -258,7 +315,7 @@ def run_physical_recovery(env=os.environ, *, health_port=8081):
         ):
             raise ContractError("Outbox operation differs from the registered recovery")
         poller = SQSPhaseWorker(transport, PhysicalRecoveryDelivery(worker, reference=reference), defer_seconds=5)
-        process = RecoveryProcess(poller)
+        process = RecoveryProcess(poller, owner_id=owner, stop_after_completion=deployment.guarded)
         signal.signal(signal.SIGTERM, lambda *_: process.stopping.set())
         signal.signal(signal.SIGINT, lambda *_: process.stopping.set())
         health = _health_server(process, 100, health_port, host="127.0.0.1")

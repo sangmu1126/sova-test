@@ -1,6 +1,7 @@
 """Local gateway routing CAS; does not implement ALB/DNS or data migration."""
 
 from sova.adapters.postgres_plans import PostgresLifecycleRepository
+from sova.adapters.postgres_recovery_barrier import try_barrier
 from sova.domain.contracts import ContractError, identifier, digest
 from sova.ports.plans import RecordNotFound, RepositoryConflict
 
@@ -39,6 +40,7 @@ class PostgresSecurityRoutes:
         target,
         expected_revision,
         plan_digest,
+        transaction_lock=None,
     ):
         for value in (application_id, route_id, source, target):
             identifier(value)
@@ -52,6 +54,8 @@ class PostgresSecurityRoutes:
                 "Distinct route target and positive CAS revision required"
             )
         with self.lifecycle.transaction() as conn:
+            if transaction_lock is not None and not try_barrier(conn, transaction_lock):
+                raise RepositoryConflict("Physical recovery route barrier is busy")
             row = conn.execute(
                 """UPDATE sova_control.security_routes SET target_environment=%s,revision=revision+1,plan_digest=%s,updated_at=clock_timestamp()
              WHERE tenant_id=%s AND application_id=%s AND route_id=%s AND target_environment=%s AND revision=%s RETURNING revision""",

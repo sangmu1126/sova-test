@@ -139,3 +139,16 @@ def grant_recovery_route_writer(conn, role):
         conn.execute(sql.SQL("GRANT SELECT ON sova_control.security_routes TO {}").format(who))
         conn.execute(sql.SQL("GRANT UPDATE (target_environment, revision, plan_digest, updated_at) "
                              "ON sova_control.security_routes TO {}").format(who))
+
+
+def grant_recovery_settlement_observer(conn, role):
+    """The observer can attest, but cannot change plans, trust, routes or effects."""
+    who = sql.Identifier(role)
+    with conn.transaction():
+        conn.execute(sql.SQL("GRANT USAGE ON SCHEMA sova_control TO {}").format(who))
+        conn.execute(sql.SQL("""GRANT SELECT ON sova_control.schema_migrations, sova_control.plans,
+            sova_control.app_execution, sova_control.effects, sova_control.security_routes,
+            sova_control.verifier_trust_events, sova_control.signed_security_evidence,
+            sova_control.evidence_observations TO {}""").format(who))
+        conn.execute(sql.SQL("GRANT INSERT ON sova_control.signed_security_evidence, "
+                             "sova_control.evidence_observations TO {}").format(who))

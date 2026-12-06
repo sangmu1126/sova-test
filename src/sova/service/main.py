@@ -5,6 +5,7 @@
     sova-service serve-api   the HTTP API (a Deployment, any number of replicas)
     sova-service run-worker  a handoff worker (a Deployment, any number of replicas)
     sova-service run-physical-recovery  a scoped SQS recovery consumer
+    sova-service watch-physical-recovery  an independent settlement observer
 
 Every replica is stateless: the database holds registrations, plans,
 authority, leases and the effect ledger; the authority witness is shared.
@@ -90,6 +91,11 @@ def migrate(env=os.environ):
     with psycopg.connect(dsn, connect_timeout=10) as conn:
         applied = schema.apply(conn)
         schema.grant_runtime(conn, role)
+        observer_role = env.get("SOVA_RECOVERY_OBSERVER_ROLE")
+        if observer_role:
+            if observer_role == role:
+                raise ValueError("Recovery observer and runtime roles must be separate")
+            schema.grant_recovery_settlement_observer(conn, observer_role)
     log.info("schema current; applied now: %s", ", ".join(applied) or "nothing")
     return 0
 
@@ -242,6 +248,8 @@ def main(argv=None):
     worker.add_argument("--poll-seconds", type=float, default=5.0)
     recovery = commands.add_parser("run-physical-recovery", help="Run a registered physical recovery consumer")
     recovery.add_argument("--health-port", type=int, default=8081)
+    observer = commands.add_parser("watch-physical-recovery", help="Publish independent recovery settlement evidence")
+    observer.add_argument("--health-port", type=int, default=8081)
     args = parser.parse_args(argv)
     _logging()
     try:
@@ -253,6 +261,10 @@ def main(argv=None):
             from sova.service.physical_recovery_runtime import run_physical_recovery
 
             return run_physical_recovery(health_port=args.health_port)
+        if args.command == "watch-physical-recovery":
+            from sova.service.physical_recovery_observer import run_settlement_observer
+
+            return run_settlement_observer(health_port=args.health_port)
         return run_worker(health_port=args.health_port, poll_seconds=args.poll_seconds)
     except Exception:
         log.exception("%s failed", args.command)

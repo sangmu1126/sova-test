@@ -6,6 +6,7 @@ import re
 
 from psycopg.pq import TransactionStatus
 
+from sova.adapters.postgres_recovery_barrier import promotion_key, try_barrier
 from sova.domain.contracts import ContractError, EffectObservation, EffectStatus, ResourceScope, canonical_json
 from sova.domain.evidence import Gate, VerificationObligation
 from sova.domain.plans import PlanPurpose, PlanStep
@@ -124,7 +125,7 @@ def read_standby_state(connection):
     return PostgresRecoveryState(row[0], row[1], int(row[2], 10 if row[1] else 16), row[3])
 
 
-def promote_registered_standby(connection, binding, *, database, role):
+def promote_registered_standby(connection, binding, *, database, role, guarded=False):
     """Recheck the pinned standby on the same authenticated session that promotes it."""
     if (not connection.autocommit or connection.info.transaction_status != TransactionStatus.IDLE
             or not connection.pgconn.ssl_in_use
@@ -138,6 +139,8 @@ def promote_registered_standby(connection, binding, *, database, role):
     """).fetchone()
     if identity != (database, role, role, False):
         raise ContractError("PostgreSQL recovery actor or database differs from registration")
+    if guarded and not try_barrier(connection, promotion_key(binding), transaction=False):
+        raise ContractError("Physical promotion barrier is busy")
     binding.check_standby(read_standby_state(connection), in_recovery=True)
     connection.execute("SET statement_timeout='16s'")
     return connection.execute("SELECT pg_catalog.pg_promote(wait => true, wait_seconds => 12)").fetchone() == (True,)

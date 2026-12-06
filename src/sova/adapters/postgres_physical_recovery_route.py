@@ -3,6 +3,7 @@
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 
+from sova.adapters.postgres_recovery_barrier import route_key
 from sova.domain.contracts import ContractError, ResourceScope, canonical_json, identifier
 from sova.domain.plans import PlanPurpose
 
@@ -29,7 +30,7 @@ class PhysicalRecoveryRouteRegistration:
 
 
 class PostgresPhysicalRecoveryRoute:
-    def __init__(self, routes, binding, plan, registration, *, observe):
+    def __init__(self, routes, binding, plan, registration, *, observe, guarded=False):
         if (not isinstance(registration, PhysicalRecoveryRouteRegistration) or registration.scope != binding.route
                 or routes.tenant_id != binding.route.tenant_id or plan.purpose != PlanPurpose.RECOVERY
                 or plan.steps != binding.steps or plan.revisions.configuration != registration.fingerprint
@@ -37,6 +38,7 @@ class PostgresPhysicalRecoveryRoute:
             raise ContractError("Recovery route registration is outside the approved plan")
         self.routes, self.registration, self.plan_digest = routes, registration, plan.fingerprint
         self.observe = observe
+        self.guarded = guarded
 
     def selection(self):
         """Selection for the application connector, without a serving claim."""
@@ -59,8 +61,9 @@ class PostgresPhysicalRecoveryRoute:
         if selected != "source":
             raise ContractError("Registered recovery route revision changed")
         r = self.registration
+        lock = {"transaction_lock": route_key(r.scope)} if self.guarded else {}
         self.routes.switch(r.scope.application_id, r.scope.resource_id, source=r.source_environment,
-                           target=r.target_environment, expected_revision=r.source_revision, plan_digest=self.plan_digest)
+                           target=r.target_environment, expected_revision=r.source_revision, plan_digest=self.plan_digest, **lock)
 
     def get(self):
         selected = self.selection()
