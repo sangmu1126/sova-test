@@ -587,6 +587,7 @@ def main():
                 clocks.start()
                 code = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
                                        *(["-s"] if args.suite in ("pods", "pod-http") or args.aws_recovery_artifacts else []), *tests,
+                                       *(["--tb=short"] if args.aws_recovery_artifacts else []),
                                        "--junitxml=" + str(args.artifacts.resolve() / "results.xml")],
                                       cwd=root, env=env, check=False).returncode
                 report["pytest_exit_code"] = code

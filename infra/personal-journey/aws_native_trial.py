@@ -3,11 +3,13 @@
 import argparse
 from contextlib import contextmanager
 from datetime import UTC, datetime
+import fcntl
 import json
 import os
 from pathlib import Path
 import signal
 import stat
+import tempfile
 from uuid import uuid4
 
 import psycopg
@@ -21,6 +23,22 @@ from sova.qualification.order_schema import SCHEMA
 
 SCOPE = "aws-native-linux-vm"
 TRIAL_ROLE = "orders_user"
+
+
+@contextmanager
+def aws_trial_role_lock():
+    """Avoid concurrent ownership of the account-wide service-linked role on this host."""
+    path = Path(tempfile.gettempdir()) / f"sova-native-aws-eice-{os.geteuid()}-{ACCOUNT}.lock"
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "rb") as owner:
+        info = os.fstat(owner.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            raise RuntimeError("Expected a private AWS trial lock")
+        try:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Another local AWS trial owns the shared EC2 access role") from None
+        yield
 
 
 def _reconcile(peer, record):
@@ -41,6 +59,13 @@ def _interrupted(signum, _frame):
 @contextmanager
 def aws_order_source(directory, *, run, tenant, token, allow_temporary_role=False,
                      replication_trial=False):
+    with aws_trial_role_lock(), _aws_order_source(directory, run=run, tenant=tenant, token=token,
+            allow_temporary_role=allow_temporary_role, replication_trial=replication_trial) as trial:
+        yield trial
+
+
+@contextmanager
+def _aws_order_source(directory, *, run, tenant, token, allow_temporary_role, replication_trial):
     if tenant != TENANT:
         raise ValueError("Personal AWS fixture requires its own registered tenant")
     directory = Path(directory).absolute()
@@ -129,8 +154,9 @@ def main():
     if (record.get("scope"), record.get("aws_account"), record.get("aws_region"),
             record.get("provisioning_started")) != (SCOPE, ACCOUNT, REGION, True):
         raise ValueError("Exact private AWS source receipt required")
-    _reconcile(AWSPeer(path.parent, record["run_id"], "default"), record)
-    save(path, record)
+    with aws_trial_role_lock():
+        _reconcile(AWSPeer(path.parent, record["run_id"], "default"), record)
+        save(path, record)
     print(json.dumps({"aws_cleanup_verified": True}))
 
 
