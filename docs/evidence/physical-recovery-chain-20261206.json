@@ -1,0 +1,19 @@
+{
+  "actual_promotion_dispatches": 1,
+  "duplicate_acknowledged_without_new_mutation": true,
+  "exact_terminal_worker_observed": true,
+  "fenced_before_dispatch": true,
+  "first_message_acknowledged": true,
+  "fixture_advances_expiry_after_worker_termination": true,
+  "https_route_transferred": true,
+  "independent_signature_verified_before_replacement": true,
+  "namespace_cleanup": true,
+  "observer_signed_evidence": 1,
+  "original_and_new_orders_preserved_without_duplicates": true,
+  "packaged_observer_ready": true,
+  "recovered_original_effect": true,
+  "route_unchanged_before_settlement": true,
+  "seconds_from_wal_attestation_to_ack": 67.349,
+  "sqs_implementation": "Moto HTTP emulator",
+  "tls_promotion_and_lost_reply": true
+}

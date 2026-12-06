@@ -38,3 +38,5 @@ ARM64 이미지 `sha256:131810ea8773284ce171b9b0ee784bff3cc6ab835306260ddc38fbc6
 | 별도 TLS PostgreSQL 통합 시험 | 118개 통과. 승격 세션 잠금, 경로 트랜잭션 잠금, 관측자 DB 역할 분리 포함 | `fb83b475af118b63fd4de9ed2346ca391786c32b79d245f91595b6e9cfd585b5` |
 
 전체 단위 시험 1,671개와 ARM64 이미지 CLI 검증 10개도 통과했다. 원본 출력과 임시 환경 재현 스크립트는 로컬 작업공간의 `local-dev-records/`에 보존했다.
+
+이어 진행한 [복구 전달·승격·트래픽 전환 통합 검증](physical-recovery-chain-2026-12-06.md)은 SQS 에뮬레이터를 포함해 실제 PostgreSQL, Kubernetes 작업자와 HTTPS 진입점을 한 실행으로 검증했다.
