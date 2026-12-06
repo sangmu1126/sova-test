@@ -70,6 +70,14 @@ ROLE = "sova_trial_replica"
 APP = "sova_trial_standby"
 RECOVERY_ACTOR = "sova_trial_recovery"
 CLIENTS = 8
+# Give cold startup and independent verification more time without increasing
+# the caller's 30-second deadline or its ceiling of 16 HTTP operations.
+LONGER_RETRY_SPACING = USE_SERVICE or SIGNED_SETTLEMENT
+CLIENT_BUDGET = CompletionBudget(
+    seconds=30, max_attempts=16, attempt_seconds=4, backoff_seconds=.2,
+    max_backoff_seconds=1.5 if LONGER_RETRY_SPACING else .8,
+    retry_floor_seconds=1.25 if LONGER_RETRY_SPACING else .2,
+)
 
 
 def test_distinct_host_failover_preserves_remote_apply_transactions(tmp_path, postgres_database):
@@ -460,11 +468,7 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
 
             initial_rejected = set()
             all_rejected = Event()
-            # Cold startup and independent settlement do additional reads. Keep
-            # the same time deadline and give lookup/resubmit pairs room to reach
-            # it before the separate attempt ceiling stops them.
-            budget = CompletionBudget(seconds=30, max_attempts=24 if USE_SERVICE or SIGNED_SETTLEMENT else 16, attempt_seconds=4,
-                                      backoff_seconds=.2, max_backoff_seconds=.8, retry_floor_seconds=.2)
+            budget = CLIENT_BUDGET
 
             def client_wave():
                 async def run():
@@ -537,6 +541,7 @@ exec gosu postgres postgres -D /var/lib/postgresql/data -c config_file=/trial/lo
                 assert duplicate == outcome and len(promotions) == 1
                 mutation_attempts = len(promotions)
             record["client_budget_result"] = {"seconds": budget.seconds, "max_attempts": budget.max_attempts,
+                                              "retry_floor_seconds": budget.retry_floor_seconds,
                                               "confirmed": sum(row["result"] == "CONFIRMED" for row in results),
                                               "total": len(results)}
             assert len(results) == CLIENTS and all(row["result"] == "CONFIRMED" for row in results)
