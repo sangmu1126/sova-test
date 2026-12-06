@@ -71,6 +71,10 @@ projection은 인증된 Collector 전송만 수용한다. raw OTLP는 디스크�
 
 `collector_configuration`의 `metrics_backend_endpoint`에는 별도 HTTPS 목적지를 설정할 수 있다. `/secrets/metrics-backend.token`과 `/tls/metrics-ca.pem`, `/tls/metrics-client.pem`, `/tls/metrics-client.key`로 지표 저장소 인증을 분리한다. 운영 이벤트 DB에는 표본 지표를 입력하지 않는다. 실제 Collector가 독립 HTTPS 수신 프로세스에 보낸 이벤트 3개를 PostgreSQL에서 trace와 함께 읽었다. 무인증서·토큰 누락·손상된 protobuf·압축·용량 초과 요청의 거부도 확인했다. 통합 시험 28개가 통과했으며 운영 경보 전달과 외부 지표 저장소의 장기 보존은 남아 있다.
 
+관측 저장 권한은 PostgreSQL 로그인 역할과 테넌트의 등록을 함께 요구한다. 세션의 테넌트 값만 바꿔 다른 테넌트의 관측을 읽거나 추가할 수 없다. 마이그레이션 이후 `grant_workload_telemetry`에서 각 역할의 `tenant_id`를 등록한다. 기존 역할의 권한은 운영자가 의도한 테넌트와 다시 연결한다. 등록 누락은 서비스 미확인으로 보인다.
+
+`sova-service expire-telemetry`는 전용 `SOVA_WORKLOAD_TELEMETRY_RETENTION_DSN_FILE`과 정확한 `--tenant`로 한 번에 제한된 표본만 정리한다. PostgreSQL 시각을 기준으로 24시간이 지나지 않은 행은 권한 계정의 직접 SQL에도 삭제되지 않는다. 수집 계정은 삭제할 수 없으며 정리 계정은 관측을 추가할 수 없다. 계약상 기본 보존 기간은 168시간이며 이 명령은 승인·효과·감사 원장을 사용하지 않는다. 실제 PostgreSQL·Collector 시험 29개에서 경계와 반복 정리를 확인했다.
+
 고정 upstream arm64 Collector에서 출발지와 목적지 각각의 mTLS·토큰·신원과 세 종류의 데이터 전송을 확인했다. 미등록 이벤트와 합성 민감 값을 제거했고, 지표에 trace exemplar가 실리지 않는 것을 확인했다. 단위 및 실제 Collector 시험 13개가 통과했다. 로그는 OTLP 시험 송신자, 추적은 상담 앱 SDK도 사용했다. 집계는 표본 추적에서 생성한다. 고객 로그 보존·장애 경보 배달·완전한 비용 귀속은 별도 인수 항목이다. `spanmetrics`를 포함한 [최소 배포용 빌드](../../deploy/observability/collector/README.md)에서도 동일 시험 13개가 통과했다. [OTel 로그 필드](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.164.0/pkg/ottl/contexts/ottllog/README.md) · [Span Metrics 설정](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.164.0/connector/spanmetricsconnector/README.md)
 
 비용은 같은 app·통화·기간·workload/SLO의 6개 운영비와 3개 이전비(migration/overlap/egress)를 각각 명시해야 한다. 이전비도 scope·입력·관측 시각·만료에 결합한다. authorized quote provider와 출처 인증 경계를 추가했다. 추정 절감액은 비용 한도나 이전 승인으로 쓰지 않는다.

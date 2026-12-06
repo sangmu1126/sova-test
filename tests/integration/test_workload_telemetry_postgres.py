@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from psycopg import sql
 from fastapi.testclient import TestClient
 from oidc_fixture import AUDIENCE, ISSUER, Issuer
 from test_service_control_plane import service as service  # noqa: F401
@@ -17,14 +18,15 @@ from sova.service.api import create_app
 from sova.service.auth import BearerAuthenticator
 from sova.service.control_plane import Role
 from sova.service.operational_reads import OperationalReadModels
+from sova.service.schema import grant_workload_telemetry
 
 
 pytestmark = [pytest.mark.postgres, pytest.mark.postgres_tls]
 
 
 def test_correlates_after_out_of_order_delivery_and_refuses_conflicting_retries(telemetry_database, now):
-    dsn, ingest, read = telemetry_database
     scope = ResourceScope("tenant-" + uuid4().hex, "consultation", "vm", "app")
+    dsn, ingest, read = telemetry_database(scope.tenant_id)
     at = int(now.timestamp() * 10**9) - 1000000000
     event = WorkloadHealthEvent(scope, "a" * 64, "1" * 32, "2" * 16, at, "sova.workload.degraded")
     span = SpanObservation(scope, "a" * 64, event.trace_id, event.span_id, at - 100, at + 100, 503, "/health")
@@ -53,24 +55,45 @@ def test_correlates_after_out_of_order_delivery_and_refuses_conflicting_retries(
 
 
 def test_dedicated_writer_and_reader_cannot_change_other_control_plane_state(telemetry_database, now):
-    dsn, ingest, read = telemetry_database
     scope = ResourceScope("tenant-" + uuid4().hex, "consultation", "vm", "app")
     other = replace(scope, tenant_id="tenant-" + uuid4().hex)
+    dsn, ingest, read = telemetry_database(scope.tenant_id)
+    _, other_ingest, _ = telemetry_database(other.tenant_id)
     at = int(now.timestamp() * 10**9) - 1000000000
     event = WorkloadHealthEvent(scope, "a" * 64, "1" * 32, "2" * 16, at, "sova.workload.ready")
     writer = PostgresWorkloadTelemetry(lambda: psycopg.connect(dsn, user=ingest), tenant_id=scope.tenant_id)
     reader = PostgresWorkloadTelemetry(lambda: psycopg.connect(dsn, user=read), tenant_id=scope.tenant_id)
-    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+    with pytest.raises(ContractError, match="no permission"):
         reader.record((event,))
     with pytest.raises(ContractError, match="tenant scope"):
         writer.record((replace(event, scope=other),))
     with pytest.raises(ContractError, match="tenant scope"):
         reader.recent_health(other, "a" * 64, now=now)
     writer.record((event,))
+    other_writer = PostgresWorkloadTelemetry(lambda: psycopg.connect(dsn, user=other_ingest), tenant_id=other.tenant_id)
+    other_writer.record((replace(event, scope=other),))
+    impersonated = PostgresWorkloadTelemetry(lambda: psycopg.connect(dsn, user=ingest), tenant_id=other.tenant_id)
+    with pytest.raises(ContractError, match="no permission"):
+        impersonated.recent_health(other, "a" * 64, now=now)
+    with pytest.raises(ContractError, match="no permission"):
+        impersonated.record((replace(event, scope=other, trace_id="3" * 32),))
     with psycopg.connect(dsn, user=ingest, autocommit=True) as conn:
         assert conn.execute("SELECT count(*) FROM sova_observability.workload_samples").fetchone() == (0,)
+        with conn.transaction():
+            conn.execute("SELECT set_config('sova.tenant_id',%s,true)", (other.tenant_id,))
+            assert conn.execute("SELECT count(*) FROM sova_observability.workload_samples").fetchone() == (0,)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            with conn.transaction():
+                conn.execute("SELECT set_config('sova.tenant_id',%s,true)", (other.tenant_id,))
+                conn.execute("""INSERT INTO sova_observability.workload_samples
+                    (tenant_id,application_id,environment_id,resource_id,deployment_digest,trace_id,span_id,signal,timestamp_ns,event_code)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,'health',%s,%s)""",
+                    (other.tenant_id, other.application_id, other.environment_id, other.resource_id,
+                     event.deployment_digest, "3" * 32, event.span_id, at, event.event))
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             conn.execute("SELECT * FROM sova_control.plans")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute("SELECT * FROM sova_observability.tenant_roles")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             conn.execute("DELETE FROM sova_observability.workload_samples")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -79,8 +102,8 @@ def test_dedicated_writer_and_reader_cannot_change_other_control_plane_state(tel
 
 
 def test_only_registered_app_auditor_can_query_persisted_health(service, telemetry_database, now):
-    dsn, ingest, read = telemetry_database
     tenant, app, plane = service["tenant"], service["app"], service["plane"]
+    dsn, ingest, read = telemetry_database(tenant)
     scope = ResourceScope(tenant, app, "aws-source", "consultation")
     event = WorkloadHealthEvent(scope, "a" * 64, "1" * 32, "2" * 16, int(now.timestamp() * 10**9), "sova.workload.ready")
     writer = PostgresWorkloadTelemetry(lambda: psycopg.connect(dsn, user=ingest), tenant_id=tenant)
@@ -116,3 +139,44 @@ def test_only_registered_app_auditor_can_query_persisted_health(service, telemet
         aws, onprem, gcp = client.get(url, headers=headers).json()["workload_health"]["workloads"]
         assert (aws["status"], onprem["status"], gcp["status"]) == ("unavailable", "expired", "unavailable")
         assert not any(row["events"] for row in (aws, onprem, gcp))
+
+
+def test_retention_role_cannot_delete_fresh_or_other_tenant_observations(telemetry_database, now):
+    scope = ResourceScope("tenant-" + uuid4().hex, "app", "vm", "api")
+    other = replace(scope, tenant_id="tenant-" + uuid4().hex)
+    dsn, write, read = telemetry_database(scope.tenant_id)
+    _, other_write, _ = telemetry_database(other.tenant_id)
+    maintenance = "sova_expire_" + uuid4().hex
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOINHERIT")
+                      .format(sql.Identifier(maintenance)))
+        grant_workload_telemetry(admin, maintenance, tenant_id=scope.tenant_id, expire=True)
+        with pytest.raises(ContractError):
+            grant_workload_telemetry(admin, maintenance, tenant_id=other.tenant_id, ingest=True)
+    current = int(now.timestamp() * 10**9) - 1000000000
+    recent = WorkloadHealthEvent(scope, "a" * 64, "1" * 32, "2" * 16, current, "sova.workload.ready")
+    aged = replace(recent, trace_id="3" * 32, timestamp_ns=current - 48 * 3600 * 10**9)
+    writer = PostgresWorkloadTelemetry(lambda: psycopg.connect(dsn, user=write), tenant_id=scope.tenant_id)
+    writer.record((recent, aged, replace(aged, trace_id="4" * 32)))
+    foreign = PostgresWorkloadTelemetry(lambda: psycopg.connect(dsn, user=other_write), tenant_id=other.tenant_id)
+    foreign.record((replace(aged, scope=other),))
+    retention = PostgresWorkloadTelemetry(lambda: psycopg.connect(dsn, user=maintenance), tenant_id=scope.tenant_id)
+    with pytest.raises(ContractError, match="no permission"):
+        writer.expire_samples(retention_hours=24)
+    with pytest.raises(ContractError, match="no permission"):
+        retention.record((replace(recent, trace_id="5" * 32),))
+    assert retention.expire_samples(retention_hours=24, batch=1) == 1
+    assert retention.expire_samples(retention_hours=24, batch=1) == 1
+    assert retention.expire_samples(retention_hours=24, batch=1) == 0
+    with psycopg.connect(dsn, user=maintenance, autocommit=True) as conn:
+        with conn.transaction():
+            conn.execute("SELECT set_config('sova.tenant_id',%s,true)", (scope.tenant_id,))
+            assert conn.execute("DELETE FROM sova_observability.workload_samples RETURNING trace_id").fetchall() == []
+        with conn.transaction():
+            conn.execute("SELECT set_config('sova.tenant_id',%s,true)", (other.tenant_id,))
+            assert conn.execute("DELETE FROM sova_observability.workload_samples RETURNING trace_id").fetchall() == []
+    reader = PostgresWorkloadTelemetry(lambda: psycopg.connect(dsn, user=read), tenant_id=scope.tenant_id)
+    assert len(reader.recent_health(scope, "a" * 64, now=now)["events"]) == 1
+    with psycopg.connect(dsn, user=other_write) as conn:
+        conn.execute("SELECT set_config('sova.tenant_id',%s,true)", (other.tenant_id,))
+        assert conn.execute("SELECT trace_id FROM sova_observability.workload_samples").fetchall() == [(aged.trace_id,)]

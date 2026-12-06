@@ -43,13 +43,17 @@ def postgres_database():
 @pytest.fixture
 def telemetry_database(postgres_database):
     dsn, _ = postgres_database
-    roles = ("sova_telemetry_ingest_" + uuid4().hex, "sova_telemetry_reader_" + uuid4().hex)
-    with psycopg.connect(dsn, autocommit=True) as admin:
-        for role, ingest in zip(roles, (True, False)):
-            admin.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOINHERIT")
-                          .format(sql.Identifier(role)))
-            schema.grant_workload_telemetry(admin, role, ingest=ingest)
-    return dsn, *roles
+
+    def create(tenant_id):
+        roles = ("sova_telemetry_ingest_" + uuid4().hex, "sova_telemetry_reader_" + uuid4().hex)
+        with psycopg.connect(dsn, autocommit=True) as admin:
+            for role, ingest in zip(roles, (True, False)):
+                admin.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOINHERIT")
+                              .format(sql.Identifier(role)))
+                schema.grant_workload_telemetry(admin, role, tenant_id=tenant_id, ingest=ingest)
+        return dsn, *roles
+
+    return create
 
 
 @pytest.fixture

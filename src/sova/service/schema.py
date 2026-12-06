@@ -20,7 +20,7 @@ from importlib.resources import files
 from psycopg import sql
 
 from sova.adapters.sql_resources import migration_sql
-from sova.domain.contracts import ContractError
+from sova.domain.contracts import ContractError, identifier
 
 LOCK = 0x50FA_0001
 MIGRATIONS = (
@@ -55,6 +55,7 @@ MIGRATIONS = (
     "postgres_verifier_grant_impact_v1.sql",
     "postgres_ai_text_dispatch_v1.sql",
     "postgres_workload_telemetry_v1.sql",
+    "postgres_workload_telemetry_v2.sql",
 )
 # (table, columns) the runtime role may UPDATE; None means the whole row.
 RUNTIME_UPDATES = (
@@ -155,15 +156,35 @@ def grant_recovery_settlement_observer(conn, role):
                              "sova_control.evidence_observations TO {}").format(who))
 
 
-def grant_workload_telemetry(conn, role, *, ingest=False):
-    """Allow a dedicated role to read projected samples and optionally ingest them."""
-    if type(ingest) is not bool:
-        raise ContractError("Explicit telemetry ingestion mode required")
+def grant_workload_telemetry(conn, role, *, tenant_id, ingest=False, expire=False):
+    """Register one tenant for a dedicated read, ingest or retention role."""
+    if type(ingest) is not bool or type(expire) is not bool or (ingest and expire):
+        raise ContractError("Explicit and disjoint telemetry ingestion and retention roles required")
+    identifier(role, "role", limit=63)
+    if len(role.encode()) > 63:
+        raise ContractError("Telemetry login role name exceeds database limit")
+    tenant_id = identifier(tenant_id, "tenant_id")
     who = sql.Identifier(role)
     with conn.transaction():
+        active = conn.execute("""SELECT rolcanlogin AND NOT rolsuper AND NOT rolbypassrls
+            AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolreplication
+            AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member=pg_roles.oid)
+            AND NOT EXISTS (SELECT 1 FROM pg_class AS object JOIN pg_namespace AS space ON object.relnamespace=space.oid
+                            WHERE object.relowner=pg_roles.oid AND space.nspname IN ('sova_control', 'sova_observability'))
+            FROM pg_roles WHERE rolname=%s""", (role,)).fetchone()
+        if active != (True,):
+            raise ContractError("Dedicated, non-owner telemetry login role required")
         conn.execute(sql.SQL("GRANT USAGE ON SCHEMA sova_observability TO {}").format(who))
+        conn.execute(sql.SQL("GRANT EXECUTE ON FUNCTION sova_observability.tenant_allowed(text, text) TO {}").format(who))
         conn.execute(sql.SQL("GRANT SELECT ON sova_observability.workload_samples TO {}").format(who))
-        if ingest:
-            conn.execute(sql.SQL("GRANT INSERT ON sova_observability.workload_samples TO {}").format(who))
-        else:
-            conn.execute(sql.SQL("REVOKE INSERT ON sova_observability.workload_samples FROM {}").format(who))
+        conn.execute("""INSERT INTO sova_observability.tenant_roles (role_name, tenant_id, may_ingest, may_expire)
+            VALUES (%s,%s,%s,%s) ON CONFLICT(role_name, tenant_id) DO UPDATE
+            SET may_ingest=EXCLUDED.may_ingest, may_expire=EXCLUDED.may_expire""", (role, tenant_id, ingest, expire))
+        writes, deletes = conn.execute("""SELECT coalesce(bool_or(may_ingest), false), coalesce(bool_or(may_expire), false)
+            FROM sova_observability.tenant_roles WHERE role_name=%s""", (role,)).fetchone()
+        if writes and deletes:
+            raise ContractError("A telemetry login cannot be assigned ingestion and retention duties")
+        for operation, enabled in (("INSERT", writes), ("DELETE", deletes)):
+            table = sql.SQL("sova_observability.workload_samples")
+            statement = (sql.SQL("GRANT {} ON {} TO {}") if enabled else sql.SQL("REVOKE {} ON {} FROM {}"))
+            conn.execute(statement.format(sql.SQL(operation), table, who))

@@ -15,6 +15,10 @@ _INPUT = """jsonb_to_recordset(%s) AS input (
     event_code text, status_code smallint, route_template text)"""
 
 
+class TelemetryTenantUnavailable(ContractError):
+    """The database role has no current binding for the registered tenant."""
+
+
 def _row(sample):
     if not isinstance(sample, (SpanObservation, WorkloadHealthEvent)):
         raise ContractError("Only projected workload samples are supported")
@@ -34,11 +38,13 @@ class PostgresWorkloadTelemetry:
         self.tenant_id = self.repository.tenant_id
 
     @contextmanager
-    def _transaction(self):
+    def _transaction(self, *, permission="read"):
         with self.repository.transaction() as conn:
             if conn.execute("""SELECT pg_has_role(current_user, relowner, 'MEMBER') FROM pg_class
                 WHERE oid='sova_observability.workload_samples'::regclass""").fetchone() != (False,):
                 raise ContractError("Telemetry role must not own the sample table")
+            if conn.execute("SELECT sova_observability.tenant_allowed(%s,%s)", (self.tenant_id, permission)).fetchone() != (True,):
+                raise TelemetryTenantUnavailable("Telemetry login has no permission for this tenant and operation")
             yield conn
 
     def record(self, samples):
@@ -54,7 +60,7 @@ class PostgresWorkloadTelemetry:
                 raise ContractError("Conflicting samples in one telemetry batch")
             rows[key] = row
         batch = Jsonb(list(rows.values()))
-        with self._transaction() as conn:
+        with self._transaction(permission="ingest") as conn:
             conn.execute("SET LOCAL lock_timeout='750ms'")
             conn.execute("SET LOCAL statement_timeout='2s'")
             conn.execute("""INSERT INTO sova_observability.workload_samples
@@ -76,6 +82,23 @@ class PostgresWorkloadTelemetry:
                 LIMIT 1""", (batch, self.tenant_id)).fetchone()
             if conflict is not None:
                 raise ContractError("Stored telemetry sample differs from attempted retry")
+
+    def expire_samples(self, *, retention_hours=168, batch=1024):
+        """Remove one bounded batch of aged observations using the database clock."""
+        if (type(retention_hours) is not int or not 24 <= retention_hours <= 8760
+                or type(batch) is not int or not 1 <= batch <= 4096):
+            raise ContractError("Bounded workload telemetry retention period and batch required")
+        with self._transaction(permission="expire") as conn:
+            conn.execute("SET LOCAL lock_timeout='750ms'")
+            conn.execute("SET LOCAL statement_timeout='2s'")
+            return conn.execute("""WITH expired AS (
+                SELECT ctid FROM sova_observability.workload_samples WHERE tenant_id=%s
+                AND timestamp_ns < floor(extract(epoch FROM statement_timestamp() - make_interval(hours => %s)) * 1000000000)
+                ORDER BY timestamp_ns, ctid LIMIT %s
+            ), removed AS (
+                DELETE FROM sova_observability.workload_samples AS sample USING expired
+                WHERE sample.ctid=expired.ctid RETURNING 1
+            ) SELECT count(*) FROM removed""", (self.tenant_id, retention_hours, batch)).fetchone()[0]
 
     def recent_health(self, scope, deployment_digest, *, now, window_seconds=300):
         """Read a bounded observation window; a missing span is visible as unconfirmed."""

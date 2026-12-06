@@ -15,7 +15,7 @@ from starlette.requests import ClientDisconnect
 from sova.adapters.kubernetes.https import private_text
 from sova.adapters.otel_collector import TelemetryProducer
 from sova.adapters.otlp_projection import project_otlp, project_otlp_health_events
-from sova.adapters.postgres_workload_telemetry import PostgresWorkloadTelemetry
+from sova.adapters.postgres_workload_telemetry import PostgresWorkloadTelemetry, TelemetryTenantUnavailable
 from sova.domain.contracts import ContractError, ResourceScope
 from sova.domain.json_documents import json_document
 
@@ -127,10 +127,10 @@ def create_telemetry_ingress(producers, credential, writer, *, clock=lambda: dat
         if batch:
             try:
                 await run_in_threadpool(writer.record, batch)
+            except (TelemetryTenantUnavailable, PostgresError, OSError):
+                return Response(status_code=503)
             except ContractError:
                 return Response(status_code=409)
-            except (PostgresError, OSError):
-                return Response(status_code=503)
         return Response(content=b"", status_code=200, media_type=_MEDIA_TYPE)
 
     @app.post("/v1/traces")

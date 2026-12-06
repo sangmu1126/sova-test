@@ -231,7 +231,7 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
         from psycopg.conninfo import make_conninfo
         from sova.adapters.postgres_workload_telemetry import PostgresWorkloadTelemetry
 
-        dsn, ingest_role, read_role = request.getfixturevalue("telemetry_database")
+        dsn, ingest_role, read_role = request.getfixturevalue("telemetry_database")(source.scope.tenant_id)
         writer_dsn = make_conninfo(dsn, user=ingest_role)
         reader = PostgresWorkloadTelemetry(lambda: psycopg.connect(dsn, user=read_role), tenant_id=source.scope.tenant_id)
 

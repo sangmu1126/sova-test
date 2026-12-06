@@ -258,6 +258,10 @@ def main(argv=None):
     telemetry = commands.add_parser("serve-telemetry", help="Receive authenticated workload trace and event batches")
     telemetry.add_argument("--host", default="127.0.0.1")
     telemetry.add_argument("--port", type=int, default=8443)
+    retention = commands.add_parser("expire-telemetry", help="Remove one batch of aged observations for a registered tenant")
+    retention.add_argument("--tenant", required=True)
+    retention.add_argument("--retention-hours", type=int, default=168)
+    retention.add_argument("--batch", type=int, default=1024)
     worker = commands.add_parser("run-worker", help="Run a handoff worker")
     worker.add_argument("--health-port", type=int, default=8081)
     worker.add_argument("--poll-seconds", type=float, default=5.0)
@@ -276,6 +280,15 @@ def main(argv=None):
             from sova.service.telemetry_ingress import serve_telemetry
 
             return serve_telemetry(host=args.host, port=args.port, env=os.environ)
+        if args.command == "expire-telemetry":
+            from sova.adapters.postgres_workload_telemetry import PostgresWorkloadTelemetry
+            from sova.service.telemetry_ingress import database_connection
+
+            connect = database_connection(os.environ, name="SOVA_WORKLOAD_TELEMETRY_RETENTION_DSN_FILE", read_only=False)
+            count = PostgresWorkloadTelemetry(connect, tenant_id=args.tenant).expire_samples(
+                retention_hours=args.retention_hours, batch=args.batch)
+            log.info("Expired %d projected telemetry samples", count)
+            return 0
         if args.command == "run-physical-recovery":
             from sova.service.physical_recovery_runtime import run_physical_recovery
 
