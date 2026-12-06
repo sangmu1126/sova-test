@@ -26,6 +26,10 @@ RUN --mount=type=bind,from=build,source=/wheels,target=/wheels \
     pip install --no-cache-dir --no-index --find-links /wheels "sova-control-plane[service,aws,mysql]" \
  && pip check \
  && python -m pip uninstall --yes pip
+# The service image never boots as an OS or installs packages at runtime.
+# Purge through dpkg so its installed-package inventory still describes the image.
+RUN apt-get purge --yes --allow-remove-essential \
+      apt bsdutils libapt-pkg7.0 libblkid1 liblastlog2-2 libmount1 libsmartcols1 libudev1 login mount util-linux
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 USER 10001:10001
 EXPOSE 8080 8081
