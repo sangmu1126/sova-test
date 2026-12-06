@@ -113,6 +113,9 @@ def test_cost_comparison_reports_net_estimate_after_transition_and_hides_expired
     assert "private-cost-source" not in json.dumps(fresh)
     stale = OperationalReadModels([entry], clock=lambda: NOW + timedelta(hours=1)).read("tenant", "orders")["cost_comparison"]
     assert stale["state"] == "historical" and "net_saving" not in stale
+    entry["cost_comparison"]["horizon_hours"] = "0.00000001"
+    short = OperationalReadModels([entry], clock=lambda: NOW).read("tenant", "orders")["cost_comparison"]
+    assert short["horizon_hours"] == "0.00000001"
 
 
 @pytest.mark.parametrize("problem", ["tampered", "cross-tenant", "wrong-direction", "missing-charge", "wrong-slo"])

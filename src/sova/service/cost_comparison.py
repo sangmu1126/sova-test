@@ -89,10 +89,10 @@ def read_cost_comparison(spec, scope, now, load):
             return frame
         report = compare_estimates(source, target, one_time_costs=transition,
                                    horizon_hours=_decimal(spec["horizon_hours"]), now=now)
-        monetary = ("source_period_total", "target_period_total", "one_time_cost", "net_saving")
-        return frame | {key: format(Decimal(report[key]), "f") for key in monetary} | {
-            "period_hours": report["period_hours"], "horizon_hours": report["horizon_hours"], "currency": currency,
-            "economically_beneficial": report["economically_beneficial"],
+        numbers = ("source_period_total", "target_period_total", "one_time_cost", "net_saving",
+                   "period_hours", "horizon_hours")
+        return frame | {key: format(Decimal(report[key]), "f") for key in numbers} | {
+            "currency": currency, "economically_beneficial": report["economically_beneficial"],
         }
     except (ContractError, OSError, KeyError, TypeError, ValueError, DecimalException):
         return {"state": "unavailable", "reason": "cost_comparison_invalid_or_unreadable", "authorizes_execution": False}
