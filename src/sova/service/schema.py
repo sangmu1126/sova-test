@@ -54,6 +54,7 @@ MIGRATIONS = (
     "postgres_registry_change_bindings_v1.sql",
     "postgres_verifier_grant_impact_v1.sql",
     "postgres_ai_text_dispatch_v1.sql",
+    "postgres_workload_telemetry_v1.sql",
 )
 # (table, columns) the runtime role may UPDATE; None means the whole row.
 RUNTIME_UPDATES = (
@@ -152,3 +153,17 @@ def grant_recovery_settlement_observer(conn, role):
             sova_control.evidence_observations TO {}""").format(who))
         conn.execute(sql.SQL("GRANT INSERT ON sova_control.signed_security_evidence, "
                              "sova_control.evidence_observations TO {}").format(who))
+
+
+def grant_workload_telemetry(conn, role, *, ingest=False):
+    """Allow a dedicated role to read projected samples and optionally ingest them."""
+    if type(ingest) is not bool:
+        raise ContractError("Explicit telemetry ingestion mode required")
+    who = sql.Identifier(role)
+    with conn.transaction():
+        conn.execute(sql.SQL("GRANT USAGE ON SCHEMA sova_observability TO {}").format(who))
+        conn.execute(sql.SQL("GRANT SELECT ON sova_observability.workload_samples TO {}").format(who))
+        if ingest:
+            conn.execute(sql.SQL("GRANT INSERT ON sova_observability.workload_samples TO {}").format(who))
+        else:
+            conn.execute(sql.SQL("REVOKE INSERT ON sova_observability.workload_samples FROM {}").format(who))

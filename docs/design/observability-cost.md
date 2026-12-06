@@ -63,6 +63,8 @@ projection은 인증된 Collector 전송만 수용한다. raw OTLP는 디스크�
 
 수신기에서도 Collector의 인증과 등록된 환경·앱·리소스·배포 digest를 확인한다. `project_otlp_health_events`는 준비·저하·복구 코드, 발생 시각, 추적과 span ID만 반환한다. Collector를 거쳤어도 본문이나 임의 속성이 남은 경우, 미래·오래된 시각, 다른 환경 범위, 동일 span의 다른 사건은 수신을 거부한다. 같은 배치에서 재전송된 동일 사건은 한 건으로 처리한다. 단위 및 실제 Collector 시험 24개가 통과했다.
 
+정규화한 표본은 별도 PostgreSQL 스키마에 기록할 수 있다. 수집 역할은 추가, 조회 역할은 조회만 할 수 있다. 기존 이전 계획·실행 원장은 두 역할에서 접근할 수 없다. 테넌트 행 정책과 앱·환경·리소스·배포 범위가 적용되며 동일 이벤트의 정확한 재전송만 허용된다. 로그가 trace보다 먼저 도착해도 이후 같은 `/health` 요청의 HTTP 상태와 시간이 일치하면 연결되고 불일치와 누락은 따로 구분된다. 시간순 최근 표본 조회는 최대 64건이다. 실제 TLS PostgreSQL과 최소 Collector를 사용한 26개 시험이 통과했다. 운영 보존 정책과 장애 알림은 별도 단계에 있다.
+
 고정 upstream arm64 Collector에서 출발지와 목적지 각각의 mTLS·토큰·신원과 세 종류의 데이터 전송을 확인했다. 미등록 이벤트와 합성 민감 값을 제거했고, 지표에 trace exemplar가 실리지 않는 것을 확인했다. 단위 및 실제 Collector 시험 13개가 통과했다. 로그는 OTLP 시험 송신자, 추적은 상담 앱 SDK도 사용했다. 집계는 표본 추적에서 생성한다. 고객 로그 보존·장애 경보 배달·완전한 비용 귀속은 별도 인수 항목이다. `spanmetrics`를 포함한 [최소 배포용 빌드](../../deploy/observability/collector/README.md)에서도 동일 시험 13개가 통과했다. [OTel 로그 필드](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.164.0/pkg/ottl/contexts/ottllog/README.md) · [Span Metrics 설정](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.164.0/connector/spanmetricsconnector/README.md)
 
 비용은 같은 app·통화·기간·workload/SLO의 6개 운영비와 3개 이전비(migration/overlap/egress)를 각각 명시해야 한다. 이전비도 scope·입력·관측 시각·만료에 결합한다. authorized quote provider와 출처 인증 경계를 추가했다. 추정 절감액은 비용 한도나 이전 승인으로 쓰지 않는다.

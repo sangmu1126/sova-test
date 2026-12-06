@@ -112,7 +112,7 @@ def certificates(root):
 
 
 @pytest.mark.parametrize("operational_signals", [False, True])
-def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operational_signals, monkeypatch):
+def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operational_signals, monkeypatch, request):
     requests = pytest.importorskip("requests")
     pytest.importorskip("opentelemetry.proto")
     from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
@@ -163,6 +163,14 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
     raw_safe = []
     errors = []
     lock = Lock()
+    writer = reader = None
+    if operational_signals and os.environ.get("SOVA_TEST_OTLP_POSTGRES") == "1":
+        import psycopg
+        from sova.adapters.postgres_workload_telemetry import PostgresWorkloadTelemetry
+
+        dsn, ingest_role, read_role = request.getfixturevalue("telemetry_database")
+        writer = PostgresWorkloadTelemetry(lambda: psycopg.connect(dsn, user=ingest_role), tenant_id=source.scope.tenant_id)
+        reader = PostgresWorkloadTelemetry(lambda: psycopg.connect(dsn, user=read_role), tenant_id=source.scope.tenant_id)
 
     class Sink(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -194,6 +202,8 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
                 if signal == "traces":
                     rows = project_otlp(payload, (source, target), authenticate_collector=lambda: None,
                                         now=datetime.now(UTC))
+                    if writer and rows:
+                        writer.record(rows)
                     with lock:
                         observations.extend(rows)
                         raw_safe.append(True)
@@ -202,6 +212,8 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
                     message.ParseFromString(payload)
                     events = project_otlp_health_events(payload, (source, target), authenticate_collector=lambda: None,
                                                        now=datetime.now(UTC)) if signal == "logs" else ()
+                    if writer and events:
+                        writer.record(events)
                     with lock:
                         operational[signal].append(message)
                         projected_events.extend(events)
@@ -512,10 +524,20 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
                     break
                 time.sleep(.1)
             assert not errors, errors
+            assert len(observations) == 8
             assert [record.event_name for record in workload_logs] == [
                 "sova.workload.ready", "sova.workload.degraded", "sova.workload.recovered",
             ]
             assert {record.trace_id.hex() for record in workload_logs} <= {item.trace_id for item in observations}
+            if reader:
+                history = reader.recent_health(source.scope, source.deployment_digest, now=datetime.now(UTC))
+                current = [item for item in history["events"] if item["trace_id"] != span.trace_id.hex()]
+                assert [(item["event"], item["correlation"]) for item in current] == [
+                    ("sova.workload.recovered", "matched"), ("sova.workload.degraded", "matched"),
+                    ("sova.workload.ready", "matched"),
+                ]
+                target_history = reader.recent_health(target.scope, target.deployment_digest, now=datetime.now(UTC))
+                assert len(target_history["events"]) == 1 and not history["authorizes_execution"]
     finally:
         try:
             docker("rm", "-f", name, name + "-validate", check=False)

@@ -167,7 +167,7 @@ def main():
     parser.add_argument("--security-source", type=Path, required=True)
     parser.add_argument("--pool-source", type=Path, help="Private pinned psycopg_pool source for pool suite only")
     parser.add_argument("--artifacts", type=Path, required=True, help="New private output directory")
-    parser.add_argument("--suite", choices=("requests", "arrivals", "ai", "protection", "service", "runtime", "worker", "startup", "pods", "pod-http", "authority", "bootstrap", "clocks", "backpressure", "restore", "timing", "profile", "pool", "pool-lifecycle", "settlement", "physical-recovery", "control-restore", "journey", "history"), default="requests",
+    parser.add_argument("--suite", choices=("requests", "arrivals", "ai", "protection", "telemetry", "service", "runtime", "worker", "startup", "pods", "pod-http", "authority", "bootstrap", "clocks", "backpressure", "restore", "timing", "profile", "pool", "pool-lifecycle", "settlement", "physical-recovery", "control-restore", "journey", "history"), default="requests",
                         help="MQ-02, service, runtime API, or worker process/fault qualification checks")
     parser.add_argument("--local-model-config", "--local-vllm-config", dest="local_model_config", type=Path,
                         help="Private route configuration for a run-owned loopback model endpoint")
@@ -225,7 +225,7 @@ def main():
         parser.error("The pinned security source's src directory is required")
     root = Path(__file__).resolve().parents[1]
     args.artifacts.mkdir(parents=True, mode=0o700, exist_ok=False)
-    run = {"requests": "mq02-", "arrivals": "order-arrivals-", "ai": "ai-dispatch-", "protection": "protection-parity-", "service": "mq03-", "runtime": "mq03-runtime-",
+    run = {"requests": "mq02-", "arrivals": "order-arrivals-", "ai": "ai-dispatch-", "protection": "protection-parity-", "telemetry": "workload-telemetry-", "service": "mq03-", "runtime": "mq03-runtime-",
            "worker": "mq04-worker-", "startup": "worker-startup-", "pods": "worker-pods-", "pod-http": "worker-http-", "authority": "authority-read-", "bootstrap": "database-bootstrap-", "clocks": "clock-observation-", "backpressure": "lookup-backpressure-", "restore": "restore-snapshot-", "timing": "cutover-timing-", "profile": "worker-profile-", "pool": "control-pool-", "pool-lifecycle": "pool-lifecycle-", "settlement": "effect-settlement-", "physical-recovery": "physical-recovery-", "control-restore": "control-restore-", "journey": "workspace-journey-", "history": "change-history-"}[args.suite] + uuid4().hex
     container, network = "sova-" + run, "sova-network-" + run
     report = {"run_id": run, "image_id": args.image, "shared_environment_used": False,
@@ -262,6 +262,13 @@ def main():
         tests = ["tests/integration/test_hosted_ai_text.py", "tests/security/unit/test_ai_residency.py"]
         measured_sources.extend([*(root / test for test in tests), root / "src/sova/adapters/ai_text_routes.py",
                                  root / "src/sova/adapters/postgres_ai_dispatch.py", root / "src/sova/service/ai_text.py"])
+    if args.suite == "telemetry":
+        tests = ["tests/unit/test_otel_collector.py", "tests/integration/test_otel_collector_runtime.py",
+                 "tests/integration/test_workload_telemetry_postgres.py"]
+        measured_sources.extend([*(root / test for test in tests), root / "tests/postgres_fixtures.py",
+                                 root / "src/sova/adapters/otlp_projection.py",
+                                 root / "src/sova/adapters/postgres_workload_telemetry.py",
+                                 root / "src/sova/adapters/sql/postgres_workload_telemetry_v1.sql"])
     if args.suite == "protection":
         tests = ["tests/integration/test_live_postgres_protection_parity.py",
                  "tests/security/integration/test_postgres_protection_parity.py",
@@ -581,6 +588,11 @@ def main():
                            SOVA_TEST_CONTROL_DOCKER_CONTEXT=os.environ.get("DOCKER_CONTEXT", ""))
                 if args.suite == "protection":
                     env["SOVA_TEST_LIVE_PROTECTION"] = "1"
+            if args.suite == "telemetry":
+                env.update(SOVA_TEST_COLLECTOR="1", SOVA_TEST_OTLP_POSTGRES="1",
+                           DOCKER_CONTEXT=os.environ.get("DOCKER_CONTEXT", ""))
+                if "SOVA_TEST_COLLECTOR_IMAGE" in os.environ:
+                    env["SOVA_TEST_COLLECTOR_IMAGE"] = os.environ["SOVA_TEST_COLLECTOR_IMAGE"]
             if args.pool_source:
                 env['PYTHONPATH'] += os.pathsep + str(args.pool_source.resolve())
             if args.aws_recovery_artifacts:
