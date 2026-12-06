@@ -56,6 +56,13 @@ def test_missing_is_none_only_when_asked():
         r.get("https://x/y")
 
 
+@pytest.mark.parametrize("payload", [[], {"error": []}, "provider request body"])
+def test_malformed_errors_are_still_sanitized(payload):
+    client = rest({("GET", "https://x/list"): Response(502, payload)})
+    with pytest.raises(GcpApiError, match=r"502 UNKNOWN$"):
+        client.get("https://x/list?value=private")
+
+
 def test_pages_follow_the_token_and_are_bounded():
     def page(url, body, params):
         token = (params or {}).get("pageToken")
@@ -66,6 +73,22 @@ def test_pages_follow_the_token_and_are_bounded():
     assert r.pages("https://x/list", "items") == ["first", "1", "2"]
     with pytest.raises(ContractError):
         r.pages("https://x/list", "items", limit=1)
+
+
+@pytest.mark.parametrize("payload", [[], {"items": "not-list"}, {"nextPageToken": 9},
+                                     {"nextPageToken": "no\nlinebreak"}])
+def test_malformed_pages_fail_without_partial_results(payload):
+    client = rest({("GET", "https://x/list"): Response(200, payload)})
+    with pytest.raises(ContractError, match="Invalid"):
+        client.pages("https://x/list", "items")
+    assert len(client.session.requests) == 1
+
+
+def test_repeated_empty_page_token_terminates_immediately():
+    client = rest({("GET", "https://x/list"): Response(200, {"nextPageToken": "repeat"})})
+    with pytest.raises(ContractError, match="repeated"):
+        client.pages("https://x/list", "items")
+    assert len(client.session.requests) == 2
 
 
 def test_a_project_id_is_required():
