@@ -77,14 +77,26 @@ class PostgresWorkloadTelemetry:
 
     def recent_health(self, scope, deployment_digest, *, now, window_seconds=300):
         """Read a bounded observation window; a missing span is visible as unconfirmed."""
-        if not isinstance(scope, ResourceScope) or type(window_seconds) is not int or not 1 <= window_seconds <= 900:
+        return self.recent_health_many({scope: deployment_digest}, now=now, window_seconds=window_seconds)[scope]
+
+    def recent_health_many(self, workloads, *, now, window_seconds=300):
+        if (type(workloads) is not dict or not 1 <= len(workloads) <= 16
+                or type(window_seconds) is not int or not 1 <= window_seconds <= 900):
             raise ContractError("Typed telemetry scope and bounded read window required")
-        self.repository.require_scope(scope)
-        digest(deployment_digest)
+        for scope, revision in workloads.items():
+            if not isinstance(scope, ResourceScope):
+                raise ContractError("Typed telemetry scope required")
+            self.repository.require_scope(scope)
+            digest(revision)
         now_ns = int(utc(now).timestamp() * 10**9)
         boundary = now_ns - window_seconds * 10**9
         with self._transaction() as conn:
-            result = conn.execute("""SELECT event.timestamp_ns, event.event_code, event.trace_id, event.span_id,
+            conn.execute("SET LOCAL statement_timeout='750ms'")
+            return {scope: self._recent_health(conn, scope, revision, boundary, now_ns, window_seconds)
+                    for scope, revision in workloads.items()}
+
+    def _recent_health(self, conn, scope, deployment_digest, boundary, now_ns, window_seconds):
+        result = conn.execute("""SELECT event.timestamp_ns, event.event_code, event.trace_id, event.span_id,
                     CASE WHEN span.signal IS NULL THEN 'trace_unavailable'
                          WHEN span.route_template = '/health'
                           AND event.timestamp_ns BETWEEN span.timestamp_ns AND span.end_ns
@@ -101,8 +113,8 @@ class PostgresWorkloadTelemetry:
                       event.resource_id, event.deployment_digest) = (%s,%s,%s,%s,%s)
                   AND event.timestamp_ns BETWEEN %s AND %s
                 ORDER BY event.timestamp_ns DESC, event.trace_id, event.span_id LIMIT 65""",
-                (self.tenant_id, scope.application_id, scope.environment_id, scope.resource_id,
-                 deployment_digest, boundary, now_ns)).fetchall()
+            (self.tenant_id, scope.application_id, scope.environment_id, scope.resource_id,
+             deployment_digest, boundary, now_ns)).fetchall()
         return {"window_seconds": window_seconds, "truncated": len(result) > 64, "authorizes_execution": False,
                 "events": [{"timestamp_ns": str(when), "event": event, "trace_id": trace_id,
                             "span_id": span_id, "correlation": correlation}

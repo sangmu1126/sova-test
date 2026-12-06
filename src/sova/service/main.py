@@ -59,6 +59,34 @@ def _connect(config):
     return lambda: psycopg.connect(config.database_url, connect_timeout=10)
 
 
+def _telemetry_reader(env):
+    name = "SOVA_WORKLOAD_TELEMETRY_READ_DSN_FILE"
+    if not env.get(name):
+        return None
+    from pathlib import Path
+    import psycopg
+    from psycopg.conninfo import conninfo_to_dict
+
+    from sova.domain.contracts import ContractError
+    from sova.service.config import _secret
+
+    try:
+        parameters = conninfo_to_dict(_secret(name, env))
+    except psycopg.Error:
+        raise ContractError("Invalid telemetry reader connection details") from None
+    if (parameters.get("sslmode") != "verify-full" or not parameters.get("host")
+            or "," in parameters["host"] or not parameters.get("user") or not parameters.get("dbname")
+            or not Path(parameters.get("sslrootcert", "")).is_absolute()):
+        raise ContractError("Telemetry reads require one registered, identity-verified PostgreSQL endpoint")
+
+    def connect():
+        conn = psycopg.connect(**(parameters | {"connect_timeout": 2}))
+        conn.read_only = True
+        return conn
+
+    return connect
+
+
 def _settings(config):
     from sova.service.control_plane import Settings
 
@@ -128,8 +156,10 @@ def serve_api(env=os.environ, *, host="0.0.0.0", port=8080):
         role_prefix=config.role_prefix)
     plane = ControlPlane(connect, settings=_settings(config), clock=_clock)
     from sova.service.operational_reads import OperationalReadModels
-    read_models = (OperationalReadModels.from_file(env["SOVA_OPERATIONAL_READ_MODELS_FILE"])
-                   if env.get("SOVA_OPERATIONAL_READ_MODELS_FILE") else None)
+    read_models = None
+    if env.get("SOVA_OPERATIONAL_READ_MODELS_FILE"):
+        read_models = OperationalReadModels.from_file(env["SOVA_OPERATIONAL_READ_MODELS_FILE"],
+                                                     clock=_clock, connect_telemetry=_telemetry_reader(env))
     ai_text = None
     if env.get("SOVA_APPROVED_AI_SETTINGS_FILE"):
         from sova.adapters.postgres_ai_dispatch import PostgresAIDispatch

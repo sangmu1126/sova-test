@@ -5,10 +5,18 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from fastapi.testclient import TestClient
+from oidc_fixture import AUDIENCE, ISSUER, Issuer
+from test_service_control_plane import service as service  # noqa: F401
 
 from sova.adapters.postgres_workload_telemetry import PostgresWorkloadTelemetry
+from sova.adapters.registration import registry_codec
 from sova.domain.contracts import ContractError, ResourceScope
 from sova.domain.telemetry import SpanObservation, WorkloadHealthEvent
+from sova.service.api import create_app
+from sova.service.auth import BearerAuthenticator
+from sova.service.control_plane import Role
+from sova.service.operational_reads import OperationalReadModels
 
 
 pytestmark = [pytest.mark.postgres, pytest.mark.postgres_tls]
@@ -68,3 +76,43 @@ def test_dedicated_writer_and_reader_cannot_change_other_control_plane_state(tel
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             conn.execute("UPDATE sova_observability.workload_samples SET event_code='sova.workload.degraded'")
     assert len(reader.recent_health(scope, "a" * 64, now=now)["events"]) == 1
+
+
+def test_only_registered_app_auditor_can_query_persisted_health(service, telemetry_database, now):
+    dsn, ingest, read = telemetry_database
+    tenant, app, plane = service["tenant"], service["app"], service["plane"]
+    scope = ResourceScope(tenant, app, "aws-source", "consultation")
+    event = WorkloadHealthEvent(scope, "a" * 64, "1" * 32, "2" * 16, int(now.timestamp() * 10**9), "sova.workload.ready")
+    writer = PostgresWorkloadTelemetry(lambda: psycopg.connect(dsn, user=ingest), tenant_id=tenant)
+    writer.record((event,))
+    entry = {"tenant_id": tenant, "application_id": app, "health": None, "cost": None,
+             "workload_health": [
+                {"environment_id": "aws-source", "resource_id": "consultation", "deployment_digest": "a" * 64,
+                 "valid_until": (now + timedelta(minutes=1)).isoformat()},
+                {"environment_id": "onprem", "resource_id": "consultation", "deployment_digest": "b" * 64,
+                 "valid_until": (now - timedelta(minutes=1)).isoformat()},
+                {"environment_id": "gcp", "resource_id": "consultation", "deployment_digest": "c" * 64,
+                 "valid_until": (now + timedelta(minutes=1)).isoformat()},
+             ]}
+    reader = OperationalReadModels([entry], clock=lambda: now, connect_telemetry=lambda: psycopg.connect(dsn, user=read))
+    issuer = Issuer()
+    auth = BearerAuthenticator(issuer=ISSUER, audience=AUDIENCE, fetch_jwks=issuer.jwks)
+    url = f"/v1/tenants/{tenant}/applications/{app}/operational-observations"
+    headers = issuer.token(tenant, "auditor")
+    with TestClient(create_app(plane, auth, operational_reads=reader)) as client:
+        assert client.get(url, headers=headers).status_code == 404
+        contract = service["world"]["contract"]
+        plane.register(service["people"][Role.REGISTRAR], registry_codec.kind_of(contract),
+                       registry_codec.subject_of(contract), registry_codec.encode(contract), expected_revision=0)
+        assert client.get(url).status_code == 401
+        assert client.get(url, headers=issuer.token(tenant, "operator")).status_code == 403
+        assert client.get(url, headers=issuer.token("another-tenant", "auditor")).status_code == 403
+        report = client.get(url, headers=headers).json()["workload_health"]
+        assert report["authorizes_execution"] is False
+        aws, onprem, gcp = report["workloads"]
+        assert aws["events"][0]["correlation"] == "trace_unavailable"
+        assert (aws["status"], onprem["status"], gcp["status"]) == ("observed", "expired", "empty")
+        reader.connect_telemetry = lambda: psycopg.connect(dsn, user="unused-telemetry-role")
+        aws, onprem, gcp = client.get(url, headers=headers).json()["workload_health"]["workloads"]
+        assert (aws["status"], onprem["status"], gcp["status"]) == ("unavailable", "expired", "unavailable")
+        assert not any(row["events"] for row in (aws, onprem, gcp))

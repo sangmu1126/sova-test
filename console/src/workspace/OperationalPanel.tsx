@@ -12,6 +12,8 @@ import { checkOnPremCost, OnPremCost } from "./OnPremCost";
 import type { OnPremCostFrame } from "./OnPremCost";
 import { checkCostComparison, CostComparison } from "./CostComparison";
 import type { CostComparisonFrame } from "./CostComparison";
+import { checkWorkloadHealth, WorkloadHealth } from "./WorkloadHealth";
+import type { WorkloadHealthFrame } from "./WorkloadHealth";
 
 type Frame = {
   state: "fresh" | "historical" | "unavailable";
@@ -41,6 +43,7 @@ type Observations = {
   destination_capabilities?: CapabilityFrame;
   onprem_tco?: OnPremCostFrame;
   cost_comparison?: CostComparisonFrame;
+  workload_health?: WorkloadHealthFrame;
 };
 export function checkedObservations(
   raw: unknown,
@@ -102,6 +105,8 @@ export function checkedObservations(
   if (value.onprem_tco !== undefined) checkOnPremCost(value.onprem_tco);
   if (value.cost_comparison !== undefined)
     checkCostComparison(value.cost_comparison);
+  if (value.workload_health !== undefined)
+    checkWorkloadHealth(value.workload_health);
   return value;
 }
 
@@ -193,6 +198,9 @@ export function OperationalPanel({
           )}
           {value.cost_comparison && (
             <CostComparison data={value.cost_comparison} tick={tick} />
+          )}
+          {value.workload_health && (
+            <WorkloadHealth data={value.workload_health} tick={tick} />
           )}
           {(!value.cross_cloud || value.health.state !== "unavailable") && (
             <>

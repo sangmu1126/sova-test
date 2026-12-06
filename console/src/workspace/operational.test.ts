@@ -5,6 +5,62 @@ import { DestinationCapabilities } from "./DestinationCapabilities";
 import { checkedObservations } from "./OperationalPanel";
 import { OnPremCost } from "./OnPremCost";
 import { CostComparison, checkCostComparison } from "./CostComparison";
+import { checkWorkloadHealth, WorkloadHealth } from "./WorkloadHealth";
+
+it("distinguishes observed workload events from unavailable HTTP traces and expired bindings", () => {
+  const observedAt = Date.parse("2026-12-07T00:00:00Z");
+  const timestamp = (BigInt(observedAt) * 1_000_000n).toString();
+  const expiredAt = observedAt + 600_000;
+  const row = {
+    environment_id: "vm",
+    resource_id: "deployment/consultation",
+    deployment_digest: "a".repeat(64),
+    valid_until: new Date(expiredAt).toISOString(),
+    status: "observed",
+    window_seconds: 300,
+    truncated: false,
+    events: [
+      {
+        timestamp_ns: timestamp,
+        event: "sova.workload.degraded",
+        trace_id: "1".repeat(32),
+        span_id: "2".repeat(16),
+        correlation: "trace_unavailable",
+      },
+    ],
+  };
+  const data = checkWorkloadHealth({
+    authorizes_execution: false,
+    workloads: [row],
+  });
+  const fresh = renderToStaticMarkup(
+    createElement(WorkloadHealth, { data, tick: observedAt }),
+  );
+  expect(fresh).toContain("상태 저하");
+  expect(fresh).toContain("HTTP 추적 미수신");
+  expect(fresh).not.toContain("HTTP 추적 확인");
+  const aged = renderToStaticMarkup(
+    createElement(WorkloadHealth, { data, tick: observedAt + 301_000 }),
+  );
+  expect(aged).toContain("최근 이벤트 없음");
+  expect(aged).not.toContain("상태 저하");
+  const stale = renderToStaticMarkup(
+    createElement(WorkloadHealth, { data, tick: expiredAt }),
+  );
+  expect(stale).toContain("등록 만료");
+  expect(stale).not.toContain("상태 저하");
+  for (const workloads of [
+    [row, row],
+    [{ ...row, status: "empty" }],
+    [{ ...row, events: [{ ...row.events[0], trace_id: "0".repeat(32) }] }],
+  ])
+    expect(() =>
+      checkWorkloadHealth({ authorizes_execution: false, workloads }),
+    ).toThrow();
+  expect(() =>
+    checkWorkloadHealth({ authorizes_execution: true, workloads: [row] }),
+  ).toThrow();
+});
 
 it("keeps estimates out of the cost comparison after expiry", () => {
   const data = {

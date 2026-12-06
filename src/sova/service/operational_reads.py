@@ -12,8 +12,11 @@ import hashlib
 import math
 from pathlib import Path
 
+from psycopg import Error as PostgresError
+
 from sova.adapters.kubernetes.https import private_text
-from sova.domain.contracts import ContractError, digest, identifier, utc
+from sova.adapters.postgres_workload_telemetry import PostgresWorkloadTelemetry
+from sova.domain.contracts import ContractError, ResourceScope, digest, identifier, utc
 from sova.domain.json_documents import json_document
 from sova.service.destination_capabilities import (
     check_capability_registration,
@@ -25,7 +28,7 @@ from sova.service.onprem_cost import read_onprem_cost
 
 
 class OperationalReadModels:
-    def __init__(self, entries, *, clock=lambda: datetime.now(UTC)):
+    def __init__(self, entries, *, clock=lambda: datetime.now(UTC), connect_telemetry=None):
         if (
             type(entries) is not list
             or not 1 <= len(entries) <= 128
@@ -33,9 +36,12 @@ class OperationalReadModels:
         ):
             raise ContractError("Bounded operator read-model registrations required")
         self.entries, self.clock = {}, clock
+        self.connect_telemetry = connect_telemetry
+        self.telemetry = {}
         for row in entries:
             required = {"tenant_id", "application_id", "health", "cost"}
-            if type(row) is not dict or set(row) - {"cross_cloud", "destination_capabilities", "onprem_tco", "cost_comparison"} != required:
+            if type(row) is not dict or set(row) - {"cross_cloud", "destination_capabilities", "onprem_tco",
+                                                    "cost_comparison", "workload_health"} != required:
                 raise ContractError("Exact read-model registration fields required")
             key = tuple(identifier(row[k], k) for k in ("tenant_id", "application_id"))
             if key in self.entries:
@@ -97,7 +103,52 @@ class OperationalReadModels:
                 identifier(onprem["environment_id"])
             if row.get("cost_comparison") is not None:
                 check_cost_comparison_registration(row["cost_comparison"])
+            if row.get("workload_health") is not None:
+                self.telemetry[key] = self._health_bindings(key, row["workload_health"])
             self.entries[key] = row
+
+    @staticmethod
+    def _health_bindings(key, specs):
+        if type(specs) is not list or not 1 <= len(specs) <= 16:
+            raise ContractError("Bounded workload health bindings required")
+        bindings = {}
+        for spec in specs:
+            if type(spec) is not dict or set(spec) != {"environment_id", "resource_id", "deployment_digest", "valid_until"}:
+                raise ContractError("Exact workload health binding required")
+            scope = ResourceScope(*key, spec["environment_id"], spec["resource_id"])
+            if scope in bindings:
+                raise ContractError("Only one current telemetry deployment is allowed per workload")
+            if type(spec["valid_until"]) is not str:
+                raise ContractError("Workload health binding deadline required")
+            deadline = utc(datetime.fromisoformat(spec["valid_until"]))
+            digest(spec["deployment_digest"])
+            bindings[scope] = (spec["deployment_digest"], deadline)
+        return bindings
+
+    def _read_workload_health(self, key, now):
+        bindings = self.telemetry[key]
+        active = {scope: revision for scope, (revision, cutoff) in bindings.items() if now < cutoff}
+        windows = {}
+        if active and self.connect_telemetry is not None:
+            repository = PostgresWorkloadTelemetry(self.connect_telemetry, tenant_id=key[0])
+            try:
+                windows = repository.recent_health_many(active, now=now)
+            except (PostgresError, OSError, ContractError):
+                pass
+        report = []
+        for scope, (revision, cutoff) in bindings.items():
+            row = {"environment_id": scope.environment_id, "resource_id": scope.resource_id,
+                   "deployment_digest": revision, "valid_until": cutoff.isoformat(),
+                   "status": "unavailable", "window_seconds": 300, "truncated": False, "events": []}
+            if now >= cutoff:
+                row["status"] = "expired"
+            elif scope in windows:
+                recent = windows[scope]
+                events = recent["events"]
+                row.update(window_seconds=recent["window_seconds"], truncated=recent["truncated"], events=events,
+                           status=("observed" if events else "empty"))
+            report.append(row)
+        return {"authorizes_execution": False, "workloads": report}
 
     @classmethod
     def from_file(cls, path, **kwargs):
@@ -287,4 +338,6 @@ class OperationalReadModels:
             out["onprem_tco"] = read_onprem_cost(entry["onprem_tco"], key, now, self._load)
         if entry is not None and entry.get("cost_comparison") is not None:
             out["cost_comparison"] = read_cost_comparison(entry["cost_comparison"], key, now, self._load)
+        if key in self.telemetry:
+            out["workload_health"] = self._read_workload_health(key, now)
         return out
