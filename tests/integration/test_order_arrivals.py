@@ -26,6 +26,7 @@ from test_order_http_handoff import migrate
 from sova.qualification.bounded_orders import BoundedOrderClient, CompletionBudget
 from sova.qualification.order_load import OrderArrivalProfile, run_order_arrivals
 from sova.qualification.requests import RequestJournal, reconcile
+from sova.domain.handoff_authority import HandoffState
 
 
 pytestmark = [pytest.mark.postgres, pytest.mark.postgres_tls]
@@ -133,7 +134,8 @@ def test_fixed_rate_tls_orders_cover_fenced_writer_and_target(
 
     def cutover():
         assert source_ok.wait(5), "No confirmed order before cutover"
-        migrate(postgres_database, h, http_business, route, before=while_fenced)
+        return migrate(postgres_database, h, http_business, route, before=while_fenced,
+                       check_completed=False)
 
     async def submit(origin):
         async with httpx.AsyncClient(verify=ssl.create_default_context(cafile=str(tmp_path / "ca.pem")),
@@ -149,7 +151,7 @@ def test_fixed_rate_tls_orders_cover_fenced_writer_and_target(
             with ThreadPoolExecutor(max_workers=1) as pool:
                 cutover_result = pool.submit(cutover)
                 run = asyncio.run(submit(origin))
-                cutover_result.result(timeout=15)
+                cutover_state, transition_times = cutover_result.result(timeout=15)
         snapshot = journal.snapshot()
         observed = observe(http_business, route.get(), journal)
         integrity = reconcile(snapshot, observed)
@@ -157,8 +159,15 @@ def test_fixed_rate_tls_orders_cover_fenced_writer_and_target(
         for event in events:
             event["route_at_completion"] = "source" if event["route_at_completion"] == http_business["names"]["src"] else "target"
         run["attempts"] = events
+        run["handoff_state"] = str(cutover_state.state)
+        run["handoff_reason"] = cutover_state.reason
+        run["handoff_observed_at"] = {step: stamp.isoformat() for step, stamp in transition_times.items()
+                                      if isinstance(stamp, datetime)}
+        run["failed_obligations"] = [name for name, _ in transition_times.get("failed", ())]
         case = "cutover-baseline" if lookup_retry_after_seconds is None else "cutover-lookup-backpressure"
         record(run, document, snapshot, observed, integrity, case)
+        assert cutover_state.state == HandoffState.HANDOFF_COMPLETE, transition_times
+        assert route.get() == http_business["names"]["tgt"]
         assert run["planned"] == len(snapshot["requests"]) == 100
         assert run["confirmed"] == integrity["counts"]["confirmed_requests"]
         assert len(observed["orders"]) == run["confirmed"] + integrity["counts"]["unresolved_commits"]

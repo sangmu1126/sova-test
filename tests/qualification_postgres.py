@@ -167,7 +167,7 @@ def main():
     parser.add_argument("--security-source", type=Path, required=True)
     parser.add_argument("--pool-source", type=Path, help="Private pinned psycopg_pool source for pool suite only")
     parser.add_argument("--artifacts", type=Path, required=True, help="New private output directory")
-    parser.add_argument("--suite", choices=("requests", "protection", "service", "runtime", "worker", "startup", "pods", "pod-http", "authority", "bootstrap", "clocks", "backpressure", "restore", "timing", "profile", "pool", "pool-lifecycle", "settlement", "physical-recovery", "control-restore", "journey", "history"), default="requests",
+    parser.add_argument("--suite", choices=("requests", "arrivals", "protection", "service", "runtime", "worker", "startup", "pods", "pod-http", "authority", "bootstrap", "clocks", "backpressure", "restore", "timing", "profile", "pool", "pool-lifecycle", "settlement", "physical-recovery", "control-restore", "journey", "history"), default="requests",
                         help="MQ-02, service, runtime API, or worker process/fault qualification checks")
     parser.add_argument("--aws-recovery-artifacts", type=Path,
                         help="Opt in to one disposable personal AWS host failure using a new private directory")
@@ -221,7 +221,7 @@ def main():
         parser.error("The pinned security source's src directory is required")
     root = Path(__file__).resolve().parents[1]
     args.artifacts.mkdir(parents=True, mode=0o700, exist_ok=False)
-    run = {"requests": "mq02-", "protection": "protection-parity-", "service": "mq03-", "runtime": "mq03-runtime-",
+    run = {"requests": "mq02-", "arrivals": "order-arrivals-", "protection": "protection-parity-", "service": "mq03-", "runtime": "mq03-runtime-",
            "worker": "mq04-worker-", "startup": "worker-startup-", "pods": "worker-pods-", "pod-http": "worker-http-", "authority": "authority-read-", "bootstrap": "database-bootstrap-", "clocks": "clock-observation-", "backpressure": "lookup-backpressure-", "restore": "restore-snapshot-", "timing": "cutover-timing-", "profile": "worker-profile-", "pool": "control-pool-", "pool-lifecycle": "pool-lifecycle-", "settlement": "effect-settlement-", "physical-recovery": "physical-recovery-", "control-restore": "control-restore-", "journey": "workspace-journey-", "history": "change-history-"}[args.suite] + uuid4().hex
     container, network = "sova-" + run, "sova-network-" + run
     report = {"run_id": run, "image_id": args.image, "shared_environment_used": False,
@@ -251,8 +251,8 @@ def main():
                         root / "examples/qualification/orders-http-postgres-v1.json"]
     tests = ["tests/unit/test_request_qualification.py", "tests/unit/test_order_canary_runtime.py",
              "tests/integration/test_order_http_handoff.py"]
-    if args.suite == "requests":
-        tests.append("tests/integration/test_order_arrivals.py")
+    if args.suite == "arrivals":
+        tests = ["tests/integration/test_order_arrivals.py"]
         measured_sources.append(root / tests[-1])
     if args.suite == "protection":
         tests = ["tests/integration/test_live_postgres_protection_parity.py",
