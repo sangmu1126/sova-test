@@ -254,7 +254,7 @@ class PostgresHandoffAuthority:
             witnessed = record_from_document(witnessed)
             stored = self._stored(conn, application_id, unit_digest, lock=True)
             recovered = recover_incarnation(stored, witnessed, revision)
-            ownership.expire_restored_lease_locked(conn, application_id)
+            ownership.expire_lease_locked(conn, application_id)
             values = (recovered.plan_digest, recovered.compiled_digest, recovered.revision,
                       str(recovered.state), Jsonb(recovered.document))
             if stored is None:

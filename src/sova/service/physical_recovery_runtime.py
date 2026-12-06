@@ -41,6 +41,7 @@ from sova.service.quiescence import pod_owner
 
 
 log = logging.getLogger("sova.physical_recovery")
+RETRY_WITH_NEW_POD = 75
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,10 +190,11 @@ def _consume_identity(session, queue, sdk):
 
 
 class RecoveryProcess:
-    def __init__(self, poller, *, owner_id=None, stop_after_completion=False):
+    def __init__(self, poller, *, owner_id=None, stop_after_completion=False, retiring=lambda: False):
         self.poller = poller
         self.owner_id = owner_id or f"physical-recovery-{secrets.token_hex(12)}"
         self.stop_after_completion = stop_after_completion
+        self.retiring = retiring
         self.progressed = time.monotonic()
         self.stopping = threading.Event()
         self.ready = False
@@ -205,13 +207,17 @@ class RecoveryProcess:
             except Exception as error:  # leave the queue's receipt outstanding on any uncertain result
                 self.ready = False
                 log.warning("recovery poll paused (%s)", type(error).__name__)
-                self.stopping.wait(2)
+                if not self.retiring():
+                    self.stopping.wait(2)
             else:
                 self.ready = True
                 if outcome is not None:
                     log.info("recovery outcome %s", outcome.status)
                     if self.stop_after_completion and outcome.acknowledge and outcome.status == "recovery_effects_confirmed":
-                        return
+                        return 0
+            if self.retiring():
+                return RETRY_WITH_NEW_POD
+        return 0
 
 
 def run_physical_recovery(env=os.environ, *, health_port=8081):
@@ -307,7 +313,7 @@ def run_physical_recovery(env=os.environ, *, health_port=8081):
             public_key=deployment.settlement_public_key) if deployment.settlement_issuer is not None else None)
         worker = PhysicalRecoveryWorker(repo, registration_for=lambda t, a: registered if (t, a) == (tenant, app) else None,
             evidence_issuer=deployment.evidence_issuer, authenticate_approval=approved, governance_guard=governance,
-            quiescence=settlement)
+            quiescence=settlement, retire_on_uncertainty=deployment.guarded)
         event = worker.operations.get_event(app, deployment.operation_id)
         reference = OperationEventReference.from_event(event)
         if (reference.plan_id, reference.plan_digest, reference.approval_id) != (
@@ -315,15 +321,15 @@ def run_physical_recovery(env=os.environ, *, health_port=8081):
         ):
             raise ContractError("Outbox operation differs from the registered recovery")
         poller = SQSPhaseWorker(transport, PhysicalRecoveryDelivery(worker, reference=reference), defer_seconds=5)
-        process = RecoveryProcess(poller, owner_id=owner, stop_after_completion=deployment.guarded)
+        process = RecoveryProcess(poller, owner_id=owner, stop_after_completion=deployment.guarded,
+                                  retiring=lambda: worker.retirement_requested)
         signal.signal(signal.SIGTERM, lambda *_: process.stopping.set())
         signal.signal(signal.SIGINT, lambda *_: process.stopping.set())
         health = _health_server(process, 100, health_port, host="127.0.0.1")
         try:
-            process.run()
+            return process.run()
         finally:
             health.shutdown()
             health.server_close()
     finally:
         client.close()
-    return 0

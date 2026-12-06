@@ -6,13 +6,16 @@ from types import SimpleNamespace
 
 import pytest
 
+from sova.application.operation_delivery import DeliveryOutcome
 from sova.adapters.postgres_physical_recovery import PhysicalRecoveryBinding
 from sova.adapters.postgres_physical_recovery_route import PhysicalRecoveryRouteRegistration
 from sova.adapters.sqs_operations import SQSQueueRegistration
 from sova.domain.contracts import ContractError, ResourceScope, canonical_json
 from sova.domain.operations import OperationEventReference, OutboxEvent
 from sova.service.physical_recovery_delivery import PhysicalRecoveryDelivery
-from sova.service.physical_recovery_runtime import RecoveryDeployment, RecoveryProcess, _consume_identity, _paired_connections
+from sova.service.physical_recovery_runtime import (
+    RETRY_WITH_NEW_POD, RecoveryDeployment, RecoveryProcess, _consume_identity, _paired_connections,
+)
 
 
 ACCOUNT = "123456789012"
@@ -131,3 +134,19 @@ def test_poll_failure_resets_readiness_without_logging_provider_details(monkeypa
     assert len(owners) == 2 and len(set(owners)) == 1
     assert recovery.ready and "TimeoutError" in caplog.text
     assert "private provider detail" not in caplog.text
+
+
+@pytest.mark.parametrize("defer_failed", [False, True])
+def test_retiring_process_exits_for_replacement_even_when_sqs_visibility_update_fails(defer_failed):
+    retiring = False
+
+    def poll_once(**_):
+        nonlocal retiring
+        assert not retiring
+        retiring = True
+        if defer_failed:
+            raise TimeoutError("SQS visibility update lost its response")
+        return DeliveryOutcome(False, "retiring_for_effect_reconciliation", "op")
+
+    recovery = RecoveryProcess(SimpleNamespace(poll_once=poll_once), retiring=lambda: retiring)
+    assert recovery.run() == RETRY_WITH_NEW_POD

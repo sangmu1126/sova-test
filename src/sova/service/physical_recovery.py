@@ -21,6 +21,7 @@ from sova.domain.contracts import ContractError, EffectCommand, EffectStatus, Ex
 from sova.domain.execution import QuiescenceProof
 from sova.domain.plans import PlanPurpose
 from sova.ports.execution import ExecutionBusy, RecoveryRequired
+from sova.ports.operations import LeaseLost
 from sova.ports.plans import RecordNotFound
 from sova_security.contracts.authority import require_accept
 
@@ -37,7 +38,7 @@ class RegisteredPhysicalRecovery:
 
 class PhysicalRecoveryWorker:
     def __init__(self, lifecycle, *, registration_for, evidence_issuer, authenticate_approval, governance_guard,
-                 quiescence=None):
+                 quiescence=None, retire_on_uncertainty=False):
         if not all(callable(f) for f in (registration_for, authenticate_approval, governance_guard)):
             raise ContractError("Operator registration, approval authority and independent governance are required")
         self.lifecycle = lifecycle
@@ -49,7 +50,11 @@ class PhysicalRecoveryWorker:
         if quiescence is not None and not all(callable(getattr(quiescence, name, None))
                                               for name in ("prove", "authenticate")):
             raise ContractError("Registered recovery quiescence verifier required")
+        if type(retire_on_uncertainty) is not bool or (retire_on_uncertainty and quiescence is None):
+            raise ContractError("A retiring worker requires independent reconciliation")
         self.quiescence = quiescence
+        self.retire_on_uncertainty = retire_on_uncertainty
+        self.retirement_requested = False
 
     def _effects(self, lease, registered, plan):
         journal = PostgresEffectJournal(self.ownership, lease)
@@ -99,6 +104,8 @@ class PhysicalRecoveryWorker:
         return True
 
     def drive(self, application_id, operation_id, *, owner_id):
+        if self.retirement_requested:
+            raise ContractError("Retiring workers cannot accept another delivery")
         request = self.operations.get(application_id, operation_id).request
         plan = self.lifecycle.get_plan(application_id, request.plan_id)
         if plan.purpose != PlanPurpose.RECOVERY or plan.fingerprint != request.plan_digest:
@@ -163,16 +170,28 @@ class PhysicalRecoveryWorker:
             stored = StoredPlanExecutor(self.lifecycle, approved)
             receipts = {}
             for step in (PROMOTE, ROUTE):
-                receipt = stored.execute_step(application_id, plan.plan_id, request.approval_id, step,
-                    operation_id=operation_id, epoch=lease.epoch, evidence=evidence, adapter=adapter)
+                try:
+                    receipt = stored.execute_step(application_id, plan.plan_id, request.approval_id, step,
+                        operation_id=operation_id, epoch=lease.epoch, evidence=evidence, adapter=adapter)
+                except UncertainEffect:
+                    if self.retire_on_uncertainty:
+                        command = plan.command(step, operation_id=operation_id, epoch=lease.epoch)
+                        try:
+                            self.ownership.retire_after_uncertainty(lease, command)
+                        except RecoveryRequired:
+                            return {"operation_id": operation_id, "status": "waiting_for_effect_reconciliation"}
+                        except LeaseLost:
+                            pass  # The observer still requires the worker to terminate.
+                        self.retirement_requested = True
+                        return {"operation_id": operation_id, "status": "retiring_for_effect_reconciliation"}
+                    return {"operation_id": operation_id, "status": "waiting_for_effect_reconciliation"}
                 if receipt.status != EffectStatus.APPLIED:
                     raise ContractError("Physical recovery step is not confirmed")
                 receipts[step] = receipt.command.fingerprint
             return {"operation_id": operation_id, "status": "recovery_effects_confirmed", "receipts": receipts}
-        except UncertainEffect:
-            return {"operation_id": operation_id, "status": "waiting_for_effect_reconciliation"}
         finally:
-            try:
-                self.ownership.release(lease)
-            except RecoveryRequired:
-                pass  # An unresolved provider effect requires read-only reconciliation.
+            if not self.retirement_requested:
+                try:
+                    self.ownership.release(lease)
+                except RecoveryRequired:
+                    pass  # An unresolved provider effect requires read-only reconciliation.

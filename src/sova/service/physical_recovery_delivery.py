@@ -40,7 +40,7 @@ class PhysicalRecoveryDelivery:
             raise ContractError("Recovery worker returned another operation")
         if result.get("status") in {
             "waiting_for_terminal_fence", "waiting_for_recovery_evidence",
-            "waiting_for_worker", "waiting_for_effect_reconciliation",
+            "waiting_for_worker", "waiting_for_effect_reconciliation", "retiring_for_effect_reconciliation",
         }:
             retry_after = 30 if result["status"] == "waiting_for_worker" else None
             return DeliveryOutcome(False, result["status"], operation, retry_after_seconds=retry_after)

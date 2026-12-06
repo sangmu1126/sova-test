@@ -107,7 +107,7 @@ def recovery(postgres_database):
         return (RegisteredPhysicalRecovery(binding, lambda: live.fenced, lambda: live.state, promote, route,
                  lambda: not live.state.in_recovery) if (asked_tenant, asked_app) == (tenant, app) else None)
 
-    def worker():
+    def worker(*, retire_on_uncertainty=False):
         quiescence = KubernetesWorkerQuiescence(
             pod_running=lambda name, uid: live.prior_worker_running if (name, uid) == ("recovery-first", prior_uid) else None,
             requests_settled=lambda **bound: live.remote_settled and bound["owner_id"] == live.prior_owner,
@@ -122,16 +122,16 @@ def recovery(postgres_database):
             quiescence = SimpleNamespace(prove=wrong_scope, authenticate=scoped_verifier.authenticate)
         return PhysicalRecoveryWorker(repo, registration_for=registration, evidence_issuer=signer.issuer_id,
                                       authenticate_approval=authorize, governance_guard=lambda *_: deadline,
-                                      quiescence=quiescence)
+                                      quiescence=quiescence, retire_on_uncertainty=retire_on_uncertainty)
 
     def drive(owner="one"):
         return worker().drive(app, "operation", owner_id=owner)
 
-    def deliver(*, forged=False, owner="delivery"):
+    def deliver(*, forged=False, owner="delivery", retire_on_uncertainty=False):
         event = operations.get_event(app, "operation")
         if forged:
             event = replace(event, event_id="forged-event")
-        return PhysicalRecoveryDelivery(worker()).handle(event, owner_id=owner)
+        return PhysicalRecoveryDelivery(worker(retire_on_uncertainty=retire_on_uncertainty)).handle(event, owner_id=owner)
 
     def effects():
         with repo.transaction() as conn:
@@ -146,7 +146,15 @@ def recovery(postgres_database):
             )
             assert changed.rowcount == 1
 
+    def retired():
+        with repo.transaction() as conn:
+            return conn.execute("""SELECT owner_id,valid_until<=clock_timestamp(),action
+                FROM sova_control.app_execution owner
+                JOIN sova_control.execution_events event USING(tenant_id,application_id,operation_id,epoch,owner_id)
+                WHERE owner.application_id=%s AND action='retired_for_reconciliation'""", (app,)).fetchall()
+
     live.expire_previous_lease = expire_previous_lease
+    live.retired = retired
     return live, route, add_evidence, drive, effects, deliver
 
 
@@ -218,6 +226,33 @@ def test_lost_promotion_reply_waits_for_quiescence_and_only_reads_the_prior_effe
     assert finished.acknowledge and set(finished.result["receipts"]) == {PROMOTE, ROUTE}
     assert deliver() == finished and live.calls == 1 and route.get() == "target"
     assert effects() == {PROMOTE: "confirmed_applied", ROUTE: "confirmed_applied"}
+
+def test_guarded_worker_retires_its_lease_but_requires_independent_proof_before_transfer(recovery):
+    live, route, add_evidence, _, effects, deliver = recovery
+    live.fenced = live.lose_promotion_response = True
+    add_evidence()
+    stopped = deliver(owner=live.prior_owner, retire_on_uncertainty=True)
+    assert not stopped.acknowledge and stopped.status == "retiring_for_effect_reconciliation"
+    assert live.retired() == [(live.prior_owner, True, "retired_for_reconciliation")]
+    assert effects() == {PROMOTE: "unknown"} and live.calls == 1 and route.get() == "source"
+
+    # An expired owner, even with settled remote requests, may still be alive.
+    live.remote_settled = True
+    waiting = deliver(retire_on_uncertainty=True)
+    assert not waiting.acknowledge and waiting.status == "waiting_for_effect_reconciliation"
+    assert route.get() == "source"
+
+    live.prior_worker_running = False
+    live.remote_settled = False
+    assert deliver(retire_on_uncertainty=True) == waiting
+    assert effects() == {PROMOTE: "unknown"}
+
+    live.remote_settled = True
+    finished = deliver(retire_on_uncertainty=True)
+    assert finished.acknowledge and set(finished.result["receipts"]) == {PROMOTE, ROUTE}
+    assert deliver(retire_on_uncertainty=True) == finished
+    assert live.calls == 1 and route.get() == "target"
+
 
 def test_durable_route_requires_serving_readback_and_refuses_out_of_band_change(postgres_database):
     dsn, role = postgres_database

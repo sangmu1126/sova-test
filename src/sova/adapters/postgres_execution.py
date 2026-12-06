@@ -47,8 +47,8 @@ class PostgresExecutionOwnership:
             )
         )
 
-    def expire_restored_lease_locked(self, conn, app):
-        """Expire the restored owner while retaining unresolved effect history."""
+    def expire_lease_locked(self, conn, app):
+        """Expire the locked ownership row while retaining unresolved effect history."""
         conn.execute(
             """UPDATE sova_control.app_execution SET valid_until=LEAST(valid_until,clock_timestamp())
             WHERE tenant_id=%s AND application_id=%s AND token IS NOT NULL""",
@@ -243,6 +243,26 @@ class PostgresExecutionOwnership:
             )
             self._event(conn, updated, "renewed")
             return updated
+
+    def retire_after_uncertainty(self, lease, command):
+        """Expire only this process's authority and retain its dispatch for the observer."""
+        if (lease.mode != ExecutionMode.MUTATE
+                or (command.scope.tenant_id, command.scope.application_id,
+                    command.operation_id, command.fencing_epoch) != (
+                        lease.tenant_id, lease.application_id, lease.operation_id, lease.epoch)):
+            raise ContractError("Only the current mutation owner may retire its issued effect")
+        with self.lifecycle.transaction() as conn:
+            self.require_current(conn, lease)
+            if self.pending(conn, lease.application_id) != (command.fingerprint,):
+                raise RecoveryRequired("Retirement requires exactly one unresolved issued effect")
+            issued = conn.execute("""SELECT 1 FROM sova_control.effects
+                WHERE tenant_id=%s AND application_id=%s AND operation_id=%s AND fingerprint=%s
+                  AND status IN ('in_flight','unknown')""",
+                (lease.tenant_id, lease.application_id, lease.operation_id, command.fingerprint)).fetchone()
+            if issued is None:
+                raise RecoveryRequired("Retirement cannot discard an unissued effect")
+            self.expire_lease_locked(conn, lease.application_id)
+            self._event(conn, lease, "retired_for_reconciliation")
 
     def release(self, lease):
         with self.lifecycle.transaction() as conn:
