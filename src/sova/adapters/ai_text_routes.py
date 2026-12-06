@@ -1,11 +1,11 @@
 """Bounded provider transports for the approved text-only AI gateway."""
 
+import asyncio
 from contextlib import closing
 from dataclasses import dataclass
 import hashlib
 import re
 import ssl
-import time
 from urllib.parse import urlsplit
 
 from sova.adapters.kubernetes.https import private_text
@@ -17,6 +17,7 @@ _FOUNDATION = re.compile(r"arn:aws:bedrock:([a-z]{2}(?:-[a-z]+)+-[0-9]+)::founda
 _PROFILE = re.compile(r"arn:aws:bedrock:([a-z]{2}(?:-[a-z]+)+-[0-9]+):[0-9]{12}:(?:application-)?inference-profile/[a-zA-Z0-9.:-]{1,128}")
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}")
 _BODY_LIMIT = 65536
+_LOCAL_RESPONSE_SECONDS = 15
 
 
 def _tokens(value, limit):
@@ -31,8 +32,10 @@ def _text(value):
 
 
 def _require_current(endpoint, clock):
-    if not endpoint.observed_at <= utc(clock()) < endpoint.valid_until:
+    current = utc(clock())
+    if not endpoint.observed_at <= current < endpoint.valid_until:
         raise ContractError("AI endpoint facts expired before provider dispatch")
+    return current
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +120,26 @@ class VLLMTextRoute:
                 or not _MODEL.fullmatch(self.model)):
             raise ContractError("Registered local model HTTPS authority and model required")
 
+    async def _request(self, payload, tls, token, seconds):
+        import httpx
+
+        async with asyncio.timeout(seconds):
+            async with httpx.AsyncClient(verify=tls, trust_env=False, follow_redirects=False,
+                                         timeout=httpx.Timeout(4, read=10)) as client:
+                async with client.stream("POST", self.origin + "/v1/chat/completions",
+                                         headers={"authorization": "Bearer " + token, "accept-encoding": "identity"},
+                                         json={"model": self.model, "stream": False, "n": 1,
+                                               "max_tokens": self.max_tokens,
+                                               "messages": [{"role": "user", "content": payload}]}) as response:
+                    if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
+                        raise ContractError("Registered local model request refused")
+                    raw = bytearray()
+                    async for chunk in response.aiter_raw(chunk_size=4096):
+                        raw.extend(chunk)
+                        if len(raw) > _BODY_LIMIT:
+                            raise ContractError("Local model output exceeds response budget")
+                    return raw
+
     def invoke(self, endpoint, payload, *, clock):
         import httpx
 
@@ -132,22 +155,9 @@ class VLLMTextRoute:
             token = private_text(self.token_file, limit=4096).strip()
             if not re.fullmatch(r"[!-~]{32,4096}", token):
                 raise ContractError("Scoped local model credential required")
-            with httpx.Client(verify=tls, trust_env=False, follow_redirects=False,
-                              timeout=httpx.Timeout(4, read=10)) as client:
-                _require_current(endpoint, clock)
-                deadline = time.monotonic() + 15
-                with client.stream("POST", self.origin + "/v1/chat/completions",
-                                   headers={"authorization": "Bearer " + token, "accept-encoding": "identity"},
-                                   json={"model": self.model, "stream": False, "n": 1,
-                                         "max_tokens": self.max_tokens,
-                                         "messages": [{"role": "user", "content": payload}]}) as response:
-                    if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
-                        raise ContractError("Registered local model request refused")
-                    raw = bytearray()
-                    for chunk in response.iter_raw(chunk_size=4096):
-                        raw.extend(chunk)
-                        if len(raw) > _BODY_LIMIT or time.monotonic() >= deadline:
-                            raise ContractError("Local model output exceeds response budget")
+            current = _require_current(endpoint, clock)
+            budget = min(_LOCAL_RESPONSE_SECONDS, (endpoint.valid_until - current).total_seconds())
+            raw = asyncio.run(self._request(payload, tls, token, budget))
             output = json_document(raw.decode(), _BODY_LIMIT)
             if output["model"] != self.model or type(output["choices"]) is not list or len(output["choices"]) != 1:
                 raise ContractError("Local response does not match the approved model")

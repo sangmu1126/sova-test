@@ -74,4 +74,6 @@ PostgreSQL은 같은 앱의 요청 ID를 한 번만 예약한다. 재전송, 리
 
 첫 실제 실행에서는 모의 시험과 동일 tenant를 사용해 일일 호출 제한에 걸렸다. 실제 모델 시험을 별도 tenant로 등록해 재현했으며 제한 정책은 유지했다. `--local-model-config`로 사설 모델 설정을 전달한다. 고객의 로그·검색·장기 데이터 경계, 모델 품질 및 장시간 처리량은 별도 인수다. 원문은 `local-dev-records/sova-llama-cpp-20261207/trial-b`에 있다. [llama.cpp 서버](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) · [GGUF 변환본](https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/tree/09816acd5d99df7be770d85ea30822623dab342c)
 
+후속 시험에서 로컬 모델 HTTPS 요청 전체 시간을 최대 15초로 제한했다. 엔드포인트 증거의 남은 시간이 더 짧으면 그 시각에 중단한다. 실제 TLS 서버가 헤더를 보낸 뒤 본문을 지연시켰을 때 호출은 실패하고 PostgreSQL 예약이 남아 재전송을 막았다. 실제 로컬 모델을 포함한 22개 시험이 통과했다. 원문은 `local-dev-records/sova-llama-cpp-20261207/trial-c`에 있다.
+
 추가 호출은 별도 승인을 받은 뒤에만 실행한다. [옵트인 실환경 시험](../../tests/integration/test_bedrock_text_personal_live.py)은 정확한 개인 계정, 전용 PostgreSQL, 비공개 시도 파일, 보존된 목적지 리전 목록을 요구한다. 시도 파일은 최초 전송 직전에 생성하며 같은 파일을 쓰는 실행은 다시 전송하지 않는다.

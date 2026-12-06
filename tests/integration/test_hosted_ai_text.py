@@ -9,7 +9,8 @@ import os
 from pathlib import Path
 import ssl
 import subprocess
-from threading import Thread
+from threading import Event, Thread
+import time
 from urllib.parse import urlsplit
 
 from fastapi.testclient import TestClient
@@ -56,15 +57,22 @@ def completion_endpoint(tmp_path):
     ], check=True, capture_output=True, timeout=10)
     cert.chmod(0o600)
     calls, status = [], [200]
+    release = Event()
 
     class Listener(BaseHTTPRequestHandler):
         def do_POST(self):
             forwarded = json.loads(self.rfile.read(int(self.headers["content-length"])))
             calls.append((self.path, self.headers["authorization"], forwarded))
-            self.send_response(status[0])
+            stalled = status[0] == "stalled-body"
+            self.send_response(200 if stalled else status[0])
             if status[0] == 302:
                 self.send_header("location", "/unapproved")
             self.end_headers()
+            if stalled:
+                self.wfile.write(b'{"model":')
+                self.wfile.flush()
+                release.wait(5)
+                return
             self.wfile.write(json.dumps({
                 "model": "pinned-summary",
                 "choices": [{"message": {"role": "assistant", "content": "합성 상담 요약"},
@@ -84,6 +92,7 @@ def completion_endpoint(tmp_path):
         try:
             yield f"https://localhost:{server.server_port}", cert, calls, status
         finally:
+            release.set()
             server.shutdown()
             thread.join(5)
 
@@ -266,3 +275,41 @@ def test_shared_application_reservation_does_not_replay_across_processes(postgre
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         assert list(pool.map(lambda _: reserve_once(), range(3))).count(True) == 1
+
+
+def test_model_deadline_covers_response_body_and_keeps_one_reservation(
+        postgres_database, tmp_path, now, completion_endpoint, monkeypatch):
+    from sova.adapters import ai_text_routes
+
+    monkeypatch.setattr(ai_text_routes, "_LOCAL_RESPONSE_SECONDS", 1.0)
+    origin, cert, calls, status = completion_endpoint
+    status[0] = "stalled-body"
+    dsn, role = postgres_database
+
+    def connect():
+        return psycopg.connect(dsn, user=role)
+
+    scope = ResourceScope("tenant-deadline", APP, ENV, ROUTE)
+    url = f"/v1/tenants/{scope.tenant_id}/applications/{APP}/environments/{ENV}/ai/{ROUTE}"
+    token = tmp_path / "token"
+    token.write_text("c" * 32)
+    token.chmod(0o600)
+    path = tmp_path / "route.json"
+    document = route_document({"origin": origin, "model": "pinned-summary", "ca_file": str(cert),
+        "ca_sha256": hashlib.sha256(cert.read_bytes()).hexdigest(), "token_file": str(token), "max_tokens": 32},
+        now, deployment_sha256="b" * 64, evidence_sha256="a" * 64, tenant=scope.tenant_id)
+    path.write_text(json.dumps(document))
+    path.chmod(0o600)
+    actor = Principal("caller", scope.tenant_id, frozenset({Role.AI_INVOKER}))
+    hosted = HostedTextAI(str(path), reserve=PostgresAIDispatch(connect).reserve, clock=lambda: now)
+    app = create_app(ControlPlane(connect, settings=None, clock=lambda: now), lambda _: actor, ai_text=hosted)
+    headers = {"authorization": "local-synthetic-test"}
+    with TestClient(app) as api:
+        route = api.get(url, headers=headers).json()
+        body = {"request_id": "stalled-body", "text": "Synthetic fruit summary",
+                **{field: route[field] for field in ("deployment_revision", "policy_digest")}}
+        started = time.monotonic()
+        assert api.post(url, headers=headers, json=body).status_code == 422
+        assert time.monotonic() - started < 4
+        assert api.post(url, headers=headers, json=body).status_code == 409
+        assert len(calls) == 1
