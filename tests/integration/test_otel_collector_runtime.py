@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 import ipaddress
 import json
 import os
+from pathlib import Path
 import re
 import secrets
 import socket
@@ -61,7 +62,7 @@ def certificates(root):
     )
     root.mkdir(mode=0o700)
     (root / "ca.pem").write_bytes(ca.public_bytes(serialization.Encoding.PEM))
-    for name in ("collector", "backend", "producer"):
+    for name in ("collector", "backend", "producer", "metrics-collector", "observer"):
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         cert = (
             x509.CertificateBuilder()
@@ -94,6 +95,8 @@ def certificates(root):
                         x509.DNSName("localhost"),
                         x509.DNSName("host.docker.internal"),
                         x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+                        *([x509.DNSName("collector.sova.internal")] if name == "metrics-collector" else []),
+                        *([x509.DNSName("observer.sova.internal")] if name == "observer" else []),
                     ]
                 ),
                 critical=False,
@@ -333,13 +336,33 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
     session.trust_env = False
     owned_processes = ExitStack()
     try:
+        metrics_query = restart_metrics = None
+        metrics_image = os.environ.get("SOVA_TEST_PROMETHEUS_IMAGE")
+        if operational_signals and metrics_image:
+            from otel_metrics_backend import prometheus_runtime
+
+            metric_endpoint, metrics_query, restart_metrics = owned_processes.enter_context(
+                prometheus_runtime(docker, session, tmp_path, metrics_image))
+            for dest, source_file in (("metrics-ca.pem", "ca.pem"), ("metrics-client.pem", "metrics-collector.pem"),
+                                      ("metrics-client.key", "metrics-collector.key")):
+                path = tmp_path / "tls" / dest
+                path.write_bytes((tmp_path / "tls" / source_file).read_bytes())
+                path.chmod(0o600)
+            path = tokens / "metrics-backend.token"
+            path.write_text(secrets.token_hex(32))
+            path.chmod(0o600)
+            config = collector_configuration((source, target), backend_endpoint=f"https://host.docker.internal:{server.server_port}",
+                                             metrics_backend_endpoint=metric_endpoint, now=now)
+            for pipe, value in config["service"]["pipelines"].items():
+                if pipe.startswith("metrics/"):
+                    value["exporters"].append("otlp_http/backend")
         if writer_dsn:
             origin = owned_processes.enter_context(live_ingress(tmp_path, (source, target), values["backend"], writer_dsn, session))
             config["exporters"]["otlp_http/qualified-ingress"] = config["exporters"]["otlp_http/backend"] | {"endpoint": origin}
             for pipe, value in config["service"]["pipelines"].items():
                 if pipe.startswith(("traces/", "logs/")):
                     value["exporters"].append("otlp_http/qualified-ingress")
-            configpath.write_text(json.dumps(config))
+        configpath.write_text(json.dumps(config))
         validation = docker(
             "run",
             "--rm",
@@ -497,6 +520,25 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
                     assert not point.exemplars
                     dimensions = {a.key for a in point.attributes}
                     assert {"http.route", "http.response.status_code", "collector.instance.id"} <= dimensions
+            if metrics_query:
+                deadline = time.monotonic() + 12
+                while True:
+                    rows = metrics_query()
+                    environments = {item["metric"]["sova_environment_id"] for item in rows if float(item["value"][1]) >= 1}
+                    if environments == {"source", "target"} or time.monotonic() >= deadline:
+                        break
+                    time.sleep(.2)
+                assert environments == {"source", "target"}, rows
+                at = time.time()
+                baseline = metrics_query(at=at)
+                restart_metrics()
+                restored = metrics_query(at=at)
+                assert sorted(restored, key=lambda item: json.dumps(item["metric"], sort_keys=True)) == sorted(
+                    baseline, key=lambda item: json.dumps(item["metric"], sort_keys=True))
+                if directory := os.environ.get("SOVA_TEST_QUALIFICATION_ARTIFACTS"):
+                    receipt = Path(directory) / "sampled-metric-restart.json"
+                    receipt.write_text(json.dumps({"image": metrics_image, "query_timestamp": at,
+                                                   "before_restart": baseline, "after_restart": restored}, indent=2))
         # The actual reference workload SDK exports through the same mTLS path.
         from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
             OTLPSpanExporter,

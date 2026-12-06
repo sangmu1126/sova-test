@@ -1,0 +1,9 @@
+tls_server_config:
+  cert_file: /tls/backend.pem
+  key_file: /tls/backend.key
+  min_version: TLS12
+  client_auth_type: RequireAndVerifyClientCert
+  client_ca_file: /tls/ca.pem
+  client_allowed_sans:
+    - collector.sova.internal
+    - observer.sova.internal

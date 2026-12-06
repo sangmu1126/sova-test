@@ -1,0 +1,16 @@
+global:
+  scrape_interval: 30s
+
+scrape_configs: []
+
+otlp:
+  promote_resource_attributes:
+    - sova.tenant.id
+    - sova.application.id
+    - sova.environment.id
+    - sova.resource.id
+    - sova.deployment.digest
+
+storage:
+  tsdb:
+    out_of_order_time_window: 1m

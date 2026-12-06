@@ -271,7 +271,11 @@ def main():
                                  root / "src/sova/adapters/otel_collector.py",
                                  root / "src/sova/service/telemetry_ingress.py",
                                  root / "src/sova/service/operational_reads.py",
-                                 root / "src/sova/adapters/sql/postgres_workload_telemetry_v1.sql"])
+                                 root / "tests/integration/otel_metrics_backend.py",
+                                 root / "deploy/observability/metrics/prometheus.yml",
+                                 root / "deploy/observability/metrics/web.yml",
+                                 root / "src/sova/adapters/sql/postgres_workload_telemetry_v1.sql",
+                                 root / "src/sova/adapters/sql/postgres_workload_telemetry_v2.sql"])
     if args.suite == "protection":
         tests = ["tests/integration/test_live_postgres_protection_parity.py",
                  "tests/security/integration/test_postgres_protection_parity.py",
@@ -620,6 +624,8 @@ def main():
             if args.suite in ("pods", "pod-http"):
                 env.update(SOVA_TEST_QUALIFICATION_RUN=run,
                            SOVA_TEST_QUALIFICATION_DOCKER_NETWORK=network,
+                if "SOVA_TEST_PROMETHEUS_IMAGE" in os.environ:
+                    env["SOVA_TEST_PROMETHEUS_IMAGE"] = os.environ["SOVA_TEST_PROMETHEUS_IMAGE"]
                            SOVA_TEST_QUALIFICATION_PG_CONTAINER=container,
                            SOVA_TEST_QUALIFICATION_SECURITY_SOURCE=str(args.security_source.resolve().parent))
                 if args.http_mode:

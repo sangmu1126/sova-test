@@ -88,3 +88,8 @@ projection은 인증된 Collector 전송만 수용한다. raw OTLP는 디스크�
 정확한 한 프로필로 실제 API 수집을 확인했지만 전체 사용량·청구·온프레미스 TCO·여러 환경의 비용 비교는 미완료다. 운영자 로컬 인증으로 시험했으며 호스팅된 quote provider의 기업 인가는 별도 연결 대상이다.
 
 AWS는 [Price List](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/price-changes.html)를 정보성 가격 카탈로그로 설명한다. API를 호출하는 endpoint의 리전과 조회 제품의 리전은 구분한다. 이 결과를 실제 청구액이나 지출 상한으로 표시하지 않는다.
+## 실제 표본 지표의 별도 저장과 재시작 검증
+
+출발지·목적지의 `GET /health` 200 표본을 실제 OpenTelemetry Collector가 별도 Prometheus 저장소로 보냈다. 저장소를 재시작한 뒤 재시작 전의 동일 시각으로 조회하여 환경별 시계열과 값이 유지되는 것을 확인했다. 인증서가 없거나 허용 SAN이 없는 주체는 TLS에서 거부됐다. 이 구성에서는 운영자가 지정한 단일 테넌트 경계로 인증서를 제한한다. 로그·trace 기반 이벤트는 별도 PostgreSQL에 보존한다.
+
+12월 7일 통합 시험은 29개가 통과했고 전용 PostgreSQL·네트워크를 정리했다. 동시에 실행된 스위트에서 시계 표본 두 개가 DB 연결 시간 초과로 누락되어 해당 실행의 시계 검증은 실패했다. 기존 공식 arm64 이미지에서 Trivy가 HIGH 2개, MEDIUM 4개, UNKNOWN 2개 항목을 보고했다. 고정 소스와 갱신된 모듈로 다시 빌드한 시험 이미지는 같은 데이터베이스에서 발견 항목 0개였다. 이는 해당 스캔의 결과다. 시험 원문은 `local-dev-records/sova-otel-storage-20261207-prom-minimal`, 빌드·스캔은 `local-dev-records/sova-prometheus-20261207`에 보존했다. [실행 구성 및 범위](../../deploy/observability/metrics/README.md)
