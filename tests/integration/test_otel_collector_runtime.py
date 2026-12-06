@@ -4,15 +4,18 @@ Only synthetic telemetry, ephemeral certificates and loopback listeners. No clou
 credentials, production apps or external telemetry backends are used.
 """
 
-from dataclasses import replace
+from contextlib import contextmanager, ExitStack
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 import ipaddress
 import json
 import os
 import re
 import secrets
+import socket
 import ssl
 import subprocess
+import sys
 from threading import Thread, Lock
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -111,6 +114,65 @@ def certificates(root):
         path.chmod(0o600)
 
 
+@contextmanager
+def live_ingress(tmp_path, producers, token, dsn, session):
+    import requests
+
+    def private(name, text):
+        path = tmp_path / name
+        path.write_text(text)
+        path.chmod(0o600)
+        return str(path)
+
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        port = reserved.getsockname()[1]
+    tls = tmp_path / "tls"
+    serialized = [asdict(p) | {"valid_until": p.valid_until.isoformat()} for p in producers]
+    config = os.environ | {
+        "SOVA_TELEMETRY_PRODUCERS_FILE": private("registrations.json", json.dumps({"version": 1, "producers": serialized})),
+        "SOVA_TELEMETRY_COLLECTOR_TOKEN_FILE": private("receiver.token", token),
+        "SOVA_WORKLOAD_TELEMETRY_WRITE_DSN_FILE": private("receiver.dsn", dsn),
+        "SOVA_TELEMETRY_CERT_FILE": str(tls / "backend.pem"),
+        "SOVA_TELEMETRY_KEY_FILE": str(tls / "backend.key"),
+        "SOVA_TELEMETRY_CLIENT_CA_FILE": str(tls / "ca.pem"),
+    }
+    with (tmp_path / "ingress.log").open("w+") as log:
+        process = subprocess.Popen([sys.executable, "-m", "sova.service.main", "serve-telemetry", "--port", str(port)],
+                                   env=config, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        client = {"verify": str(tls / "ca.pem"), "cert": (str(tls / "collector.pem"), str(tls / "collector.key")),
+                  "timeout": 2}
+        url = f"https://127.0.0.1:{port}/v1/traces"
+        try:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and process.poll() is None:
+                try:
+                    if session.post(url, **client).status_code == 403:
+                        break
+                except requests.ConnectionError:
+                    time.sleep(.1)
+            else:
+                log.seek(0)
+                pytest.fail(f"Own ingress did not start: {log.read()[-3000:]}")
+            headers = {"Authorization": "Bearer " + token, "Content-Type": "application/x-protobuf"}
+            with pytest.raises(requests.ConnectionError):
+                with requests.Session() as anonymous:
+                    anonymous.trust_env = False
+                    anonymous.post(url, data=b"bad protobuf", headers=headers, verify=client["verify"], timeout=2)
+            assert session.post(url, data=b"bad protobuf", headers=headers, **client).status_code == 400
+            assert session.post(url, data=b"gzip", headers=headers | {"Content-Encoding": "gzip"}, **client).status_code == 415
+            assert session.post(url, data=b"0" * 1048577, headers=headers, **client).status_code == 413
+            yield f"https://host.docker.internal:{port}"
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=2)
+
+
 @pytest.mark.parametrize("operational_signals", [False, True])
 def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operational_signals, monkeypatch, request):
     requests = pytest.importorskip("requests")
@@ -163,13 +225,14 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
     raw_safe = []
     errors = []
     lock = Lock()
-    writer = reader = None
+    reader = writer_dsn = None
     if operational_signals and os.environ.get("SOVA_TEST_OTLP_POSTGRES") == "1":
         import psycopg
+        from psycopg.conninfo import make_conninfo
         from sova.adapters.postgres_workload_telemetry import PostgresWorkloadTelemetry
 
         dsn, ingest_role, read_role = request.getfixturevalue("telemetry_database")
-        writer = PostgresWorkloadTelemetry(lambda: psycopg.connect(dsn, user=ingest_role), tenant_id=source.scope.tenant_id)
+        writer_dsn = make_conninfo(dsn, user=ingest_role)
         reader = PostgresWorkloadTelemetry(lambda: psycopg.connect(dsn, user=read_role), tenant_id=source.scope.tenant_id)
 
     class Sink(BaseHTTPRequestHandler):
@@ -202,8 +265,6 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
                 if signal == "traces":
                     rows = project_otlp(payload, (source, target), authenticate_collector=lambda: None,
                                         now=datetime.now(UTC))
-                    if writer and rows:
-                        writer.record(rows)
                     with lock:
                         observations.extend(rows)
                         raw_safe.append(True)
@@ -212,8 +273,6 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
                     message.ParseFromString(payload)
                     events = project_otlp_health_events(payload, (source, target), authenticate_collector=lambda: None,
                                                        now=datetime.now(UTC)) if signal == "logs" else ()
-                    if writer and events:
-                        writer.record(events)
                     with lock:
                         operational[signal].append(message)
                         projected_events.extend(events)
@@ -272,7 +331,15 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
 
     session = requests.Session()
     session.trust_env = False
+    owned_processes = ExitStack()
     try:
+        if writer_dsn:
+            origin = owned_processes.enter_context(live_ingress(tmp_path, (source, target), values["backend"], writer_dsn, session))
+            config["exporters"]["otlp_http/qualified-ingress"] = config["exporters"]["otlp_http/backend"] | {"endpoint": origin}
+            for pipe, value in config["service"]["pipelines"].items():
+                if pipe.startswith(("traces/", "logs/")):
+                    value["exporters"].append("otlp_http/qualified-ingress")
+            configpath.write_text(json.dumps(config))
         validation = docker(
             "run",
             "--rm",
@@ -530,8 +597,13 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
             ]
             assert {record.trace_id.hex() for record in workload_logs} <= {item.trace_id for item in observations}
             if reader:
-                history = reader.recent_health(source.scope, source.deployment_digest, now=datetime.now(UTC))
-                current = [item for item in history["events"] if item["trace_id"] != span.trace_id.hex()]
+                deadline = time.monotonic() + 8
+                while True:
+                    history = reader.recent_health(source.scope, source.deployment_digest, now=datetime.now(UTC))
+                    current = [item for item in history["events"] if item["trace_id"] != span.trace_id.hex()]
+                    if (len(current) == 3 and all(item["correlation"] == "matched" for item in current)) or time.monotonic() >= deadline:
+                        break
+                    time.sleep(.1)
                 assert [(item["event"], item["correlation"]) for item in current] == [
                     ("sova.workload.recovered", "matched"), ("sova.workload.degraded", "matched"),
                     ("sova.workload.ready", "matched"),
@@ -542,6 +614,7 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
         try:
             docker("rm", "-f", name, name + "-validate", check=False)
         finally:
+            owned_processes.close()
             server.shutdown()
             server.server_close()
             thread.join(timeout=3)

@@ -67,6 +67,10 @@ projection은 인증된 Collector 전송만 수용한다. raw OTLP는 디스크�
 
 운영 관측 등록의 `workload_health`에 환경 `environment_id`, 업무 자원 `resource_id`, `deployment_digest`, `valid_until`을 추가하면, 앱 감사 권한이 해당 배포의 최근 5분 상태를 조회한다. API에는 별도 읽기 전용 PostgreSQL 역할의 `SOVA_WORKLOAD_TELEMETRY_READ_DSN_FILE`을 제공한다. 연결은 단일 호스트·TLS 호스트명 검증·CA를 요구한다. 콘솔은 최근 이벤트가 없을 때, 등록이 만료됐을 때, 데이터베이스를 읽지 못할 때를 각각 표시한다. 실제 TLS PostgreSQL·Collector·인증된 API 시험 27개와 콘솔 101개 및 빌드가 통과했다.
 
+전용 `sova-service serve-telemetry`는 한 테넌트에 등록된 Collector로부터 `/v1/traces`와 `/v1/logs`의 제한된 protobuf만 받는다. 전용 클라이언트 CA의 mTLS와 Collector 토큰을 모두 요구한다. 등록은 `SOVA_TELEMETRY_PRODUCERS_FILE`, 토큰은 `SOVA_TELEMETRY_COLLECTOR_TOKEN_FILE`, TLS는 `SOVA_TELEMETRY_CERT_FILE`·`SOVA_TELEMETRY_KEY_FILE`·`SOVA_TELEMETRY_CLIENT_CA_FILE`에 등록한다. 별도 수집 역할의 DSN은 `SOVA_WORKLOAD_TELEMETRY_WRITE_DSN_FILE`을 사용한다. 역할 권한은 스키마 적용 후 `grant_workload_telemetry`로 각각 부여한다. 배포에서 수신기 연결은 Collector망으로 제한하고 별도 보존 작업을 운영한다.
+
+`collector_configuration`의 `metrics_backend_endpoint`에는 별도 HTTPS 목적지를 설정할 수 있다. `/secrets/metrics-backend.token`과 `/tls/metrics-ca.pem`, `/tls/metrics-client.pem`, `/tls/metrics-client.key`로 지표 저장소 인증을 분리한다. 운영 이벤트 DB에는 표본 지표를 입력하지 않는다. 실제 Collector가 독립 HTTPS 수신 프로세스에 보낸 이벤트 3개를 PostgreSQL에서 trace와 함께 읽었다. 무인증서·토큰 누락·손상된 protobuf·압축·용량 초과 요청의 거부도 확인했다. 통합 시험 28개가 통과했으며 운영 경보 전달과 외부 지표 저장소의 장기 보존은 남아 있다.
+
 고정 upstream arm64 Collector에서 출발지와 목적지 각각의 mTLS·토큰·신원과 세 종류의 데이터 전송을 확인했다. 미등록 이벤트와 합성 민감 값을 제거했고, 지표에 trace exemplar가 실리지 않는 것을 확인했다. 단위 및 실제 Collector 시험 13개가 통과했다. 로그는 OTLP 시험 송신자, 추적은 상담 앱 SDK도 사용했다. 집계는 표본 추적에서 생성한다. 고객 로그 보존·장애 경보 배달·완전한 비용 귀속은 별도 인수 항목이다. `spanmetrics`를 포함한 [최소 배포용 빌드](../../deploy/observability/collector/README.md)에서도 동일 시험 13개가 통과했다. [OTel 로그 필드](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.164.0/pkg/ottl/contexts/ottllog/README.md) · [Span Metrics 설정](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.164.0/connector/spanmetricsconnector/README.md)
 
 비용은 같은 app·통화·기간·workload/SLO의 6개 운영비와 3개 이전비(migration/overlap/egress)를 각각 명시해야 한다. 이전비도 scope·입력·관측 시각·만료에 결합한다. authorized quote provider와 출처 인증 경계를 추가했다. 추정 절감액은 비용 한도나 이전 승인으로 쓰지 않는다.

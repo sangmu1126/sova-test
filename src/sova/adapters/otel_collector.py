@@ -82,7 +82,7 @@ def _scope_statements(producer):
     ]
 
 
-def _add_operational_signals(config, producer, receiver, trace_pipeline):
+def _add_operational_signals(config, producer, receiver, trace_pipeline, metrics_exporter):
     suffix = producer.producer_id
     reject, clean = "filter/operational-" + suffix, "transform/operational-" + suffix
     connector = "spanmetrics/" + suffix
@@ -111,10 +111,25 @@ def _add_operational_signals(config, producer, receiver, trace_pipeline):
     pipelines["logs/" + suffix] = {"receivers": [receiver], "processors": ["memory_limiter", reject, clean, "batch"],
                                    "exporters": ["otlp_http/backend"]}
     pipelines["metrics/" + suffix] = {"receivers": [connector], "processors": ["memory_limiter", "batch"],
-                                      "exporters": ["otlp_http/backend"]}
+                                      "exporters": [metrics_exporter]}
 
 
-def collector_configuration(producers, *, backend_endpoint, now):
+def _require_backend(endpoint):
+    if type(endpoint) is not str or not 1 <= len(endpoint) <= 512 or any(c.isspace() for c in endpoint):
+        raise ContractError("Registered HTTPS telemetry backend required")
+    try:
+        parsed = urlsplit(endpoint)
+        port = parsed.port
+    except ValueError:
+        raise ContractError("Registered HTTPS telemetry backend required") from None
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+            or parsed.password is not None or parsed.query or parsed.fragment or port == 0
+            or any(c in endpoint for c in "\\?#")):
+        raise ContractError("Registered HTTPS telemetry backend required")
+    return parsed
+
+
+def collector_configuration(producers, *, backend_endpoint, now, metrics_backend_endpoint=None):
     if (
         type(producers) is not tuple
         or not 1 <= len(producers) <= 16
@@ -130,16 +145,13 @@ def collector_configuration(producers, *, backend_endpoint, now):
         )
     if any(utc(now) >= p.valid_until for p in producers):
         raise ContractError("Expired telemetry producer registration")
-    parsed = urlsplit(backend_endpoint)
-    if (
-        parsed.scheme != "https"
-        or not parsed.hostname
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.query
-        or parsed.fragment
+    backend = _require_backend(backend_endpoint)
+    metrics = _require_backend(metrics_backend_endpoint) if metrics_backend_endpoint is not None else None
+    if metrics is not None and (
+        (metrics.hostname, metrics.port or 443) == (backend.hostname, backend.port or 443)
+        or not any(p.operational_signals for p in producers)
     ):
-        raise ContractError("Registered HTTPS telemetry backend required")
+        raise ContractError("Metrics export requires an independent destination and enabled signals")
     config = {
         "extensions": {
             "bearertokenauth/backend": {"filename": "/secrets/backend.token"}
@@ -187,6 +199,17 @@ def collector_configuration(producers, *, backend_endpoint, now):
             "telemetry": {"logs": {"level": "warn"}},
         },
     }
+    metrics_exporter = "otlp_http/backend"
+    if metrics is not None:
+        metrics_exporter = "otlp_http/metrics"
+        config["extensions"]["bearertokenauth/metrics"] = {"filename": "/secrets/metrics-backend.token"}
+        config["service"]["extensions"].append("bearertokenauth/metrics")
+        config["exporters"][metrics_exporter] = config["exporters"]["otlp_http/backend"] | {
+            "endpoint": metrics_backend_endpoint,
+            "auth": {"authenticator": "bearertokenauth/metrics"},
+            "tls": {"ca_file": "/tls/metrics-ca.pem", "cert_file": "/tls/metrics-client.pem",
+                    "key_file": "/tls/metrics-client.key"},
+        }
     for p in producers:
         suffix = p.producer_id
         auth = "bearertokenauth/" + suffix
@@ -246,5 +269,5 @@ def collector_configuration(producers, *, backend_endpoint, now):
         }
         config["service"]["pipelines"]["traces/" + suffix] = trace_pipeline
         if p.operational_signals:
-            _add_operational_signals(config, p, receiver, trace_pipeline)
+            _add_operational_signals(config, p, receiver, trace_pipeline, metrics_exporter)
     return config

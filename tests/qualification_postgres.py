@@ -268,6 +268,9 @@ def main():
         measured_sources.extend([*(root / test for test in tests), root / "tests/postgres_fixtures.py",
                                  root / "src/sova/adapters/otlp_projection.py",
                                  root / "src/sova/adapters/postgres_workload_telemetry.py",
+                                 root / "src/sova/adapters/otel_collector.py",
+                                 root / "src/sova/service/telemetry_ingress.py",
+                                 root / "src/sova/service/operational_reads.py",
                                  root / "src/sova/adapters/sql/postgres_workload_telemetry_v1.sql"])
     if args.suite == "protection":
         tests = ["tests/integration/test_live_postgres_protection_parity.py",

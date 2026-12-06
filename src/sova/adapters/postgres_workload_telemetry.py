@@ -55,6 +55,8 @@ class PostgresWorkloadTelemetry:
             rows[key] = row
         batch = Jsonb(list(rows.values()))
         with self._transaction() as conn:
+            conn.execute("SET LOCAL lock_timeout='750ms'")
+            conn.execute("SET LOCAL statement_timeout='2s'")
             conn.execute("""INSERT INTO sova_observability.workload_samples
                 (tenant_id, application_id, environment_id, resource_id, deployment_digest, trace_id, span_id,
                  signal, timestamp_ns, end_ns, event_code, status_code, route_template)

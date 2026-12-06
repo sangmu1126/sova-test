@@ -62,6 +62,19 @@ def test_expired_or_duplicate_producer_blocked(producer, now):
             )
 
 
+def test_distinct_metric_backend_gets_distinct_credentials(producer, now):
+    producer = replace(producer, operational_signals=True)
+    config = collector_configuration((producer,), backend_endpoint="https://backend:8443",
+                                     metrics_backend_endpoint="https://metrics:8443", now=now)
+    assert config["service"]["pipelines"]["metrics/source"]["exporters"] == ["otlp_http/metrics"]
+    assert "otlp_http/metrics" not in config["service"]["pipelines"]["traces/source"]["exporters"]
+    assert config["extensions"]["bearertokenauth/metrics"]["filename"] == "/secrets/metrics-backend.token"
+    assert config["exporters"]["otlp_http/metrics"]["tls"]["cert_file"] == "/tls/metrics-client.pem"
+    with pytest.raises(ContractError):
+        collector_configuration((producer,), backend_endpoint="https://BACKEND:8443",
+                                metrics_backend_endpoint="https://backend:8443/otlp", now=now)
+
+
 def frame(producer, now):
     module = pytest.importorskip(
         "opentelemetry.proto.collector.trace.v1.trace_service_pb2"

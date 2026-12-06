@@ -3,6 +3,7 @@
     sova-service migrate     apply the schema and the runtime role's grants (a Job,
                              run before each rollout, as the schema owner)
     sova-service serve-api   the HTTP API (a Deployment, any number of replicas)
+    sova-service serve-telemetry  private Collector ingress for sampled workload state
     sova-service run-worker  a handoff worker (a Deployment, any number of replicas)
     sova-service run-physical-recovery  a scoped SQS recovery consumer
     sova-service watch-physical-recovery  an independent settlement observer
@@ -63,28 +64,9 @@ def _telemetry_reader(env):
     name = "SOVA_WORKLOAD_TELEMETRY_READ_DSN_FILE"
     if not env.get(name):
         return None
-    from pathlib import Path
-    import psycopg
-    from psycopg.conninfo import conninfo_to_dict
+    from sova.service.telemetry_ingress import database_connection
 
-    from sova.domain.contracts import ContractError
-    from sova.service.config import _secret
-
-    try:
-        parameters = conninfo_to_dict(_secret(name, env))
-    except psycopg.Error:
-        raise ContractError("Invalid telemetry reader connection details") from None
-    if (parameters.get("sslmode") != "verify-full" or not parameters.get("host")
-            or "," in parameters["host"] or not parameters.get("user") or not parameters.get("dbname")
-            or not Path(parameters.get("sslrootcert", "")).is_absolute()):
-        raise ContractError("Telemetry reads require one registered, identity-verified PostgreSQL endpoint")
-
-    def connect():
-        conn = psycopg.connect(**(parameters | {"connect_timeout": 2}))
-        conn.read_only = True
-        return conn
-
-    return connect
+    return database_connection(env, name=name, read_only=True)
 
 
 def _settings(config):
@@ -273,6 +255,9 @@ def main(argv=None):
     api = commands.add_parser("serve-api", help="Serve the HTTP API")
     api.add_argument("--host", default="0.0.0.0", help="Listen address; use 127.0.0.1 for host-local tests")
     api.add_argument("--port", type=int, default=8080)
+    telemetry = commands.add_parser("serve-telemetry", help="Receive authenticated workload trace and event batches")
+    telemetry.add_argument("--host", default="127.0.0.1")
+    telemetry.add_argument("--port", type=int, default=8443)
     worker = commands.add_parser("run-worker", help="Run a handoff worker")
     worker.add_argument("--health-port", type=int, default=8081)
     worker.add_argument("--poll-seconds", type=float, default=5.0)
@@ -287,6 +272,10 @@ def main(argv=None):
             return migrate()
         if args.command == "serve-api":
             return serve_api(host=args.host, port=args.port)
+        if args.command == "serve-telemetry":
+            from sova.service.telemetry_ingress import serve_telemetry
+
+            return serve_telemetry(host=args.host, port=args.port, env=os.environ)
         if args.command == "run-physical-recovery":
             from sova.service.physical_recovery_runtime import run_physical_recovery
 
