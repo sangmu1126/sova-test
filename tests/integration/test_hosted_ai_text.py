@@ -5,14 +5,19 @@ from datetime import timedelta
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
+from pathlib import Path
 import ssl
 import subprocess
 from threading import Thread
+from urllib.parse import urlsplit
 
 from fastapi.testclient import TestClient
+import httpx
 import psycopg
 import pytest
 
+from sova.adapters.kubernetes.https import private_text
 from sova.adapters.postgres_ai_dispatch import PostgresAIDispatch
 from sova.domain.ai_residency import DataPhase
 from sova.domain.contracts import ResourceScope
@@ -24,6 +29,21 @@ from sova.service.control_plane import ControlPlane, Principal, Role
 pytestmark = pytest.mark.postgres
 TENANT, APP, ENV, ROUTE = "tenant-ai", "text-app", "private-vm", "summary"
 URL = f"/v1/tenants/{TENANT}/applications/{APP}/environments/{ENV}/ai/{ROUTE}"
+
+
+def route_document(transport, now, *, deployment_sha256, evidence_sha256):
+    rules = {str(phase): ["fixture-zone"] for phase in DataPhase}
+    return {"daily_dispatch_limit": 2, "routes": [{
+        "tenant_id": TENANT, "application_id": APP, "environment_id": ENV,
+        "endpoint_id": ROUTE, "provider": "vllm", "subjects": ["caller"], "purpose": "summary",
+        "policy": {"id": "summary-policy", "revision": 1, "rules": rules,
+                   "issued_at": (now - timedelta(minutes=1)).isoformat(),
+                   "valid_until": (now + timedelta(minutes=2)).isoformat(), "max_input_bytes": 1024},
+        "facts": {"rules": rules, "evidence_sha256": evidence_sha256, "deployment_sha256": deployment_sha256,
+                  "observed_at": (now - timedelta(minutes=1)).isoformat(),
+                  "valid_until": (now + timedelta(minutes=2)).isoformat()},
+        "transport": transport,
+    }]}
 
 
 @pytest.fixture
@@ -81,20 +101,11 @@ def test_authenticated_route_checks_residency_tls_and_at_most_once_dispatch(
     token.write_text("c" * 32)
     token.chmod(0o600)
     source = tmp_path / "approved-routes.json"
-    rules = {str(phase): ["customer-zone"] for phase in DataPhase}
-    doc = {"daily_dispatch_limit": 2, "routes": [{
-        "tenant_id": TENANT, "application_id": APP, "environment_id": ENV,
-        "endpoint_id": ROUTE, "provider": "vllm", "subjects": ["caller"], "purpose": "summary",
-        "policy": {"id": "summary-policy", "revision": 1, "rules": rules,
-                   "issued_at": (now - timedelta(minutes=1)).isoformat(),
-                   "valid_until": (now + timedelta(minutes=2)).isoformat(), "max_input_bytes": 1024},
-        "facts": {"rules": rules, "evidence_sha256": "a" * 64, "deployment_sha256": "b" * 64,
-                  "observed_at": (now - timedelta(minutes=1)).isoformat(),
-                  "valid_until": (now + timedelta(minutes=2)).isoformat()},
-        "transport": {"origin": origin, "model": "pinned-summary", "ca_file": str(cert),
-                      "ca_sha256": hashlib.sha256(cert.read_bytes()).hexdigest(),
-                      "token_file": str(token), "max_tokens": 32},
-    }]}
+    doc = route_document({"origin": origin, "model": "pinned-summary", "ca_file": str(cert),
+                          "ca_sha256": hashlib.sha256(cert.read_bytes()).hexdigest(),
+                          "token_file": str(token), "max_tokens": 32}, now,
+                         deployment_sha256="b" * 64, evidence_sha256="a" * 64)
+    rules = doc["routes"][0]["policy"]["rules"]
 
     def save():
         source.write_text(json.dumps(doc))
@@ -150,6 +161,81 @@ def test_authenticated_route_checks_residency_tls_and_at_most_once_dispatch(
         assert "합성 입력 자료" not in str(rows)
         conn.execute("SELECT set_config('sova.tenant_id', 'another-tenant', true)")
         assert conn.execute("SELECT count(*) FROM sova_control.ai_text_dispatches").fetchone()[0] == 0
+
+
+@pytest.mark.postgres_tls
+def test_local_vllm_dispatch_reaches_the_model_once(postgres_database, tmp_path, now):
+    location = os.environ.get("SOVA_TEST_LOCAL_VLLM_CONFIG")
+    if not location:
+        pytest.skip("An isolated, run-owned local vLLM serving configuration is required")
+    config = json.loads(private_text(location))
+    transport = config["transport"]
+    origin = transport["origin"]
+    endpoint = urlsplit(origin)
+    assert endpoint.scheme == "https" and endpoint.hostname in ("localhost", "127.0.0.1")
+    assert endpoint.path == "" and endpoint.port and not endpoint.username and not endpoint.fragment and not endpoint.query
+    dsn, role = postgres_database
+
+    def connect():
+        return psycopg.connect(dsn, user=role)
+
+    def generated_requests():
+        ca = private_text(transport["ca_file"])
+        assert hashlib.sha256(ca.encode()).hexdigest() == transport["ca_sha256"]
+        tls = ssl.create_default_context(cadata=ca)
+        with httpx.Client(verify=tls, trust_env=False, timeout=5) as probe:
+            response = probe.get(origin + "/metrics")
+            response.raise_for_status()
+        return sum(float(line.split()[-1]) for line in response.text.splitlines()
+                   if line.startswith("vllm:request_success_total{"))
+
+    def save(doc):
+        source.write_text(json.dumps(doc))
+        source.chmod(0o600)
+
+    source = tmp_path / "route.json"
+    good = route_document(transport, now, deployment_sha256=config["deployment_sha256"],
+                          evidence_sha256=config["evidence_sha256"])
+    save(good)
+    actor = Principal("caller", TENANT, frozenset({Role.AI_INVOKER}))
+    hosted = HostedTextAI(str(source), reserve=PostgresAIDispatch(connect).reserve, clock=lambda: now)
+    app = create_app(ControlPlane(connect, settings=None, clock=lambda: now), lambda _: actor, ai_text=hosted)
+    prompt = "Reply with one short sentence: an apple and a pear are fruits."
+    before = generated_requests()
+    with TestClient(app) as api:
+        headers = {"authorization": "local-synthetic-test"}
+        route = api.get(URL, headers=headers).json()
+        body = {"request_id": "local-inference", "text": prompt,
+                **{field: route[field] for field in ("deployment_revision", "policy_digest")}}
+        denied = json.loads(json.dumps(good))
+        denied["routes"][0]["facts"]["rules"]["storage"] = ["outside-fixture-zone"]
+        save(denied)
+        mismatch = api.get(URL, headers=headers).json()
+        denied_body = {**body, "deployment_revision": mismatch["deployment_revision"]}
+        assert api.post(URL, headers=headers, json=denied_body).status_code == 422
+        assert generated_requests() == before
+        save(good)
+        result = api.post(URL, headers=headers, json=body)
+        assert result.status_code == 200, result.text
+        assert len(result.json()["response"].strip()) > 0
+        assert prompt not in json.dumps(result.json()["receipt"])
+        assert api.post(URL, headers=headers, json=body).status_code == 409
+        assert generated_requests() == before + 1
+
+    with connect() as conn:
+        conn.execute("SELECT set_config('sova.tenant_id', %s, true)", (TENANT,))
+        rows = conn.execute("SELECT to_jsonb(d) FROM sova_control.ai_text_dispatches d").fetchall()
+        assert [row[0]["request_id"] for row in rows] == ["local-inference"]
+        assert prompt not in json.dumps(rows)
+    if directory := os.environ.get("SOVA_TEST_QUALIFICATION_ARTIFACTS"):
+        evidence = {"block_before_dispatch": True, "duplicate_http_status": 409, "provider_success_delta": 1,
+                    "reservation_count": len(rows), "prompt_in_reservation": False,
+                    "deployment_sha256": config["deployment_sha256"], "evidence_sha256": config["evidence_sha256"],
+                    "customer_residency_qualified": False}
+        dest = Path(directory) / "local-model-dispatch.json"
+        with os.fdopen(os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as file:
+            json.dump(evidence, file, indent=2)
+            file.write("\n")
 
 
 def test_shared_application_reservation_does_not_replay_across_processes(postgres_database):

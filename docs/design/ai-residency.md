@@ -64,4 +64,10 @@ PostgreSQL은 같은 앱의 요청 ID를 한 번만 예약한다. 재전송, 리
 
 로컬에서 실제 TLS와 PostgreSQL에 모델 프로토콜 시험 서버를 연결했다. 개인 AWS에서는 Bedrock 프로필이 `ACTIVE`이고 서울을 포함한 처리 후보 리전이 6개임을 확인했다. 승인된 합성 문장 한 건을 테스트 신원, 운영과 같은 Sova API, 실제 PostgreSQL 예약과 Bedrock `Converse`로 보냈다. 응답은 정상 완료됐고 같은 요청 ID는 HTTP 409로 거부돼 공급자 호출은 한 번이었다. 시험의 출력 한도는 64토큰이었으며 기존 모델의 실제 자격·지역 목록을 사용했다. 테스트 신원과 처리 외 데이터 단계의 위치 값은 시험 입력이었다. 고객 레지던시, 모델의 반복 품질, 실제 vLLM 추론 또는 AI 패치 배포를 별도로 검증한다.
 
+### 2026-12-07 개인 온프레미스 추론 검증
+
+공개 SmolLM2-135M-Instruct의 기준 리비전 `12fd25f77366fa6b3b4b768ec3050bf629380bac`과 가중치 SHA-256 `5af571cbf074e6d21a03528d2330792e532ca608f24ac70a143f6b369968ab8c`를 고정했다. 네트워크가 없는 ARM64 컨테이너의 Transformers CPU 엔진에서 합성 문장으로 실제 추론했고, 외부 IPv4 시험 주소에 대한 경로 부재를 확인했다. 결과는 토큰 수와 응답 지문만 보존했다. 이 검증은 해당 모델의 로컬 연산과 실행 환경에 대한 관측이다.
+
+`tests/qualification_postgres.py --suite ai`는 실제 TLS PostgreSQL의 호출 예약, 정책 차이 차단, 중복 거부를 실행한다. 격리한 vLLM을 실제 호출하려면 `--local-vllm-config`로 루프백 HTTPS와 CA·토큰의 비공개 파일 참조, 증거와 배포 지문을 전달한다. 실제 모델의 성공 카운터와 같은 요청의 두 번째 호출 거부를 함께 대조한다. 초기 vLLM 시도는 제한 시간 내 기동을 완료하지 못했다. Transformers 실측과 프로토콜 시험은 해당 vLLM 시도의 통과 근거로 합산하지 않는다. 원문은 `local-dev-records/sova-local-vllm-20261207`에 보존했다. [ARM64 vLLM 실행 환경](https://docs.vllm.ai/en/stable/getting_started/installation/cpu/) · [모델 카드](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/tree/12fd25f77366fa6b3b4b768ec3050bf629380bac)
+
 추가 호출은 별도 승인을 받은 뒤에만 실행한다. [옵트인 실환경 시험](../../tests/integration/test_bedrock_text_personal_live.py)은 정확한 개인 계정, 전용 PostgreSQL, 비공개 시도 파일, 보존된 목적지 리전 목록을 요구한다. 시도 파일은 최초 전송 직전에 생성하며 같은 파일을 쓰는 실행은 다시 전송하지 않는다.

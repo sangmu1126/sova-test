@@ -167,8 +167,10 @@ def main():
     parser.add_argument("--security-source", type=Path, required=True)
     parser.add_argument("--pool-source", type=Path, help="Private pinned psycopg_pool source for pool suite only")
     parser.add_argument("--artifacts", type=Path, required=True, help="New private output directory")
-    parser.add_argument("--suite", choices=("requests", "arrivals", "protection", "service", "runtime", "worker", "startup", "pods", "pod-http", "authority", "bootstrap", "clocks", "backpressure", "restore", "timing", "profile", "pool", "pool-lifecycle", "settlement", "physical-recovery", "control-restore", "journey", "history"), default="requests",
+    parser.add_argument("--suite", choices=("requests", "arrivals", "ai", "protection", "service", "runtime", "worker", "startup", "pods", "pod-http", "authority", "bootstrap", "clocks", "backpressure", "restore", "timing", "profile", "pool", "pool-lifecycle", "settlement", "physical-recovery", "control-restore", "journey", "history"), default="requests",
                         help="MQ-02, service, runtime API, or worker process/fault qualification checks")
+    parser.add_argument("--local-vllm-config", type=Path,
+                        help="Private route configuration for a run-owned loopback vLLM endpoint")
     parser.add_argument("--aws-recovery-artifacts", type=Path,
                         help="Opt in to one disposable personal AWS host failure using a new private directory")
     parser.add_argument("--aws-recovery-lose-promotion-reply", action="store_true",
@@ -183,6 +185,8 @@ def main():
     parser.add_argument("--browser-node", type=Path)
     parser.add_argument("--keycloak-image", help="Exact cached Keycloak image ID, required only for journey")
     args = parser.parse_args()
+    if args.local_vllm_config and (args.suite != "ai" or not args.local_vllm_config.is_file()):
+        parser.error("A local vLLM configuration file requires the AI suite")
     browser_options = (args.browser_tools, args.browser_executable, args.browser_node)
     if any(browser_options):
         if not all(browser_options) or args.suite not in ('settlement', 'journey', 'history'):
@@ -221,7 +225,7 @@ def main():
         parser.error("The pinned security source's src directory is required")
     root = Path(__file__).resolve().parents[1]
     args.artifacts.mkdir(parents=True, mode=0o700, exist_ok=False)
-    run = {"requests": "mq02-", "arrivals": "order-arrivals-", "protection": "protection-parity-", "service": "mq03-", "runtime": "mq03-runtime-",
+    run = {"requests": "mq02-", "arrivals": "order-arrivals-", "ai": "ai-dispatch-", "protection": "protection-parity-", "service": "mq03-", "runtime": "mq03-runtime-",
            "worker": "mq04-worker-", "startup": "worker-startup-", "pods": "worker-pods-", "pod-http": "worker-http-", "authority": "authority-read-", "bootstrap": "database-bootstrap-", "clocks": "clock-observation-", "backpressure": "lookup-backpressure-", "restore": "restore-snapshot-", "timing": "cutover-timing-", "profile": "worker-profile-", "pool": "control-pool-", "pool-lifecycle": "pool-lifecycle-", "settlement": "effect-settlement-", "physical-recovery": "physical-recovery-", "control-restore": "control-restore-", "journey": "workspace-journey-", "history": "change-history-"}[args.suite] + uuid4().hex
     container, network = "sova-" + run, "sova-network-" + run
     report = {"run_id": run, "image_id": args.image, "shared_environment_used": False,
@@ -254,6 +258,10 @@ def main():
     if args.suite == "arrivals":
         tests = ["tests/integration/test_order_arrivals.py"]
         measured_sources.append(root / tests[-1])
+    if args.suite == "ai":
+        tests = ["tests/integration/test_hosted_ai_text.py", "tests/security/unit/test_ai_residency.py"]
+        measured_sources.extend([*(root / test for test in tests), root / "src/sova/adapters/ai_text_routes.py",
+                                 root / "src/sova/adapters/postgres_ai_dispatch.py", root / "src/sova/service/ai_text.py"])
     if args.suite == "protection":
         tests = ["tests/integration/test_live_postgres_protection_parity.py",
                  "tests/security/integration/test_postgres_protection_parity.py",
@@ -592,6 +600,8 @@ def main():
                 env['SOVA_TEST_JOURNEY_KEYCLOAK_IMAGE'] = args.keycloak_image
             if args.suite == 'history':
                 env['SOVA_TEST_JOURNEY_IDENTITY_SETUP'] = 'realm-import'
+            if args.local_vllm_config:
+                env["SOVA_TEST_LOCAL_VLLM_CONFIG"] = str(args.local_vllm_config.resolve())
             if args.suite in ("pods", "pod-http"):
                 env.update(SOVA_TEST_QUALIFICATION_RUN=run,
                            SOVA_TEST_QUALIFICATION_DOCKER_NETWORK=network,
