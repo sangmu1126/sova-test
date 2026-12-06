@@ -1,9 +1,12 @@
 from dataclasses import replace
 from datetime import timedelta
+import hashlib
+import json
 from unittest.mock import Mock
 
 import pytest
 
+from sova.adapters.sandbox.harbor import review_harbor_candidate
 from sova.application.sandbox_admission import SandboxArtifactAdmission
 from sova.domain.contracts import ContractError
 from sova.domain.evidence import EvidenceRecord, RevisionSet, VerificationResult
@@ -69,6 +72,56 @@ def test_verified_output_only_becomes_eligible_for_human_review(prepared, now):
     result = assess(prepared, now)
     assert result["eligible_for_approval"] and not result["execution_authorized"]
     assert "deployed-image-digest-readback" in result["remaining"]
+
+
+def harbor_review_fixture(now):
+    return {
+        "schema_version": 1, "task_checksum": "4" * 64, "exception_info": None,
+        "reward_valid": True, "verifier_environment_mode": "separate",
+        "config": {"verifier": {"disable": False}}, "verifier_result": {"rewards": {"reward": 1.0}},
+        "started_at": (now - timedelta(seconds=10)).isoformat(),
+        "finished_at": (now - timedelta(seconds=1)).isoformat(),
+    }
+
+
+def review(request, trial, now, **changes):
+    raw = json.dumps(trial).encode()
+    patch = b"-label = 'old'\n+label = 'ready'\n"
+    options = {"task_checksum": "4" * 64, "result_bytes": raw,
+               "expected_result_digest": hashlib.sha256(raw).hexdigest(), "patch_bytes": patch,
+               "verified_patch_digest": hashlib.sha256(patch).hexdigest(), "candidate_image_digest": "f" * 64,
+               "registered_at": now - timedelta(seconds=15), "now": now}
+    return review_harbor_candidate(request, **(options | changes))
+
+
+def test_real_shape_harbor_receipt_creates_candidate_but_supplies_no_signed_evidence(prepared, now):
+    request, _, earlier = prepared
+    artifact = review(request, harbor_review_fixture(now), now)
+    assert artifact.request_digest == request.fingerprint
+    decision = assess((request, artifact, earlier), now)
+    assert decision["execution_authorized"] is False
+    assert decision["eligible_for_approval"] is False
+
+
+@pytest.mark.parametrize("overrides", [
+    {"reward_valid": False}, {"verifier_environment_mode": "same"}, {"exception_info": {"kind": "timeout"}},
+    {"task_checksum": "5" * 64}, {"verifier_result": {"rewards": {"reward": True}}},
+    {"verifier_result": {"rewards": {"reward": 0}}}, {"config": {"verifier": {"disable": True}}},
+])
+def test_harbor_failed_or_mismatched_trials_do_not_create_candidates(prepared, now, overrides):
+    trial = harbor_review_fixture(now) | overrides
+    with pytest.raises(ContractError, match="did not complete"):
+        review(prepared[0], trial, now)
+
+
+def test_harbor_requires_same_trial_and_independently_verified_candidate_bytes(prepared, now):
+    request = prepared[0]
+    trial = harbor_review_fixture(now)
+    for changes in ({"expected_result_digest": "5" * 64}, {"patch_bytes": b"different"}):
+        with pytest.raises(ContractError, match="matching provenance"):
+            review(request, trial, now, **changes)
+    with pytest.raises(ContractError, match="did not complete"):
+        review(request, trial, now, registered_at=now - timedelta(seconds=8))
 
 
 def test_agent_success_or_missing_independent_verifier_is_not_enough(prepared, now):
