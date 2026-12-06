@@ -33,6 +33,12 @@ RECOVERY_CASES = (
     ("recovery-nonprivate-registration", [], {"SOVA_PHYSICAL_RECOVERY_FILE": "/run/fixture/execution"},
      "Private operator file permissions required"),
 )
+OBSERVER_CASES = (
+    ("observer-invalid-health-port", ["--health-port", "0"], {}, "Invalid observer health port"),
+    ("observer-missing-registration", [], {}, "SOVA_PHYSICAL_RECOVERY_FILE is required"),
+    ("observer-nonprivate-registration", [], {"SOVA_PHYSICAL_RECOVERY_FILE": "/run/fixture/execution"},
+     "Private operator file permissions required"),
+)
 
 
 def accepted_rejection(returncode, output, expected, *, service="run-worker"):
@@ -88,7 +94,9 @@ def main():
     parser.add_argument("--image", required=True)
     parser.add_argument("--architecture", required=True, choices=("arm64", "amd64"))
     parser.add_argument("--artifacts", required=True, type=Path)
-    parser.add_argument("--service", choices=("run-worker", "run-physical-recovery"), default="run-worker")
+    services = {"run-worker": CASES, "run-physical-recovery": RECOVERY_CASES,
+                "watch-physical-recovery": OBSERVER_CASES}
+    parser.add_argument("--service", choices=tuple(services), default="run-worker")
     args = parser.parse_args()
     identity = inspect_image(args.image, args.architecture)
     args.artifacts.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -101,8 +109,7 @@ def main():
         fixtures = Path(tmp)
         fixtures.chmod(0o755)
         base = fixture_files(fixtures)
-        cases = RECOVERY_CASES if args.service == "run-physical-recovery" else CASES
-        for case, arguments, changes, expected in cases:
+        for case, arguments, changes, expected in services[args.service]:
             name = "sova-image-cli-" + uuid4().hex
             command = ["docker", "run", "--rm", "--pull", "never", "--name", name,
                        "--label", "sova.image-cli=" + name, "--network", "none", "--read-only",
