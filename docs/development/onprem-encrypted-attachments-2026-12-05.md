@@ -51,6 +51,8 @@
 
 장시간 시험은 개발용 스토리지 경로에서 별도의 OpenBao와 시험 버킷으로 반복 암복호화를 측정한다. 일시 응답 손실은 성공 횟수에 포함하지 않는다. 화면·유휴 잠자기 방지 시간과 시험 진행 상태는 개인 로컬 실행 기록에서 확인한다.
 
+2026-12-07에는 장시간 시험의 응답 불가를 토큰 갱신·키 회전·쓰기·읽기·권한 확인 단계별로 기록하도록 개선했다. 복구 가능한 전송 실패도 최종 통과 조건에서는 실패로 남긴다. 짧은 사전 시험에서 실제 OpenBao와 ARM64 Versity Gateway의 암호화·복호화·권한 거부를 확인했다. 첫 기동의 macOS 공유 폴더는 확장 속성을 지원하지 않아 전용 Docker 볼륨으로 교체했다. 장시간 실행의 진행 기록은 `local-dev-records/sova-encrypted-soak-20261207/long-window/status.json`에 저장한다. 해당 기록에서 상태가 `passed`로 끝나고 시험 자원 제거를 대조하기 전에는 장시간 검증을 완료로 표시하지 않는다.
+
 ## 워크로드 인증
 
 별도 kind 시험에서 등록한 네임스페이스·ServiceAccount·audience의 Kubernetes 토큰을 TokenReview로 검증하고 OpenBao 암복호화 전용 토큰을 발급했다. 다른 계정과 다른 audience는 거부했다. 역할 제거로 신규 발급을 즉시 닫고, 기존 OpenBao 토큰은 별도로 철회했다. ServiceAccount를 삭제한 뒤 Kubernetes TokenReview의 거부도 따로 확인했다. 첫 시도에서 계정 삭제 직후의 조회는 잠시 승인됐으므로, 운영 철회에는 역할 제거와 기존 토큰 회수를 함께 사용한다. 고객 RKE2에서의 자동 갱신·배치는 인수 범위로 남는다. [OpenBao Kubernetes 인증 API](https://openbao.org/docs/api/auth/kubernetes/) · [Kubernetes ServiceAccount 자격 무효화](https://kubernetes.io/docs/reference/access-authn-authz/service-accounts-admin/)

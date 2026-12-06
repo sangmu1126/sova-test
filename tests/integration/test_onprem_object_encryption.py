@@ -611,6 +611,7 @@ def test_encrypted_path_soak(request):
     start = time.monotonic()
     next_round = start
     rounds, rotations, not_ready = 0, 0, 0
+    unavailable_by_step = {}
 
     def snapshot(state):
         body = {
@@ -621,6 +622,7 @@ def test_encrypted_path_soak(request):
             "successful_rounds": rounds,
             "key_rotations": rotations,
             "unavailable_rounds": not_ready,
+            "unavailable_by_step": unavailable_by_step,
         }
         temporary = report.with_suffix(".tmp")
         with temporary.open("x", encoding="utf-8") as stream:
@@ -637,14 +639,19 @@ def test_encrypted_path_soak(request):
             if now < next_round:
                 time.sleep(min(30, next_round - now, start + seconds - now))
                 continue
-            replace_token(token_file, app_token())
+            step = "refresh_app_credential"
             try:
+                replace_token(token_file, app_token())
                 if rotations < rounds // 12:
+                    step = "rotate_transit_key"
                     assert admin(f"{MOUNT}/keys/{KEY}/rotate", {})[0] in {200, 204}
                     rotations += 1
                 current = str(uuid4())
+                step = "write_attachment"
                 objects.put(current, payload)
+                step = "read_attachments"
                 assert objects.get(first) == objects.get(current) == payload
+                step = "check_metadata_denial"
                 assert (
                     gateway_call(
                         endpoint,
@@ -655,10 +662,11 @@ def test_encrypted_path_soak(request):
                     == 403
                 )
                 rounds += 1
-            except ObjectUnavailable:
+            except (ObjectUnavailable, TimeoutError, ConnectionError):
                 not_ready += 1
+                unavailable_by_step[step] = unavailable_by_step.get(step, 0) + 1
             snapshot("running")
-            next_round = time.monotonic() + interval
+            next_round = now + interval
         assert rounds >= 1 and not_ready == 0
     except BaseException:
         snapshot("failed")
