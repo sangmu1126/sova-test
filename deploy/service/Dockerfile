@@ -16,11 +16,16 @@ COPY src/ src/
 RUN pip wheel --no-cache-dir --wheel-dir /wheels --find-links /wheels ".[service,aws,mysql]"
 
 FROM ${PYTHON_IMAGE}
-RUN groupadd --system --gid 10001 sova \
+RUN apt-get update \
+ && apt-get install --yes --no-install-recommends --only-upgrade \
+      libc-bin libc6 libssl3t64 libzstd1 login.defs openssl openssl-provider-legacy passwd zlib1g \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --system --gid 10001 sova \
  && useradd --system --uid 10001 --gid sova --no-create-home --shell /usr/sbin/nologin sova
 RUN --mount=type=bind,from=build,source=/wheels,target=/wheels \
     pip install --no-cache-dir --no-index --find-links /wheels "sova-control-plane[service,aws,mysql]" \
- && pip check
+ && pip check \
+ && python -m pip uninstall --yes pip
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 USER 10001:10001
 EXPOSE 8080 8081
