@@ -169,8 +169,8 @@ def main():
     parser.add_argument("--artifacts", type=Path, required=True, help="New private output directory")
     parser.add_argument("--suite", choices=("requests", "arrivals", "ai", "protection", "service", "runtime", "worker", "startup", "pods", "pod-http", "authority", "bootstrap", "clocks", "backpressure", "restore", "timing", "profile", "pool", "pool-lifecycle", "settlement", "physical-recovery", "control-restore", "journey", "history"), default="requests",
                         help="MQ-02, service, runtime API, or worker process/fault qualification checks")
-    parser.add_argument("--local-vllm-config", type=Path,
-                        help="Private route configuration for a run-owned loopback vLLM endpoint")
+    parser.add_argument("--local-model-config", "--local-vllm-config", dest="local_model_config", type=Path,
+                        help="Private route configuration for a run-owned loopback model endpoint")
     parser.add_argument("--aws-recovery-artifacts", type=Path,
                         help="Opt in to one disposable personal AWS host failure using a new private directory")
     parser.add_argument("--aws-recovery-lose-promotion-reply", action="store_true",
@@ -185,8 +185,8 @@ def main():
     parser.add_argument("--browser-node", type=Path)
     parser.add_argument("--keycloak-image", help="Exact cached Keycloak image ID, required only for journey")
     args = parser.parse_args()
-    if args.local_vllm_config and (args.suite != "ai" or not args.local_vllm_config.is_file()):
-        parser.error("A local vLLM configuration file requires the AI suite")
+    if args.local_model_config and (args.suite != "ai" or not args.local_model_config.is_file()):
+        parser.error("A local model configuration file requires the AI suite")
     browser_options = (args.browser_tools, args.browser_executable, args.browser_node)
     if any(browser_options):
         if not all(browser_options) or args.suite not in ('settlement', 'journey', 'history'):
@@ -600,8 +600,8 @@ def main():
                 env['SOVA_TEST_JOURNEY_KEYCLOAK_IMAGE'] = args.keycloak_image
             if args.suite == 'history':
                 env['SOVA_TEST_JOURNEY_IDENTITY_SETUP'] = 'realm-import'
-            if args.local_vllm_config:
-                env["SOVA_TEST_LOCAL_VLLM_CONFIG"] = str(args.local_vllm_config.resolve())
+            if args.local_model_config:
+                env["SOVA_TEST_LOCAL_MODEL_CONFIG"] = str(args.local_model_config.resolve())
             if args.suite in ("pods", "pod-http"):
                 env.update(SOVA_TEST_QUALIFICATION_RUN=run,
                            SOVA_TEST_QUALIFICATION_DOCKER_NETWORK=network,

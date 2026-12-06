@@ -5,7 +5,7 @@ from datetime import datetime
 import hashlib
 from pathlib import Path
 
-from sova.adapters.ai_text_routes import BedrockTextRoute, VLLMTextRoute, bedrock_client
+from sova.adapters.ai_text_routes import BedrockTextRoute, LlamaCppTextRoute, VLLMTextRoute, bedrock_client
 from sova.adapters.kubernetes.https import private_text
 from sova.application.ai_gateway import AIGateway
 from sova.domain.ai_residency import AIEndpointFacts, AIResidencyPolicy, DataClass, DataPhase, LocationRule
@@ -53,11 +53,12 @@ def _binding(raw):
         if type(route["profile_models"]) is not list:
             raise ContractError("Expected registered Bedrock model list")
         transport = BedrockTextRoute(route["model_arn"], tuple(route["profile_models"]), route["max_tokens"])
-    elif provider == "vllm":
+    elif provider in ("vllm", "llama-cpp"):
         _exact(route, "origin model ca_file ca_sha256 token_file max_tokens")
         if any(not Path(route[key]).is_absolute() for key in ("ca_file", "token_file")):
-            raise ContractError("Use absolute credential references for vLLM")
-        transport = VLLMTextRoute(**route)
+            raise ContractError("Use absolute credential references for the local model")
+        local_route = VLLMTextRoute if provider == "vllm" else LlamaCppTextRoute
+        transport = local_route(**route)
     else:
         raise ContractError("Unsupported AI provider adapter")
     if type(raw["subjects"]) is not list or not 1 <= len(raw["subjects"]) <= 64:

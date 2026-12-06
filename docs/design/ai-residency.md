@@ -1,6 +1,6 @@
 # AI 리소스 관리와 데이터 레지던시
 
-상태: 위치 admission 정책과 Bedrock·vLLM 텍스트 호출 경로를 구현했다. 운영 모델의 품질과 공급자의 전체 데이터 경계는 별도 인수가 필요하다.
+상태: 위치 admission 정책과 Bedrock·vLLM·llama.cpp 텍스트 호출 경로를 구현했다. 개인 AWS Bedrock과 로컬 llama.cpp의 합성 요청을 검증했다. 운영 모델의 품질과 공급자의 전체 데이터 경계는 별도 인수가 필요하다.
 
 ## 책임과 첫 범위
 
@@ -54,7 +54,7 @@ provider/model/deployment/API·기능·처리 가능 위치 집합·보존·quot
 | 정책 | `id`, `revision`, `rules`, `issued_at`, `valid_until`, `max_input_bytes` |
 | 배포와 관측 | `rules`, `observed_at`, `valid_until`, `evidence_sha256`, `deployment_sha256` |
 | Bedrock 전송 | `model_arn`, `profile_models`, `max_tokens`. 단일 리전 모델이면 `profile_models`는 빈 목록, 추론 프로필이면 승인한 foundation-model ARN 목록을 기록한다. |
-| vLLM 전송 | `origin`, `model`, `ca_file`, `ca_sha256`, `token_file`, `max_tokens`. 인증서와 토큰은 별도 소유자 전용 파일에 저장한다. |
+| 사설 모델 전송 | 등록한 `vllm` 또는 `llama-cpp` 공급자와 `origin`, `model`, `ca_file`, `ca_sha256`, `token_file`, `max_tokens`. 인증서와 토큰은 별도 소유자 전용 파일에 저장한다. |
 
 `rules`에는 `processing`, `storage`, `logging`, `replication`, `support_access`마다 확인한 위치 식별자 목록을 넣는다. 조사하지 않은 단계는 인수 전까지 등록을 보류한다. `facts`의 해시는 운영자가 확인한 증빙과 배포를 참조한다. 공급자 증빙 문서의 내용 인증과 모델 가중치의 원격 검증은 별도 인수를 사용한다.
 
@@ -69,5 +69,9 @@ PostgreSQL은 같은 앱의 요청 ID를 한 번만 예약한다. 재전송, 리
 공개 SmolLM2-135M-Instruct의 기준 리비전 `12fd25f77366fa6b3b4b768ec3050bf629380bac`과 가중치 SHA-256 `5af571cbf074e6d21a03528d2330792e532ca608f24ac70a143f6b369968ab8c`를 고정했다. 네트워크가 없는 ARM64 컨테이너의 Transformers CPU 엔진에서 합성 문장으로 실제 추론했고, 외부 IPv4 시험 주소에 대한 경로 부재를 확인했다. 결과는 토큰 수와 응답 지문만 보존했다. 이 검증은 해당 모델의 로컬 연산과 실행 환경에 대한 관측이다.
 
 `tests/qualification_postgres.py --suite ai`는 실제 TLS PostgreSQL의 호출 예약, 정책 차이 차단, 중복 거부를 실행한다. 격리한 vLLM을 실제 호출하려면 `--local-vllm-config`로 루프백 HTTPS와 CA·토큰의 비공개 파일 참조, 증거와 배포 지문을 전달한다. 실제 모델의 성공 카운터와 같은 요청의 두 번째 호출 거부를 함께 대조한다. 초기 vLLM 시도는 제한 시간 내 기동을 완료하지 못했다. Transformers 실측과 프로토콜 시험은 해당 vLLM 시도의 통과 근거로 합산하지 않는다. 원문은 `local-dev-records/sova-local-vllm-20261207`에 보존했다. [ARM64 vLLM 실행 환경](https://docs.vllm.ai/en/stable/getting_started/installation/cpu/) · [모델 카드](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/tree/12fd25f77366fa6b3b4b768ec3050bf629380bac)
+
+동일한 HTTPS 전송 경계를 사용하는 `llama-cpp`를 별도 등록 공급자로 추가했다. 공식 ARM64 서버 manifest `sha256:bb8da3bef51be031a8a4e856c589950ebbd9b3078128a4ef76fe43ad264d937f`와 모델의 GGUF 변환본을 고정했다. 이 실행은 실제 컨테이너의 루프백과 TLS를 사용하고, 별도 IPv4·IPv6 경로와 공개 포트를 두지 않았다. 대상이 아닌 데이터 위치는 요청 전에 차단됐다. 허용된 한 요청에서 모델 토큰 카운터가 16 증가했고 같은 요청의 두 번째 호출은 HTTP 409로 거부됐다. 두 번째 호출 후 카운터는 그대로였으며 PostgreSQL 예약 1건에 입력 원문이 남지 않았다. 실제 모델을 포함한 시험 21개가 통과했고 모델·릴레이·DB 시험 자원은 제거했다.
+
+첫 실제 실행에서는 모의 시험과 동일 tenant를 사용해 일일 호출 제한에 걸렸다. 실제 모델 시험을 별도 tenant로 등록해 재현했으며 제한 정책은 유지했다. `--local-model-config`로 사설 모델 설정을 전달한다. 고객의 로그·검색·장기 데이터 경계, 모델 품질 및 장시간 처리량은 별도 인수다. 원문은 `local-dev-records/sova-llama-cpp-20261207/trial-b`에 있다. [llama.cpp 서버](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) · [GGUF 변환본](https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/tree/09816acd5d99df7be770d85ea30822623dab342c)
 
 추가 호출은 별도 승인을 받은 뒤에만 실행한다. [옵트인 실환경 시험](../../tests/integration/test_bedrock_text_personal_live.py)은 정확한 개인 계정, 전용 PostgreSQL, 비공개 시도 파일, 보존된 목적지 리전 목록을 요구한다. 시도 파일은 최초 전송 직전에 생성하며 같은 파일을 쓰는 실행은 다시 전송하지 않는다.

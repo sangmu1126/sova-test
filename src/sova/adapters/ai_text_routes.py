@@ -105,6 +105,8 @@ class VLLMTextRoute:
     token_file: str
     max_tokens: int
 
+    provider = "vllm"
+
     def __post_init__(self):
         _tokens(self.max_tokens, 512)
         digest(self.ca_sha256)
@@ -113,23 +115,23 @@ class VLLMTextRoute:
                 or parts.password is not None or parts.path or parts.query or parts.fragment
                 or not parts.netloc.isascii() or any(c.isspace() for c in self.origin)
                 or not _MODEL.fullmatch(self.model)):
-            raise ContractError("Registered vLLM HTTPS authority and model required")
+            raise ContractError("Registered local model HTTPS authority and model required")
 
     def invoke(self, endpoint, payload, *, clock):
         import httpx
 
-        if endpoint.provider != "vllm":
-            raise ContractError("vLLM route does not match the approved provider")
+        if endpoint.provider != self.provider:
+            raise ContractError("Local model route does not match the approved provider")
         try:
             ca = private_text(self.ca_file)
             if hashlib.sha256(ca.encode()).hexdigest() != self.ca_sha256:
-                raise ContractError("Registered vLLM CA digest mismatch")
+                raise ContractError("Registered local model CA digest mismatch")
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             tls.minimum_version = ssl.TLSVersion.TLSv1_2
             tls.load_verify_locations(cadata=ca)
             token = private_text(self.token_file, limit=4096).strip()
             if not re.fullmatch(r"[!-~]{32,4096}", token):
-                raise ContractError("Scoped vLLM credential required")
+                raise ContractError("Scoped local model credential required")
             with httpx.Client(verify=tls, trust_env=False, follow_redirects=False,
                               timeout=httpx.Timeout(4, read=10)) as client:
                 _require_current(endpoint, clock)
@@ -140,23 +142,30 @@ class VLLMTextRoute:
                                          "max_tokens": self.max_tokens,
                                          "messages": [{"role": "user", "content": payload}]}) as response:
                     if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
-                        raise ContractError("Registered vLLM request refused")
+                        raise ContractError("Registered local model request refused")
                     raw = bytearray()
                     for chunk in response.iter_raw(chunk_size=4096):
                         raw.extend(chunk)
                         if len(raw) > _BODY_LIMIT or time.monotonic() >= deadline:
-                            raise ContractError("vLLM output exceeds response budget")
+                            raise ContractError("Local model output exceeds response budget")
             output = json_document(raw.decode(), _BODY_LIMIT)
             if output["model"] != self.model or type(output["choices"]) is not list or len(output["choices"]) != 1:
-                raise ContractError("vLLM response does not match the approved model")
+                raise ContractError("Local response does not match the approved model")
             choice = output["choices"][0]
             message = choice["message"]
             if (choice["finish_reason"] != "stop" or message["role"] != "assistant"
                     or message.get("tool_calls") or message.get("function_call") or message.get("refusal")):
-                raise ContractError("vLLM did not return complete assistant text")
+                raise ContractError("Local model did not return complete assistant text")
             _tokens(output["usage"]["completion_tokens"], self.max_tokens)
             return _text(message["content"])
         except ContractError:
             raise
         except (ValueError, TypeError, OSError, KeyError, httpx.HTTPError):
-            raise ContractError("vLLM route unavailable or response unverified") from None
+            raise ContractError("Local model route unavailable or response unverified") from None
+
+
+class LlamaCppTextRoute(VLLMTextRoute):
+    """Apply the same bounded local serving protocol to a registered llama.cpp endpoint."""
+
+    __slots__ = ()
+    provider = "llama-cpp"

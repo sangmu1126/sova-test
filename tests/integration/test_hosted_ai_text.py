@@ -31,11 +31,11 @@ TENANT, APP, ENV, ROUTE = "tenant-ai", "text-app", "private-vm", "summary"
 URL = f"/v1/tenants/{TENANT}/applications/{APP}/environments/{ENV}/ai/{ROUTE}"
 
 
-def route_document(transport, now, *, deployment_sha256, evidence_sha256):
+def route_document(transport, now, *, deployment_sha256, evidence_sha256, provider="vllm", tenant=TENANT):
     rules = {str(phase): ["fixture-zone"] for phase in DataPhase}
     return {"daily_dispatch_limit": 2, "routes": [{
-        "tenant_id": TENANT, "application_id": APP, "environment_id": ENV,
-        "endpoint_id": ROUTE, "provider": "vllm", "subjects": ["caller"], "purpose": "summary",
+        "tenant_id": tenant, "application_id": APP, "environment_id": ENV,
+        "endpoint_id": ROUTE, "provider": provider, "subjects": ["caller"], "purpose": "summary",
         "policy": {"id": "summary-policy", "revision": 1, "rules": rules,
                    "issued_at": (now - timedelta(minutes=1)).isoformat(),
                    "valid_until": (now + timedelta(minutes=2)).isoformat(), "max_input_bytes": 1024},
@@ -164,12 +164,16 @@ def test_authenticated_route_checks_residency_tls_and_at_most_once_dispatch(
 
 
 @pytest.mark.postgres_tls
-def test_local_vllm_dispatch_reaches_the_model_once(postgres_database, tmp_path, now):
-    location = os.environ.get("SOVA_TEST_LOCAL_VLLM_CONFIG")
+def test_local_dispatch_reaches_the_registered_model_once(postgres_database, tmp_path, now):
+    location = os.environ.get("SOVA_TEST_LOCAL_MODEL_CONFIG")
     if not location:
-        pytest.skip("An isolated, run-owned local vLLM serving configuration is required")
+        pytest.skip("An isolated, run-owned local model serving configuration is required")
     config = json.loads(private_text(location))
     transport = config["transport"]
+    provider = config.get("provider", "vllm")
+    metric = {"vllm": "vllm:request_success_total", "llama-cpp": "llamacpp:tokens_predicted_total"}[provider]
+    tenant = "tenant-ai-live"
+    live_url = f"/v1/tenants/{tenant}/applications/{APP}/environments/{ENV}/ai/{ROUTE}"
     origin = transport["origin"]
     endpoint = urlsplit(origin)
     assert endpoint.scheme == "https" and endpoint.hostname in ("localhost", "127.0.0.1")
@@ -179,15 +183,16 @@ def test_local_vllm_dispatch_reaches_the_model_once(postgres_database, tmp_path,
     def connect():
         return psycopg.connect(dsn, user=role)
 
-    def generated_requests():
+    def completion_counter():
         ca = private_text(transport["ca_file"])
         assert hashlib.sha256(ca.encode()).hexdigest() == transport["ca_sha256"]
         tls = ssl.create_default_context(cadata=ca)
+        token = private_text(transport["token_file"]).strip()
         with httpx.Client(verify=tls, trust_env=False, timeout=5) as probe:
-            response = probe.get(origin + "/metrics")
+            response = probe.get(origin + "/metrics", headers={"authorization": "Bearer " + token})
             response.raise_for_status()
         return sum(float(line.split()[-1]) for line in response.text.splitlines()
-                   if line.startswith("vllm:request_success_total{"))
+                   if line.startswith((metric + "{", metric + " ")))
 
     def save(doc):
         source.write_text(json.dumps(doc))
@@ -195,40 +200,45 @@ def test_local_vllm_dispatch_reaches_the_model_once(postgres_database, tmp_path,
 
     source = tmp_path / "route.json"
     good = route_document(transport, now, deployment_sha256=config["deployment_sha256"],
-                          evidence_sha256=config["evidence_sha256"])
+                          evidence_sha256=config["evidence_sha256"], provider=provider, tenant=tenant)
     save(good)
-    actor = Principal("caller", TENANT, frozenset({Role.AI_INVOKER}))
+    actor = Principal("caller", tenant, frozenset({Role.AI_INVOKER}))
     hosted = HostedTextAI(str(source), reserve=PostgresAIDispatch(connect).reserve, clock=lambda: now)
     app = create_app(ControlPlane(connect, settings=None, clock=lambda: now), lambda _: actor, ai_text=hosted)
     prompt = "Reply with one short sentence: an apple and a pear are fruits."
-    before = generated_requests()
+    before = completion_counter()
     with TestClient(app) as api:
         headers = {"authorization": "local-synthetic-test"}
-        route = api.get(URL, headers=headers).json()
+        route = api.get(live_url, headers=headers).json()
         body = {"request_id": "local-inference", "text": prompt,
                 **{field: route[field] for field in ("deployment_revision", "policy_digest")}}
         denied = json.loads(json.dumps(good))
         denied["routes"][0]["facts"]["rules"]["storage"] = ["outside-fixture-zone"]
         save(denied)
-        mismatch = api.get(URL, headers=headers).json()
+        mismatch = api.get(live_url, headers=headers).json()
         denied_body = {**body, "deployment_revision": mismatch["deployment_revision"]}
-        assert api.post(URL, headers=headers, json=denied_body).status_code == 422
-        assert generated_requests() == before
+        assert api.post(live_url, headers=headers, json=denied_body).status_code == 422
+        assert completion_counter() == before
         save(good)
-        result = api.post(URL, headers=headers, json=body)
+        result = api.post(live_url, headers=headers, json=body)
         assert result.status_code == 200, result.text
         assert len(result.json()["response"].strip()) > 0
         assert prompt not in json.dumps(result.json()["receipt"])
-        assert api.post(URL, headers=headers, json=body).status_code == 409
-        assert generated_requests() == before + 1
+        after = completion_counter()
+        assert 0 < after - before <= transport["max_tokens"]
+        if provider == "vllm":
+            assert after == before + 1
+        assert api.post(live_url, headers=headers, json=body).status_code == 409
+        assert completion_counter() == after
 
     with connect() as conn:
-        conn.execute("SELECT set_config('sova.tenant_id', %s, true)", (TENANT,))
+        conn.execute("SELECT set_config('sova.tenant_id', %s, true)", (tenant,))
         rows = conn.execute("SELECT to_jsonb(d) FROM sova_control.ai_text_dispatches d").fetchall()
         assert [row[0]["request_id"] for row in rows] == ["local-inference"]
         assert prompt not in json.dumps(rows)
     if directory := os.environ.get("SOVA_TEST_QUALIFICATION_ARTIFACTS"):
-        evidence = {"block_before_dispatch": True, "duplicate_http_status": 409, "provider_success_delta": 1,
+        evidence = {"block_before_dispatch": True, "duplicate_http_status": 409, "provider": provider,
+                    "provider_counter": metric, "provider_counter_delta": after - before,
                     "reservation_count": len(rows), "prompt_in_reservation": False,
                     "deployment_sha256": config["deployment_sha256"], "evidence_sha256": config["evidence_sha256"],
                     "customer_residency_qualified": False}
