@@ -249,6 +249,9 @@ def main():
                         root / "examples/qualification/orders-http-postgres-v1.json"]
     tests = ["tests/unit/test_request_qualification.py", "tests/unit/test_order_canary_runtime.py",
              "tests/integration/test_order_http_handoff.py"]
+    if args.suite == "requests":
+        tests.append("tests/integration/test_order_arrivals.py")
+        measured_sources.append(root / tests[-1])
     if args.suite in ("service", "runtime", "worker", "startup"):
         tests.extend(("tests/integration/test_service_api.py",
                       "tests/integration/test_workspace_api.py",

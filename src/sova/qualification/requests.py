@@ -256,10 +256,13 @@ def reconcile(journal, observation):
         by_request[a["request_id"]].append(a)
     results, violations = [], []
     initial_http_errors = transport_errors = submissions = successful_responses = pending = 0
+    observed_by_key = {}
+    for row in observation["orders"]:
+        key = (row["customer"], row["idempotency_key"])
+        observed_by_key.setdefault(key, []).append(row)
     for request in requests:
         intent = OrderIntent(**{k: request[k] for k in OrderIntent.__dataclass_fields__})
-        matching = [r for r in observation["orders"] if
-                    (r["customer"], r["idempotency_key"]) == (intent.customer, intent.idempotency_key)]
+        matching = observed_by_key.get((intent.customer, intent.idempotency_key), ())
         local_violations, confirmations, domains = [], [], {request["clock_id"]}
         acknowledged, sent, missing_outcomes = False, False, False
         for a in by_request[intent.request_id]:

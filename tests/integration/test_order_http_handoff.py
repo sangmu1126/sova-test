@@ -166,10 +166,16 @@ def test_real_commit_response_timeout_then_migration_lookup_and_retry_are_one_or
                 assert before["requests"][0]["resolution"] == "UNRESOLVED_COMMIT"
                 record_case("commit-response-lost", journal, initial_observed, before, expected="UNRESOLVED_COMMIT")
                 migrate(postgres_database, h, b, route)
+            finally:
+                release.set()
+                client.close()
+            # The short fault-injection deadline is only for the delayed response.
+            # Recovery still uses finite network timeouts under host CPU contention.
+            client = OrderHttpClient(origin, bearer_token=token, journal=journal, timeout=3)
+            try:
                 assert client.lookup(intent) == 200
                 assert client.submit(intent) == 200  # same logical request, not another order
             finally:
-                release.set()
                 client.close()
         observed = observe(b, route.get(), journal)
         assert len(observed["orders"]) == 1
