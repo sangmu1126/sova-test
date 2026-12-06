@@ -67,3 +67,14 @@ S3 선택은 명시적 환경 설정이며 bucket owner·동일 계정/리전의
 [독립 Linux VM 인수 시험](../../tests/integration/test_linux_vm_runtime_live.py)에 `SOVA_TEST_DESTINATION_COMPARISON_DIR`을 설정하면 이미 존재하지 않는 전용 디렉터리에 `comparison.json`, `read-model.json`과 해당 실행에서 확인한 결과를 기록한다. 클라이언트 인증서, 시험 자격, 데이터 값은 보고서에 넣지 않는다. 개별 시험에서 확보한 운영 환경과 무관한 결과는 기존 통합 증거로 따로 보존한다.
 
 [OpenBao KV v2](https://openbao.org/docs/secrets/kv/kv-v2/)의 시크릿 버전·폐기와 [로컬 OpenBao 시험](../../tests/integration/test_onprem_object_encryption.py), [OTel Collector 송신 시험](../../tests/integration/test_otel_collector_runtime.py), [PostgreSQL 보호 증명 시험](../../tests/security/integration/test_postgres_protection_parity.py)에서 각 통제의 실측 절차를 확인할 수 있다.
+## Azure 설정의 읽기 전용 조사
+
+`sova discover-azure-arm`은 고정된 등록 파일과 그 정규 JSON의 SHA-256을 받는다. 등록에는 `version: 1`, 앱·테넌트·환경·자원 범위(`scope`), Azure 구독·리소스 그룹·종류·이름·리전·유효기간을 지정한다. 인증 토큰은 `scope`, `token`, `expires_on`을 가진 별도 소유자 전용 파일에서 읽고, `https://management.azure.com/.default`에 결속한다. 고정 ARM 주소의 GET만 호출하며 요청 전후로 등록을 다시 확인한다. `--help`에서 입력 이름을 확인할 수 있다.
+
+| 등록 자원 | 반환하는 설정 |
+| --- | --- |
+| Container Apps | 준비됐다고 보고된 배포 revision의 일치, revision 방식, 외부·평문 인입 허용, 이미지 digest 고정 여부 |
+| PostgreSQL Flexible Server | 공개 네트워크, Microsoft Entra·비밀번호 인증, 백업 보관·지역 이중화, HA 방식 |
+| Storage Account | 공개 네트워크·Blob·공유 키 허용, HTTPS 강제, 최소 TLS, 네트워크 기본 동작 |
+
+누락된 설정은 미확인으로 남긴다. 응답에서 시크릿·태그·실제 인증값·서비스 URL을 반환하지 않는다. 합성 응답으로 다른 경로·범위, 리디렉션, 초과 크기, 권한 회수를 거부하고 비밀 값이 결과에 포함되지 않는 것을 시험했다. Azure 리소스에 실제로 접속한 검증은 별도다. 운영 자격에는 테넌트 전용 읽기 역할, 실제 정상·거부 요청, 앱의 기능·데이터·복구 검증이 필요하다. 이 출력은 설정 관측이며 이전 실행 권한을 만들지 않는다. [Container Apps API](https://learn.microsoft.com/en-us/rest/api/resource-manager/containerapps/container-apps/get?view=rest-resource-manager-containerapps-2025-07-01) · [PostgreSQL API](https://learn.microsoft.com/en-us/rest/api/postgresql/servers?view=rest-postgresql-2024-08-01) · [Storage API](https://learn.microsoft.com/en-us/rest/api/storagerp/storage-accounts/get-properties?view=rest-storagerp-2025-08-01)

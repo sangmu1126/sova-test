@@ -93,6 +93,9 @@ def main(argv=None):
         "--aws-profile",
         help="Existing operator AWS profile; credentials are never accepted in registration JSON",
     )
+    azure = commands.add_parser("discover-azure-arm", help="Read one pinned Azure ARM resource's declared settings")
+    for option in ("registration", "registration-sha256", "access-token-file"):
+        azure.add_argument("--" + option, required=True)
     tls_probe = commands.add_parser(
         "observe-postgres-tls", help="Measure a registered PostgreSQL TLS peer for an independent verifier",
     )
@@ -109,6 +112,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         now = datetime.now(timezone.utc)
+        if args.command == "discover-azure-arm":
+            from sova.interfaces.azure_inventory import collect_registered_azure
+
+            print(json.dumps(collect_registered_azure(args.registration, args.registration_sha256, args.access_token_file),
+                             ensure_ascii=False, indent=2))
+            return 0
         if args.command == "observe-postgres-tls":
             from sova.adapters.protection_codec import decode_protection_policy
             from sova.adapters.tls_protection_probe import observe_postgres_tls, PostgresTLSPeer, REQUIREMENT
