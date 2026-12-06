@@ -16,17 +16,27 @@ class AzureResourceKind(StrEnum):
     CONTAINER_APP = "Microsoft.App/containerApps"
     POSTGRESQL = "Microsoft.DBforPostgreSQL/flexibleServers"
     STORAGE_ACCOUNT = "Microsoft.Storage/storageAccounts"
+    FOUNDRY_DEPLOYMENT = "Microsoft.CognitiveServices/accounts/deployments"
 
 
 API_VERSION = {
     AzureResourceKind.CONTAINER_APP: "2025-07-01",
     AzureResourceKind.POSTGRESQL: "2024-08-01",
     AzureResourceKind.STORAGE_ACCOUNT: "2025-08-01",
+    AzureResourceKind.FOUNDRY_DEPLOYMENT: "2025-06-01",
 }
 _NAMES = {
     AzureResourceKind.CONTAINER_APP: r"[a-z][a-z0-9-]{0,30}[a-z0-9]|[a-z]",
     AzureResourceKind.POSTGRESQL: r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]",
     AzureResourceKind.STORAGE_ACCOUNT: r"[a-z0-9]{3,24}",
+    AzureResourceKind.FOUNDRY_DEPLOYMENT: r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]|[A-Za-z0-9]",
+}
+FOUNDRY_ACCOUNT_KIND = "Microsoft.CognitiveServices/accounts"
+_FOUNDRY_PROCESSING = {
+    "GlobalStandard": "global", "GlobalProvisionedManaged": "global", "GlobalBatch": "global",
+    "DataZoneStandard": "provider_data_zone", "DataZoneProvisionedManaged": "provider_data_zone",
+    "DataZoneBatch": "provider_data_zone", "Standard": "azure_geography",
+    "ProvisionedManaged": "azure_geography",
 }
 ARM_ORIGIN = "https://management.azure.com"
 ARM_SCOPE = ARM_ORIGIN + "/.default"
@@ -42,6 +52,7 @@ class AzureArmBinding:
     name: str
     region: str
     valid_until: datetime
+    account: str | None = None
 
     def __post_init__(self):
         if (not isinstance(self.scope, ResourceScope) or not isinstance(self.kind, AzureResourceKind)
@@ -53,13 +64,24 @@ class AzureArmBinding:
                 or type(self.name) is not str or not re.fullmatch(_NAMES[self.kind], self.name)
                 or type(self.region) is not str or not re.fullmatch(r"[a-z][a-z0-9]{1,37}", self.region)):
             raise ContractError("An exact Azure ARM resource registration is required")
+        if self.kind is AzureResourceKind.FOUNDRY_DEPLOYMENT:
+            if type(self.account) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]", self.account):
+                raise ContractError("An exact Foundry parent account is required")
+        elif self.account is not None:
+            raise ContractError("An account name is allowed only for a Foundry deployment")
         if self.scope.resource_id != self.resource_id:
             raise ContractError("Azure scope resource ID must match its registered ARM path")
         object.__setattr__(self, "valid_until", utc(self.valid_until))
 
     @property
     def resource_id(self):
+        if self.kind is AzureResourceKind.FOUNDRY_DEPLOYMENT:
+            return f"{self.account_id}/deployments/{self.name}"
         return f"/subscriptions/{self.subscription}/resourceGroups/{self.resource_group}/providers/{self.kind}/{self.name}"
+
+    @property
+    def account_id(self):
+        return f"/subscriptions/{self.subscription}/resourceGroups/{self.resource_group}/providers/{FOUNDRY_ACCOUNT_KIND}/{self.account}"
 
 
 def _mapping(value):
@@ -72,6 +94,35 @@ def _explicit_bool(value):
 
 def _enum(value, *values):
     return value if type(value) is str and value in values else None
+
+
+def _resource_properties(document, *, identity, kind, region=None):
+    if (type(document) is not dict or type(document.get("id")) is not str
+            or document["id"].casefold() != identity.casefold() or type(document.get("type")) is not str
+            or document["type"].casefold() != kind.casefold() or type(document.get("properties")) is not dict):
+        raise ContractError("Provider response does not match the registered Azure resource")
+    location = document.get("location")
+    if region is not None and (type(location) is not str or location.replace(" ", "").casefold() != region):
+        raise ContractError("Provider location does not match the registered Azure region")
+    return document["properties"]
+
+
+def _foundry_facts(deployment, properties, account):
+    model = _mapping(properties.get("model"))
+    identity = {name: model.get(name) for name in ("format", "name", "version")}
+    identified = all(type(value) is str and re.fullmatch(r"[A-Za-z0-9._:/-]{1,120}", value)
+                     for value in identity.values())
+    sku = _enum(_mapping(deployment.get("sku")).get("name"), *_FOUNDRY_PROCESSING)
+    return {
+        "sku": sku,
+        "declared_processing_scope": _FOUNDRY_PROCESSING.get(sku),
+        "model_descriptor_sha256": hashlib.sha256(canonical_json(identity).encode()).hexdigest() if identified else None,
+        "provisioned": _enum(properties.get("provisioningState"), "Succeeded", "Failed", "Canceled"),
+        "public_network_access": _enum(account.get("publicNetworkAccess"), "Enabled", "Disabled"),
+        "local_key_disabled": _explicit_bool(account.get("disableLocalAuth")),
+        "inference_regions_verified": False,
+        "data_retention_verified": False,
+    }
 
 
 def _facts(kind, properties):
@@ -122,23 +173,34 @@ class AzureArmInventory:
         self.credential, self.authorize, self.clock = credential, authorize, clock
         self.transport = transport
 
-    async def _get(self, binding, token, seconds):
+    async def _get(self, binding, token, seconds, reauthorize):
         import httpx
+
+        async def get(client, path):
+            async with client.stream("GET", ARM_ORIGIN + path,
+                params={"api-version": API_VERSION[binding.kind]},
+                headers={"authorization": "Bearer " + token, "accept": "application/json", "accept-encoding": "identity"}) as response:
+                if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
+                    raise ContractError("Registered Azure inventory request unavailable")
+                body = bytearray()
+                async for part in response.aiter_raw(chunk_size=8192):
+                    body.extend(part)
+                    if len(body) > _MAX_BODY:
+                        raise ContractError("Azure inventory response exceeds its size limit")
+            return json_document(body.decode(), _MAX_BODY)
 
         async with asyncio.timeout(seconds):
             async with httpx.AsyncClient(transport=self.transport, trust_env=False, follow_redirects=False,
                                          timeout=httpx.Timeout(4, read=5)) as client:
-                async with client.stream("GET", ARM_ORIGIN + binding.resource_id,
-                    params={"api-version": API_VERSION[binding.kind]},
-                    headers={"authorization": "Bearer " + token, "accept": "application/json", "accept-encoding": "identity"}) as response:
-                    if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
-                        raise ContractError("Registered Azure inventory request unavailable")
-                    body = bytearray()
-                    async for part in response.aiter_raw(chunk_size=8192):
-                        body.extend(part)
-                        if len(body) > _MAX_BODY:
-                            raise ContractError("Azure inventory response exceeds its size limit")
-        return json_document(body.decode(), _MAX_BODY)
+                account = None
+                if binding.kind is AzureResourceKind.FOUNDRY_DEPLOYMENT:
+                    parent = await get(client, binding.account_id)
+                    account = _resource_properties(parent, identity=binding.account_id,
+                                                   kind=FOUNDRY_ACCOUNT_KIND, region=binding.region)
+                    if _enum(parent.get("kind"), "AIServices", "OpenAI") is None:
+                        raise ContractError("Registered parent is not a Foundry model account")
+                    reauthorize()
+                return await get(client, binding.resource_id), account
 
     def collect(self, actor, binding):
         import httpx
@@ -160,26 +222,28 @@ class AzureArmInventory:
         if (type(credential) is not str or not re.fullmatch(r"[A-Za-z0-9_.~/+\-=]{32,8192}", credential)
                 or type(expires) is not int or not begun <= start < binding.valid_until or expires <= start.timestamp()):
             raise ContractError("Current scoped Azure credential required")
+
+        def reauthorize():
+            require_accept(self.authorize, actor, binding)
+            now = utc(self.clock())
+            if not start <= now < binding.valid_until or now.timestamp() >= expires:
+                raise ContractError("Azure inventory authorization expired during collection")
+            return now
+
         try:
             budget = min(12, expires - start.timestamp(), (binding.valid_until - start).total_seconds())
-            response = asyncio.run(self._get(binding, credential, budget))
+            response, account = asyncio.run(self._get(binding, credential, budget, reauthorize))
         except (httpx.HTTPError, OSError, UnicodeError):
             raise ContractError("Azure inventory could not be read within the authorized connection") from None
-        require_accept(self.authorize, actor, binding)
-        finish = utc(self.clock())
-        if not start <= finish < binding.valid_until or finish.timestamp() >= expires:
-            raise ContractError("Azure inventory authorization expired during collection")
-        if (type(response) is not dict or type(response.get("id")) is not str
-                or response["id"].casefold() != binding.resource_id.casefold() or type(response.get("type")) is not str
-                or response["type"].casefold() != binding.kind.casefold() or type(response.get("location")) is not str
-                or response["location"].replace(" ", "").casefold() != binding.region
-                or type(response.get("properties")) is not dict):
-            raise ContractError("Provider response does not match the registered Azure resource")
+        finish = reauthorize()
+        properties = _resource_properties(response, identity=binding.resource_id, kind=binding.kind,
+                                          region=None if account is not None else binding.region)
         result = {"version": 1, "source": "azure_arm", "api_version": API_VERSION[binding.kind],
                   "tenant_id": binding.scope.tenant_id, "application_id": binding.scope.application_id,
                   "environment_id": binding.scope.environment_id, "resource_id": binding.resource_id,
                   "resource_kind": str(binding.kind), "location": binding.region, "observed_at": finish.isoformat(),
                   "valid_until": min(binding.valid_until, finish + timedelta(minutes=10)).isoformat(),
                   "assurance": "provider_configuration", "authorizes_execution": False,
-                  "declarations": _facts(binding.kind, response["properties"])}
+                  "declarations": _foundry_facts(response, properties, account) if account is not None
+                  else _facts(binding.kind, properties)}
         return result | {"observation_sha256": hashlib.sha256(canonical_json(result).encode()).hexdigest()}

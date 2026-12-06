@@ -9,7 +9,9 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from sova.adapters.azure_arm_inventory import API_VERSION, ARM_SCOPE, AzureArmBinding, AzureArmInventory, AzureResourceKind
+from sova.adapters.azure_arm_inventory import (
+    API_VERSION, ARM_SCOPE, FOUNDRY_ACCOUNT_KIND, AzureArmBinding, AzureArmInventory, AzureResourceKind,
+)
 from sova.domain.contracts import ContractError, ResourceScope, canonical_json
 
 SUBSCRIPTION = "e7b524b1-a8e8-43c2-996b-f8f8c44728f5"
@@ -63,7 +65,7 @@ def reader(binding, now, *, properties=None, mode=None, authorize=lambda *_: Tru
                              transport=httpx.MockTransport(get)), credentials, requests
 
 
-@pytest.mark.parametrize("kind", list(AzureResourceKind))
+@pytest.mark.parametrize("kind", [kind for kind in AzureResourceKind if kind is not AzureResourceKind.FOUNDRY_DEPLOYMENT])
 def test_projects_only_registered_azure_declarations(azure_scope, now, kind):
     binding = azure_scope(kind)
     properties = {"configuration": {"ingress": {"allowInsecure": False, "external": True},
@@ -120,12 +122,70 @@ def test_rechecks_operator_authorization_before_request_and_publish(azure_scope,
     assert not credentials and not network
 
 
+@pytest.fixture
+def foundry(now):
+    name, account = "consultation-v1", "sova-research"
+    parent_id = f"/subscriptions/{SUBSCRIPTION}/resourceGroups/{GROUP}/providers/{FOUNDRY_ACCOUNT_KIND}/{account}"
+    scope = ResourceScope("tenant", "app", "azure", f"{parent_id}/deployments/{name}")
+    return AzureArmBinding(scope, SUBSCRIPTION, GROUP, AzureResourceKind.FOUNDRY_DEPLOYMENT,
+                           name, "eastus", now + timedelta(minutes=5), account=account)
+
+
+def foundry_reader(binding, now, *, sku, mode=None, authorize=lambda *_: True):
+    calls = []
+
+    async def get(request):
+        calls.append(request.url.path)
+        assert request.method == "GET" and request.url.host == "management.azure.com"
+        assert request.url.params["api-version"] == API_VERSION[binding.kind]
+        if request.url.path == binding.account_id:
+            parent = {"id": binding.account_id, "type": FOUNDRY_ACCOUNT_KIND, "kind": "AIServices",
+                      "location": "westus" if mode == "other-region" else "eastus",
+                      "properties": {"publicNetworkAccess": "Disabled", "disableLocalAuth": True,
+                                     "endpoint": "https://private.example"}}
+            return httpx.Response(200, stream=Body(json.dumps(parent).encode()))
+        assert request.url.path == binding.resource_id
+        row = {"id": binding.resource_id if mode != "other-deployment" else binding.resource_id + "-other",
+               "type": str(binding.kind), "sku": {"name": sku},
+               "properties": {"model": {"format": "OpenAI", "name": "gpt-test", "version": "2026-01-01"},
+                              "provisioningState": "Succeeded"}}
+        return httpx.Response(200, stream=Body(json.dumps(row).encode()))
+
+    credential = SimpleNamespace(get_token=lambda _: SimpleNamespace(token="s" * 32, expires_on=int(now.timestamp()) + 60))
+    return AzureArmInventory(credential=credential, authorize=authorize, clock=lambda: now,
+                             transport=httpx.MockTransport(get)), calls
+
+
+@pytest.mark.parametrize(("sku", "scope"), [("GlobalStandard", "global"), ("DataZoneStandard", "provider_data_zone"),
+                                            ("Standard", "azure_geography"), ("Private-Tier", None)])
+def test_foundry_sku_describes_scope_without_proving_data_residency(foundry, now, sku, scope):
+    port, calls = foundry_reader(foundry, now, sku=sku)
+    report = port.collect("auditor", foundry)
+    assert calls == [foundry.account_id, foundry.resource_id]
+    facts = report["declarations"]
+    assert facts["declared_processing_scope"] == scope
+    assert facts["local_key_disabled"] is True and facts["public_network_access"] == "Disabled"
+    assert facts["inference_regions_verified"] is False and facts["data_retention_verified"] is False
+    assert len(facts["model_descriptor_sha256"]) == 64 and report["authorizes_execution"] is False
+    assert "private.example" not in repr(report)
+
+
+@pytest.mark.parametrize(("mode", "count"), [("other-region", 1), ("other-deployment", 2), ("revoked", 1)])
+def test_foundry_rejects_unbound_responses_and_rechecks_before_child(foundry, now, mode, count):
+    decisions = iter([True, True, False] if mode == "revoked" else [True] * 5)
+    port, calls = foundry_reader(foundry, now, sku="Standard", mode=mode, authorize=lambda *_: next(decisions))
+    with pytest.raises(ContractError):
+        port.collect("auditor", foundry)
+    assert len(calls) == count
+
+
 def test_azure_cli_reads_only_the_pinned_private_registration(azure_scope, tmp_path, monkeypatch, capsys):
     from sova.interfaces.cli import main
 
     now = datetime.now(UTC)
     binding = replace(azure_scope(AzureResourceKind.STORAGE_ACCOUNT), valid_until=now + timedelta(minutes=2))
     doc = {"version": 1, **asdict(binding), "kind": str(binding.kind), "valid_until": binding.valid_until.isoformat()}
+    del doc["account"]
     path, token = tmp_path / "azure.json", tmp_path / "arm-token.json"
     path.write_text(canonical_json(doc))
     token.write_text(json.dumps({"scope": ARM_SCOPE, "token": "s" * 32, "expires_on": int(now.timestamp()) + 60}))
@@ -133,10 +193,10 @@ def test_azure_cli_reads_only_the_pinned_private_registration(azure_scope, tmp_p
         private.chmod(0o600)
     called = []
 
-    async def response(_, actual, secret, _budget):
+    async def response(_, actual, secret, _budget, _reauthorize):
         assert actual == binding and secret == "s" * 32
         called.append(actual)
-        return {"id": binding.resource_id, "type": str(binding.kind), "location": binding.region, "properties": {}}
+        return {"id": binding.resource_id, "type": str(binding.kind), "location": binding.region, "properties": {}}, None
 
     monkeypatch.setattr(AzureArmInventory, "_get", response)
     pin = hashlib.sha256(path.read_bytes()).hexdigest()

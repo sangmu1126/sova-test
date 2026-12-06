@@ -77,3 +77,9 @@ PostgreSQL은 같은 앱의 요청 ID를 한 번만 예약한다. 재전송, 리
 후속 시험에서 로컬 모델 HTTPS 요청 전체 시간을 최대 15초로 제한했다. 엔드포인트 증거의 남은 시간이 더 짧으면 그 시각에 중단한다. 실제 TLS 서버가 헤더를 보낸 뒤 본문을 지연시켰을 때 호출은 실패하고 PostgreSQL 예약이 남아 재전송을 막았다. 실제 로컬 모델을 포함한 22개 시험이 통과했다. 원문은 `local-dev-records/sova-llama-cpp-20261207/trial-c`에 있다.
 
 추가 호출은 별도 승인을 받은 뒤에만 실행한다. [옵트인 실환경 시험](../../tests/integration/test_bedrock_text_personal_live.py)은 정확한 개인 계정, 전용 PostgreSQL, 비공개 시도 파일, 보존된 목적지 리전 목록을 요구한다. 시도 파일은 최초 전송 직전에 생성하며 같은 파일을 쓰는 실행은 다시 전송하지 않는다.
+
+## Azure Foundry 배포 선언 수집
+
+`discover-azure-arm`은 등록된 Foundry 계정의 리전과 하위 모델 배포의 SKU를 Azure Resource Manager에서 읽을 수 있다. 비공개 등록 파일에 `kind: Microsoft.CognitiveServices/accounts/deployments`, `account`, 배포 `name`, 정확한 리소스 경로를 고정한다. 토큰에는 해당 계정과 배포의 읽기 권한만 필요하다. 계정 응답을 확인한 뒤 권한과 기한을 다시 검증하고 하위 배포를 조회한다. [계정 조회 계약](https://learn.microsoft.com/en-us/rest/api/microsoftfoundry/accountmanagement/accounts/get?view=rest-microsoftfoundry-accountmanagement-2025-06-01) · [배포 조회 계약](https://learn.microsoft.com/en-us/rest/api/microsoftfoundry/accountmanagement/deployments/get?view=rest-microsoftfoundry-accountmanagement-2025-06-01)
+
+SKU의 선언은 전역, 공급자가 지정한 데이터 영역, Azure 지리 단위로 읽는다. 지역 SKU에서도 같은 지리 단위의 여러 리전을 사용할 수 있다. 등록의 계정 리전과 실제 추론·저장·보관 위치는 별도 근거가 필요하다. 미등록 SKU에는 처리 범위를 부여하지 않는다. 합성 ARM 응답으로 검증했으며 실제 Azure 호출과 추론은 이 시험에 포함하지 않았다. [Microsoft Foundry 배포 유형](https://learn.microsoft.com/azure/ai-foundry/foundry-models/concepts/deployment-types)
