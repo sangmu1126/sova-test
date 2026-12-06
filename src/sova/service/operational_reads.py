@@ -20,6 +20,7 @@ from sova.service.destination_capabilities import (
     read_destination_capabilities,
 )
 from sova.service.direct_cloud_reads import read_cross_cloud
+from sova.service.cost_comparison import check_cost_comparison_registration, read_cost_comparison
 from sova.service.onprem_cost import read_onprem_cost
 
 
@@ -34,7 +35,7 @@ class OperationalReadModels:
         self.entries, self.clock = {}, clock
         for row in entries:
             required = {"tenant_id", "application_id", "health", "cost"}
-            if type(row) is not dict or set(row) - {"cross_cloud", "destination_capabilities", "onprem_tco"} != required:
+            if type(row) is not dict or set(row) - {"cross_cloud", "destination_capabilities", "onprem_tco", "cost_comparison"} != required:
                 raise ContractError("Exact read-model registration fields required")
             key = tuple(identifier(row[k], k) for k in ("tenant_id", "application_id"))
             if key in self.entries:
@@ -94,6 +95,8 @@ class OperationalReadModels:
                         or type(onprem["file"]) is not str or not Path(onprem["file"]).is_absolute()):
                     raise ContractError("Operator-selected on-prem cost source required")
                 identifier(onprem["environment_id"])
+            if row.get("cost_comparison") is not None:
+                check_cost_comparison_registration(row["cost_comparison"])
             self.entries[key] = row
 
     @classmethod
@@ -282,4 +285,6 @@ class OperationalReadModels:
             )
         if entry is not None and entry.get("onprem_tco") is not None:
             out["onprem_tco"] = read_onprem_cost(entry["onprem_tco"], key, now, self._load)
+        if entry is not None and entry.get("cost_comparison") is not None:
+            out["cost_comparison"] = read_cost_comparison(entry["cost_comparison"], key, now, self._load)
         return out

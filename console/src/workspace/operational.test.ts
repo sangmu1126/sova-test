@@ -4,6 +4,42 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { DestinationCapabilities } from "./DestinationCapabilities";
 import { checkedObservations } from "./OperationalPanel";
 import { OnPremCost } from "./OnPremCost";
+import { CostComparison, checkCostComparison } from "./CostComparison";
+
+it("keeps estimates out of the cost comparison after expiry", () => {
+  const data = {
+    state: "fresh",
+    kind: "estimated",
+    authorizes_execution: false,
+    source_environment_id: "aws",
+    target_environment_id: "vm",
+    valid_until: "2026-12-07T00:00:00Z",
+    record_sha256: "a".repeat(64),
+    currency: "USD",
+    period_hours: "10",
+    horizon_hours: "20",
+    source_period_total: "30",
+    target_period_total: "18",
+    one_time_cost: "6",
+    net_saving: "18.0",
+    economically_beneficial: true,
+  } as const;
+  expect(() => checkCostComparison(data)).not.toThrow();
+  expect(() =>
+    checkCostComparison({ ...data, authorizes_execution: true }),
+  ).toThrow();
+  expect(() => checkCostComparison({ ...data, net_saving: "-18.0" })).toThrow();
+  const expires = Date.parse(data.valid_until);
+  const fresh = renderToStaticMarkup(
+    createElement(CostComparison, { data, tick: expires - 1 }),
+  );
+  const stale = renderToStaticMarkup(
+    createElement(CostComparison, { data, tick: expires }),
+  );
+  expect(fresh).toContain("18.0");
+  expect(stale).toContain("유효기간이 지났습니다.");
+  expect(stale).not.toContain("18.0");
+});
 const make = () => ({
   version: 1,
   tenant_id: "t",

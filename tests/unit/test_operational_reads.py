@@ -1,10 +1,12 @@
 from datetime import UTC, datetime, timedelta
+import hashlib
 import json
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 from sova.domain.contracts import ContractError
+from sova.domain.costs import COST_CATEGORIES, TRANSITION_CATEGORIES
 from sova.service.operational_reads import OperationalReadModels
 from sova.service.control_plane import (
     ControlPlane,
@@ -67,11 +69,70 @@ def test_actual_fields_are_projected_without_paths_or_authority(tmp_path):
         == "historical"
     )
     assert (
-        OperationalReadModels([entry], clock=lambda: NOW).read("tenant", "other")[
-            "health"
-        ]["state"]
+        OperationalReadModels([entry], clock=lambda: NOW).read("tenant", "other")["health"]["state"]
         == "unavailable"
     )
+
+
+@pytest.fixture
+def cost_comparison_fixture(tmp_path):
+    _path, _health, entry = fixture(tmp_path)
+    quote_file = tmp_path / "estimates.json"
+    interval = {"observed_at": NOW.isoformat(), "valid_until": (NOW + timedelta(hours=1)).isoformat()}
+
+    def items(categories, price):
+        return [{"category": category, "amount": price, "source_ref": "private-cost-source",
+                 "source_sha256": "e" * 64} for category in categories]
+
+    raw = {"version": 1, "tenant_id": "tenant", "application_id": "orders", "currency": "USD",
+           "period_hours": "10", "workload_sha256": "a" * 64, "slo_sha256": "b" * 64,
+           "source": {**interval, "environment_id": "aws", "resource_id": "orders",
+                      "allocation_ref": "fixture-share", "items": items(COST_CATEGORIES, "5")},
+           "target": {**interval, "environment_id": "local-vm", "resource_id": "orders",
+                      "allocation_ref": "fixture-share", "items": items(COST_CATEGORIES, "3")},
+           "transition": {**interval, "source_environment_id": "aws", "target_environment_id": "local-vm",
+                          "items": items(TRANSITION_CATEGORIES, "2")}}
+
+    def register():
+        quote_file.write_text(json.dumps(raw))
+        quote_file.chmod(0o600)
+        entry["cost_comparison"] = {"file": str(quote_file), "record_sha256": hashlib.sha256(quote_file.read_bytes()).hexdigest(),
+                                    "source_environment_id": "aws", "target_environment_id": "local-vm",
+                                    "workload_sha256": "a" * 64, "slo_sha256": "b" * 64, "horizon_hours": "20"}
+        return entry
+
+    return quote_file, raw, register
+
+
+def test_cost_comparison_reports_net_estimate_after_transition_and_hides_expired_amount(cost_comparison_fixture):
+    _file, _raw, register = cost_comparison_fixture
+    entry = register()
+    fresh = OperationalReadModels([entry], clock=lambda: NOW).read("tenant", "orders")["cost_comparison"]
+    assert fresh["state"] == "fresh" and fresh["authorizes_execution"] is False
+    assert (fresh["source_period_total"], fresh["target_period_total"], fresh["one_time_cost"], fresh["net_saving"]) == ("30", "18", "6", "18.0")
+    assert "private-cost-source" not in json.dumps(fresh)
+    stale = OperationalReadModels([entry], clock=lambda: NOW + timedelta(hours=1)).read("tenant", "orders")["cost_comparison"]
+    assert stale["state"] == "historical" and "net_saving" not in stale
+
+
+@pytest.mark.parametrize("problem", ["tampered", "cross-tenant", "wrong-direction", "missing-charge", "wrong-slo"])
+def test_cost_comparison_rejects_changed_and_incomparable_inputs(cost_comparison_fixture, problem):
+    path, raw, register = cost_comparison_fixture
+    entry = register()
+    if problem == "tampered":
+        path.write_text(path.read_text() + "\n")
+    else:
+        if problem == "cross-tenant":
+            raw["tenant_id"] = "unrelated"
+        elif problem == "wrong-direction":
+            raw["transition"]["target_environment_id"] = "another-environment"
+        elif problem == "missing-charge":
+            raw["target"]["items"].pop()
+        else:
+            raw["slo_sha256"] = "9" * 64
+        entry = register()
+    data = OperationalReadModels([entry], clock=lambda: NOW).read("tenant", "orders")["cost_comparison"]
+    assert data["state"] == "unavailable" and "net_saving" not in data
 
 
 @pytest.mark.parametrize(
