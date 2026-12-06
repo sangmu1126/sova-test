@@ -32,13 +32,16 @@ import psycopg
 from psycopg.conninfo import make_conninfo
 
 
-def certificates(directory, *, valid_until=None):
+def certificates(directory, *, valid_until=None, peer_hostname=None):
     now = datetime.now(UTC)
     expires = valid_until or now + timedelta(days=1)
     if expires.tzinfo is None or not now < expires <= now + timedelta(days=1):
         raise ValueError("Bounded timezone-aware test certificate deadline required")
     server_input = directory / "server"
     server_input.mkdir(mode=0o700)
+    addresses = [x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+    if peer_hostname:
+        addresses.append(x509.DNSName(peer_hostname))
     ca_key, server_key = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
     ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Sova MQ-02 disposable test CA")])
     ca = (x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name)
@@ -53,8 +56,7 @@ def certificates(directory, *, valid_until=None):
               .serial_number(x509.random_serial_number())
               .not_valid_before(now - timedelta(minutes=1)).not_valid_after(expires)
               .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-              .add_extension(x509.SubjectAlternativeName([
-                  x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+              .add_extension(x509.SubjectAlternativeName(addresses), critical=False)
               .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
               .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False)
               .sign(ca_key, hashes.SHA256()))
@@ -165,7 +167,7 @@ def main():
     parser.add_argument("--security-source", type=Path, required=True)
     parser.add_argument("--pool-source", type=Path, help="Private pinned psycopg_pool source for pool suite only")
     parser.add_argument("--artifacts", type=Path, required=True, help="New private output directory")
-    parser.add_argument("--suite", choices=("requests", "service", "runtime", "worker", "startup", "pods", "pod-http", "authority", "bootstrap", "clocks", "backpressure", "restore", "timing", "profile", "pool", "pool-lifecycle", "settlement", "physical-recovery", "control-restore", "journey", "history"), default="requests",
+    parser.add_argument("--suite", choices=("requests", "protection", "service", "runtime", "worker", "startup", "pods", "pod-http", "authority", "bootstrap", "clocks", "backpressure", "restore", "timing", "profile", "pool", "pool-lifecycle", "settlement", "physical-recovery", "control-restore", "journey", "history"), default="requests",
                         help="MQ-02, service, runtime API, or worker process/fault qualification checks")
     parser.add_argument("--aws-recovery-artifacts", type=Path,
                         help="Opt in to one disposable personal AWS host failure using a new private directory")
@@ -219,7 +221,7 @@ def main():
         parser.error("The pinned security source's src directory is required")
     root = Path(__file__).resolve().parents[1]
     args.artifacts.mkdir(parents=True, mode=0o700, exist_ok=False)
-    run = {"requests": "mq02-", "service": "mq03-", "runtime": "mq03-runtime-",
+    run = {"requests": "mq02-", "protection": "protection-parity-", "service": "mq03-", "runtime": "mq03-runtime-",
            "worker": "mq04-worker-", "startup": "worker-startup-", "pods": "worker-pods-", "pod-http": "worker-http-", "authority": "authority-read-", "bootstrap": "database-bootstrap-", "clocks": "clock-observation-", "backpressure": "lookup-backpressure-", "restore": "restore-snapshot-", "timing": "cutover-timing-", "profile": "worker-profile-", "pool": "control-pool-", "pool-lifecycle": "pool-lifecycle-", "settlement": "effect-settlement-", "physical-recovery": "physical-recovery-", "control-restore": "control-restore-", "journey": "workspace-journey-", "history": "change-history-"}[args.suite] + uuid4().hex
     container, network = "sova-" + run, "sova-network-" + run
     report = {"run_id": run, "image_id": args.image, "shared_environment_used": False,
@@ -252,6 +254,12 @@ def main():
     if args.suite == "requests":
         tests.append("tests/integration/test_order_arrivals.py")
         measured_sources.append(root / tests[-1])
+    if args.suite == "protection":
+        tests = ["tests/integration/test_live_postgres_protection_parity.py",
+                 "tests/security/integration/test_postgres_protection_parity.py",
+                 "tests/integration/test_postgres_tls_protection_probe.py"]
+        measured_sources.extend([*(root / test for test in tests), root / "tests/postgres_fixtures.py",
+                                 root / "src/sova/adapters/tls_protection_probe.py"])
     if args.suite in ("service", "runtime", "worker", "startup"):
         tests.extend(("tests/integration/test_service_api.py",
                       "tests/integration/test_workspace_api.py",
@@ -482,7 +490,8 @@ def main():
         report["architecture"] = info["Architecture"]
         with tempfile.TemporaryDirectory(prefix="sova-mq02-tls-") as temp:
             tls = Path(temp)
-            certificates(tls)
+            fixture_names = ("source-db.sova.test", "target-db.sova.test") if args.suite == "protection" else (None, None)
+            certificates(tls, peer_hostname=fixture_names[0])
             docker("network", "create", "--label", "sova.qualification=" + run, network)
             network_created = report["network_created"] = True
             report["network_mode"] = "run-owned bridge; published on loopback only"
@@ -543,10 +552,10 @@ def main():
             env.update(PYTHONPATH=str(root / "src") + os.pathsep + str(args.security_source.resolve()),
                        AWS_EC2_METADATA_DISABLED="true", SOVA_TEST_POSTGRES_DSN=dsn,
                        SOVA_TEST_QUALIFICATION_ARTIFACTS=str(args.artifacts.resolve()))
-            if args.suite == "control-restore":
+            if args.suite in ("control-restore", "protection"):
                 restore_tls = tls / "restore"
                 restore_tls.mkdir(mode=0o700)
-                certificates(restore_tls)
+                certificates(restore_tls, peer_hostname=fixture_names[1])
                 restore_attempted = True
                 restored_dsn = start_database(restore_container, "sova-persistence-target-test", "sova_target_test", restore_tls)
                 deadline = time.monotonic() + 45
@@ -562,6 +571,8 @@ def main():
                 env.update(SOVA_TEST_SECOND_POSTGRES_DSN=restored_dsn, SOVA_TEST_CONTROL_SOURCE_CONTAINER=container,
                            SOVA_TEST_CONTROL_RESTORE_CONTAINER=restore_container, SOVA_TEST_CONTROL_RUN=run,
                            SOVA_TEST_CONTROL_DOCKER_CONTEXT=os.environ.get("DOCKER_CONTEXT", ""))
+                if args.suite == "protection":
+                    env["SOVA_TEST_LIVE_PROTECTION"] = "1"
             if args.pool_source:
                 env['PYTHONPATH'] += os.pathsep + str(args.pool_source.resolve())
             if args.aws_recovery_artifacts:
