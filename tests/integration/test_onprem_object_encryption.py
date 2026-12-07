@@ -263,17 +263,21 @@ def verify_agent_during_expiry(cipher, token, identity, content, ciphertext, *, 
         return
     seconds = int(raw_seconds)
     path = Path(os.environ["SOVA_TEST_AGENT_SOAK_REPORT"])
-    if not 45 <= seconds <= 7200 or not path.is_absolute() or path.exists():
+    if not 45 <= seconds <= 28800 or not path.is_absolute() or path.exists():
         pytest.fail("Bounded native Agent run duration and a fresh absolute report path required")
     began = time.monotonic()
     previous = token.read_bytes()
     rounds = changes = unavailable = 0
+    failures = {}
+    last_round = began
+    max_probe_gap = 0.0
     state = "running"
 
     def record():
         result = {"state": state, "planned_seconds": seconds, "elapsed_seconds": int(time.monotonic() - began),
                   "successful_rounds": rounds, "unavailable_rounds": unavailable, "credential_changes_observed": changes,
-                  "s3_attachment_rounds": check_objects is not None}
+                  "s3_attachment_rounds": check_objects is not None, "unavailable_by_step": failures,
+                  "maximum_probe_gap_seconds": round(max_probe_gap, 3)}
         temporary = path.with_suffix(".tmp")
         with temporary.open("x", encoding="utf-8") as output:
             os.fchmod(output.fileno(), 0o600)
@@ -283,24 +287,33 @@ def verify_agent_during_expiry(cipher, token, identity, content, ciphertext, *, 
 
     record()
     try:
-        while time.monotonic() < began + seconds:
-            current = token.read_bytes()
-            if current != previous:
-                changes += 1
-                previous = current
+        while (observed := time.monotonic()) < began + seconds:
+            max_probe_gap = max(max_probe_gap, observed - last_round)
+            last_round = observed
+            step = "agent_token_read"
             try:
+                current = token.read_bytes()
+                if current != previous:
+                    changes += 1
+                    previous = current
+                step = "existing_ciphertext"
                 assert cipher.decrypt(identity, ciphertext) == content
+                step = "new_ciphertext"
                 assert cipher.decrypt(identity, cipher.encrypt(identity, content)) == content
                 if check_objects is not None:
+                    step = "attachment_roundtrip"
                     check_objects(rounds)
                 rounds += 1
-            except ObjectUnavailable:
+            except (ObjectUnavailable, OSError):
                 unavailable += 1
+                failures[step] = failures.get(step, 0) + 1
             record()
             remaining = began + seconds - time.monotonic()
             if remaining > 0:
                 time.sleep(min(12, remaining))
+        max_probe_gap = max(max_probe_gap, time.monotonic() - last_round)
         assert changes >= 1 and unavailable == 0
+        assert max_probe_gap <= 30, "Agent soak has an unobserved interval"
     except BaseException:
         state = "failed"
         record()
