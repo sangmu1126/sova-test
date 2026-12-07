@@ -27,7 +27,7 @@ from contextlib import contextmanager
 import threading
 import time
 
-from psycopg import pq
+from psycopg import OperationalError, pq
 
 from sova.domain.contracts import ContractError
 
@@ -48,7 +48,7 @@ class ReusedConnections:
             kept = self._idle.pop(database, None)
         if kept is not None:
             conn, since = kept
-            usable = (not conn.closed and conn.info.transaction_status
+            usable = (not conn.closed and not conn.broken and conn.info.transaction_status
                       == pq.TransactionStatus.IDLE
                       and self.clock() - since <= self.max_idle_seconds)
             if usable:
@@ -63,9 +63,10 @@ class ReusedConnections:
         return conn
 
     def _keep(self, database, conn):
+        if conn.closed or conn.broken:
+            conn.close()
+            return
         try:
-            if conn.closed or conn.broken:
-                return
             conn.autocommit = True
             conn.execute("DISCARD ALL")
             conn.autocommit = False
@@ -84,12 +85,24 @@ class ReusedConnections:
         try:
             yield conn
         except BaseException:
-            if not conn.closed:
-                conn.rollback()
-            self._keep(database, conn)
+            try:
+                if not conn.closed and not conn.broken:
+                    conn.rollback()
+            except Exception:  # Preserve the consumer's exception if the DB has disconnected.
+                conn.close()
+            else:
+                self._keep(database, conn)
             raise
-        if not conn.closed:
-            conn.commit()
+        try:
+            if conn.broken:
+                raise OperationalError("PostgreSQL connection lost before transaction completion")
+            if not conn.closed:
+                conn.commit()
+        except BaseException:
+            # Commit may have reached the server. Discard the session and let
+            # the caller reconcile the effect without automatically reopening it.
+            conn.close()
+            raise
         self._keep(database, conn)
 
     def __call__(self, database):

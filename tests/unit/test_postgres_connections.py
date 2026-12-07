@@ -3,7 +3,7 @@
 import pytest
 
 from sova.adapters.postgres_connections import ReusedConnections
-from psycopg import pq
+from psycopg import OperationalError, pq
 
 
 class Conn:
@@ -65,10 +65,7 @@ def test_an_error_rolls_back_and_a_broken_session_is_dropped():
     conn.broken = True
     with connections("db") as again:
         pass
-    assert again is conn  # handed out, then dropped on return
-    with connections("db") as fresh:
-        pass
-    assert fresh is not conn and len(made) == 2
+    assert again is not conn and conn.closed and len(made) == 2
 
 
 def test_idle_or_unfinished_sessions_are_never_handed_out():
@@ -96,3 +93,42 @@ def test_one_idle_connection_per_database_and_close_ends_them():
         pass
     connections.close()
     assert all(c.closed for c in made)
+
+
+
+def test_a_lost_commit_acknowledgment_discards_the_session_without_retry(monkeypatch):
+    connections, made = pool()
+    with pytest.raises(ConnectionError, match="commit acknowledgment"):
+        with connections("db") as first:
+            def commit():
+                raise ConnectionError("commit acknowledgment lost")
+
+            monkeypatch.setattr(first, "commit", commit)
+    assert first.closed
+    with connections("db") as second:
+        assert second is not first
+    assert len(made) == 2 and not first.statements
+
+
+def test_a_failed_rollback_does_not_mask_the_application_error(monkeypatch):
+    connections, made = pool()
+    with pytest.raises(ValueError, match="invalid operation"):
+        with connections("db") as conn:
+            def rollback():
+                raise ConnectionError("rollback connection lost")
+
+            monkeypatch.setattr(conn, "rollback", rollback)
+            raise ValueError("invalid operation")
+    assert conn.closed
+    with connections("db") as next_connection:
+        assert next_connection is not conn
+    assert len(made) == 2
+
+
+
+def test_a_connection_lost_inside_a_session_cannot_return_success():
+    connections, _ = pool()
+    with pytest.raises(OperationalError, match="lost before transaction completion"):
+        with connections("db") as conn:
+            conn.broken = True
+    assert conn.closed and conn.commits == 0
