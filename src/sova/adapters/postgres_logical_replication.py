@@ -102,9 +102,9 @@ class PostgresLogicalReplicationAdapter(PostgresOfflineCopyAdapter):
     def _slot(self):
         with self.connect(self.source_db) as conn:
             row = conn.execute(
-                "SELECT active, confirmed_flush_lsn::text FROM pg_replication_slots "
+                "SELECT active, confirmed_flush_lsn::text, plugin FROM pg_replication_slots "
                 "WHERE slot_name=%s AND database=%s", (self.name, self.source_db)).fetchone()
-        return None if row is None else {"active": row[0], "confirmed_flush_lsn": row[1]}
+        return None if row is None else {"active": row[0], "confirmed_flush_lsn": row[1], "plugin": row[2]}
 
     def _subscription(self):
         with self.connect(self.target_db) as conn:
@@ -131,12 +131,15 @@ class PostgresLogicalReplicationAdapter(PostgresOfflineCopyAdapter):
     def _start_sync(self):
         if self._wal_level() != "logical" or self._without_identity():
             return  # nothing is created; the readback reports why
+        slot = self._slot()
+        if slot is not None and slot["plugin"] != "pgoutput":
+            raise ContractError("The logical replication slot is not registered with pgoutput")
         tables = sql.SQL(", ").join(sql.Identifier(t) for t, _ in self.tables)
         with self._autocommit("source") as source:
             if self._publication() is None:
                 source.execute(sql.SQL("CREATE PUBLICATION {} FOR TABLE {}").format(
                     sql.Identifier(self.name), tables))
-            if self._slot() is None:
+            if slot is None:
                 # Creating a slot waits for running transactions; never hang on one.
                 source.execute(sql.SQL("SET statement_timeout = {}").format(
                     sql.Literal(int(self.sync_wait_seconds * 1000))))
@@ -167,7 +170,7 @@ class PostgresLogicalReplicationAdapter(PostgresOfflineCopyAdapter):
         publication, slot, subscription = self._publication(), self._slot(), self._subscription()
         tables = sorted(t for t, _ in self.tables)
         holds = (wal_level == "logical" and not missing and publication == tables
-                 and slot is not None and subscription is not None
+                 and slot is not None and slot["plugin"] == "pgoutput" and subscription is not None
                  and subscription["enabled"] and subscription["slot"] == self.name
                  and subscription["publications"] == [self.name]
                  and all(s == _READY for s in subscription["tables"].values()))
@@ -177,28 +180,36 @@ class PostgresLogicalReplicationAdapter(PostgresOfflineCopyAdapter):
             "subscription_tables": None if subscription is None else subscription["tables"]}
 
     # -- apply_final_changes -----------------------------------------------------
-    def _caught_up(self, position):
-        with self.connect(self.source_db) as conn:
-            row = conn.execute(
-                "SELECT confirmed_flush_lsn >= %s::pg_lsn FROM pg_replication_slots "
-                "WHERE slot_name=%s", (position, self.name)).fetchone()
+    def _confirmed_position(self, conn, position):
+        row = conn.execute(
+            "SELECT confirmed_flush_lsn >= %s::pg_lsn FROM pg_replication_slots "
+            "WHERE slot_name=%s AND database=current_database() AND plugin='pgoutput'",
+            (position, self.name)).fetchone()
         return bool(row and row[0])
+
+    def _caught_up(self, position):
+        with self._autocommit("source") as conn:
+            return self._confirmed_position(conn, position)
 
     def _apply_final_changes(self):
         if self._subscription() is not None:
-            with self.connect(self.source_db) as conn:
+            # Each poll sees a current slot position without repeated TLS setup.
+            with self._autocommit("source") as conn:
                 position = conn.execute("SELECT pg_current_wal_lsn()::text").fetchone()[0]
-            deadline = time.monotonic() + self.final_sync_wait_seconds
-            while not self._caught_up(position):
-                if time.monotonic() >= deadline:
-                    return  # left running for repair; the readback stays UNKNOWN
-                time.sleep(0.05)
+                deadline = time.monotonic() + self.final_sync_wait_seconds
+                while not self._confirmed_position(conn, position):
+                    if time.monotonic() >= deadline:
+                        return  # left running for repair; the readback stays UNKNOWN
+                    time.sleep(0.05)
         with self.connect(self.target_db) as target:
             self._copy_sequences(target)
         self.release_replication()
 
     def release_replication(self):
         """Remove this handoff's subscription, slot and publication (idempotent)."""
+        slot = self._slot()
+        if slot is not None and slot["plugin"] != "pgoutput":
+            raise ContractError("Cannot release a different logical replication slot")
         if self._subscription() is not None:
             with self._autocommit("target") as target:
                 name = sql.Identifier(self.name)
@@ -210,24 +221,27 @@ class PostgresLogicalReplicationAdapter(PostgresOfflineCopyAdapter):
                 target.execute(sql.SQL("DROP SUBSCRIPTION {}").format(name))
         deadline = time.monotonic() + self.session_wait_seconds
         while (slot := self._slot()) is not None:
+            if slot["plugin"] != "pgoutput":
+                raise ContractError("Cannot release a different logical replication slot")
+            if time.monotonic() >= deadline:
+                break  # still attached or changed; the readback reports the slot
             if not slot["active"]:
                 with self.connect(self.source_db) as source:
                     source.execute(
                         "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots "
-                        "WHERE slot_name=%s AND NOT active", (self.name,))
+                        "WHERE slot_name=%s AND database=current_database() AND plugin='pgoutput' AND NOT active",
+                        (self.name,))
                 continue
-            if time.monotonic() >= deadline:
-                break  # still attached; the readback reports the slot
             time.sleep(0.05)
         with self.connect(self.source_db) as source:
             source.execute(sql.SQL("DROP PUBLICATION IF EXISTS {}").format(
                 sql.Identifier(self.name)))
 
     def _check_apply_final_changes(self):
-        source, target = self._digests("source"), self._digests("target")
-        sequences = self._sequences("source"), self._sequences("target")
+        source, source_sequences = self._content_and_sequences("source")
+        target, target_sequences = self._content_and_sequences("target")
         released, detail = self.replication_released()
         rows = {t: [source[t]["rows"], target[t]["rows"]] for t in source}
-        return source == target and sequences[0] == sequences[1] and released, {
+        return source == target and source_sequences == target_sequences and released, {
             "rows": rows, "content_equal": source == target,
-            "sequences_equal": sequences[0] == sequences[1], "replication_left": detail}
+            "sequences_equal": source_sequences == target_sequences, "replication_left": detail}

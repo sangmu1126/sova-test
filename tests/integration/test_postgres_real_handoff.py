@@ -483,6 +483,23 @@ def test_equal_content_in_a_different_row_order_is_equal(business):
     assert observation.status == EffectStatus.APPLIED, observation.evidence
 
 
+def test_offline_copy_readback_rejects_changed_content_with_the_same_row_counts(business):
+    from postgres_business import Route
+
+    names = business["names"]
+    adapter, _ = pieces(business, "postgres-offline-copy", source="src", target="tgt", route=Route(names["src"]))
+    command = _command(adapter.adapter_id, "copy_content")
+    adapter.apply(command)
+    assert adapter.readback(command, datetime.now(UTC)).status == EffectStatus.APPLIED
+    with business["connect"](names["tgt"]) as conn:
+        assert conn.execute("UPDATE orders SET amount=amount+1").rowcount
+    held = adapter.readback(command, datetime.now(UTC))
+    assert held.status == EffectStatus.UNKNOWN
+    detail = held.evidence
+    assert detail["content_equal"] is False
+    assert all(source == target for source, target in detail["rows"].values())
+
+
 def test_final_sequence_check_includes_the_first_unissued_value(business):
     from postgres_business import Route
 

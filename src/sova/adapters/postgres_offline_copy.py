@@ -135,11 +135,12 @@ class PostgresOfflineCopyAdapter:
                 "AND datname=%s", (list(self.writer_roles), self._db(which))).fetchone()[0]
 
     def _digests(self, which):
-        out = {}
         with self.connect(self._db(which)) as conn:
-            for table, _ in self.tables:
-                out[table] = table_digest(conn, table)  # on the server: only the hash travels
-        return out
+            return self._table_digests(conn)
+
+    def _table_digests(self, conn):
+        # Compare on the servers: only row counts and hashes travel.
+        return {table: table_digest(conn, table) for table, _ in self.tables}
 
     def _structure(self, which):
         names = [t for t, _ in self.tables]
@@ -165,8 +166,17 @@ class PostgresOfflineCopyAdapter:
 
     def _sequences(self, which):
         with self.connect(self._db(which)) as conn:
-            return {name: list(read_sequence_state(conn, "public", name)) for (name,) in conn.execute(
-                "SELECT sequencename FROM pg_catalog.pg_sequences WHERE schemaname='public' ORDER BY sequencename")}
+            return self._sequence_states(conn)
+
+    @staticmethod
+    def _sequence_states(conn):
+        return {name: list(read_sequence_state(conn, "public", name)) for (name,) in conn.execute(
+            "SELECT sequencename FROM pg_catalog.pg_sequences WHERE schemaname='public' ORDER BY sequencename")}
+
+    def _content_and_sequences(self, which):
+        with self.connect(self._db(which)) as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            return self._table_digests(conn), self._sequence_states(conn)
 
     def _no_access(self, which, *, connect_too):
         statements = [sql.SQL("REVOKE {} ON ALL TABLES IN SCHEMA public FROM PUBLIC, {}").format(
@@ -309,17 +319,17 @@ class PostgresOfflineCopyAdapter:
     def _check_copy_content(self):
         source, target = self._digests("source"), self._digests("target")
         rows = {t: [source[t]["rows"], target[t]["rows"]] for t in source}
-        return all(a == b for a, b in rows.values()), {"rows": rows}
+        return source == target, {"rows": rows, "content_equal": source == target}
 
     def _verify_final_state(self):
         return None  # measurement only; the readback is the comparison
 
     def _check_verify_final_state(self):
-        source, target = self._digests("source"), self._digests("target")
-        sequences = self._sequences("source"), self._sequences("target")
-        return source == target and sequences[0] == sequences[1], {
+        source, source_sequences = self._content_and_sequences("source")
+        target, target_sequences = self._content_and_sequences("target")
+        return source == target and source_sequences == target_sequences, {
             "source": source, "target": target,
-            "sequences": {"source": sequences[0], "target": sequences[1]}}
+            "sequences": {"source": source_sequences, "target": target_sequences}}
 
     def _activate_target(self):
         self._require_source_fenced()
@@ -333,15 +343,18 @@ class PostgresOfflineCopyAdapter:
         ])
 
     def _check_activate_target(self):
-        target = self._can_write("target", (self.app_role,))
-        fenced, source = self._check_fence_source_writes()
-        connect = self._can_connect("target", (self.app_role,))[self.app_role]
         # A database grant does not override a cluster role's NOLOGIN. Never
         # change that global role attribute here: it may affect other databases.
         with self.connect(self.target_db) as conn:
-            role = conn.execute("SELECT rolcanlogin FROM pg_roles WHERE rolname=%s",
-                                (self.app_role,)).fetchone()
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            target = self._table_write_access(conn, (self.app_role,))
+            role = conn.execute(
+                "SELECT rolcanlogin, has_database_privilege(oid, current_database(), 'CONNECT') "
+                "FROM pg_roles WHERE rolname=%s", (self.app_role,),
+            ).fetchone()
         login = role is not None and role[0] is True
+        connect = role is not None and role[1] is True
+        fenced, source = self._check_fence_source_writes()
         return connect and login and all(target.values()) and fenced, {
             **source, "target_writable": target,
             "target_connectable": connect, "target_role_login": login}
