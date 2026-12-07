@@ -234,8 +234,16 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
         postgres_database, intake_roles, tmp_path, request, independent):
     b = independent_business(postgres_database[0]) if independent else request.getfixturevalue("http_business")
     strategy = "snapshot-cdc" if independent else "offline-copy"
+    use_control_pool = independent and os.environ.get("SOVA_TEST_INTAKE_CONTROL_POOL") == "1"
+    connect = None
+    if use_control_pool:
+        dsn, role = postgres_database
+        control = ReusedConnections(lambda _: psycopg.connect(dsn, user=role))
+        request.addfinalizer(control.close)
+        def connect():
+            return control("control")
     handoff = admitted_handoff(postgres_database, datetime.now(UTC) - timedelta(seconds=1),
-                               adjust=local_budgets, strategy=strategy)
+                               adjust=local_budgets, strategy=strategy, connection_factory=connect)
     route = Route(b["names"]["src"])
     tenant, run = handoff["tenant"], uuid4().hex
     scope = {"tenant_id": tenant, "run_id": run}
@@ -394,7 +402,7 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
                "matching_receipt_ids": settled == {key: order_id for key, (order_id, _) in rows.items()},
                "matching_committed_amounts": all(amount == Decimal("12.34") for _, amount in rows.values()),
                "independent_business_servers": independent, "strategy": strategy,
-               "handoff_admin_pool": use_admin_pool,
+               "handoff_admin_pool": use_admin_pool, "handoff_control_pool": use_control_pool,
                "independent_dispatch_processes": len(processes), "dispatcher_processes_cleaned_up": bool(processes),
                "both_sides": sorted({item.get("served_by", "unverified") for item in final.values()}),
                "accepted_while_old_writer_fenced": accepted_under_fence.is_set(), "handoff_state": str(final_state.state),

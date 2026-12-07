@@ -186,6 +186,8 @@ def main():
                         help="Launch two worker processes with distinct database logins for order arrivals")
     parser.add_argument("--intake-admin-pool", action="store_true",
                         help="Use the production PostgreSQL catalog's administrative connection pool for isolated order arrivals")
+    parser.add_argument("--intake-control-pool", action="store_true",
+                        help="Reuse tenant-scoped control-plane sessions in addition to the handoff admin pool")
     parser.add_argument("--case-filter", help="Select a named case within the suite; the run records the selection")
     parser.add_argument("--aws-recovery-artifacts", type=Path,
                         help="Opt in to one disposable personal AWS host failure using a new private directory")
@@ -225,6 +227,8 @@ def main():
         or args.case_filter != "logical-independent-servers"
     ):
         parser.error("Independent workers and administrative pooling require the isolated logical order intake case")
+    if args.intake_control_pool and not args.intake_admin_pool:
+        parser.error("The control pool comparison requires the administrative pool")
     witness_env = {}
     if args.local_object_witness:
         names = ("SOVA_TEST_S3_ENDPOINTS", "SOVA_TEST_S3_ROOT", "SOVA_TEST_S3_WRITERS")
@@ -798,6 +802,8 @@ def main():
                 env["SOVA_TEST_INDEPENDENT_DISPATCHERS"] = "1"
             if args.intake_admin_pool:
                 env["SOVA_TEST_INTAKE_ADMIN_POOL"] = "1"
+            if args.intake_control_pool:
+                env["SOVA_TEST_INTAKE_CONTROL_POOL"] = "1"
             if args.local_harbor_runtime:
                 env.update(SOVA_TEST_LOCAL_HARBOR_RUNTIME=str(args.local_harbor_runtime.resolve()),
                            DOCKER_CONTEXT=os.environ.get("DOCKER_CONTEXT", ""))
@@ -859,6 +865,8 @@ def main():
                                 raise RuntimeError("The independent order workers were not exercised and cleaned up")
                             if args.intake_admin_pool and outcomes.get("handoff_admin_pool") is not True:
                                 raise RuntimeError("The administrative connection pool was not exercised")
+                            if args.intake_control_pool and outcomes.get("handoff_control_pool") is not True:
+                                raise RuntimeError("The tenant-scoped control plane connection pool was not exercised")
                             if (not all(outcomes.get(key) is True for key in required)
                                     or outcomes.get("handoff_state", outcomes.get("cutover_state")) != "HANDOFF_COMPLETE"):
                                 raise RuntimeError(f"Independent intake evidence failed checks: {filename}")

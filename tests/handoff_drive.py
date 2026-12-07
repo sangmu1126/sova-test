@@ -25,6 +25,7 @@ from sova.domain.execution import QuiescenceProof, pending_digest
 from sova.domain.handoff_authority import EffectOutcome, HandoffState
 from sova.domain.operations import OperationRequest
 from sova.ports.execution import RecoveryRequired
+from sova.service.postgres_execution import data_measure
 
 OPERATION = "real-handoff"
 LEASE_SECONDS = 120  # bounded; renewed before every step
@@ -71,37 +72,12 @@ def drive(h, revision, plan, *, adapter, probes, other_db, scratch_db, operation
     doc = json.loads(revision.canonical)
     observed = {}  # step kind -> ledger observation time
 
+    measure_default = data_measure(probes, other_db=other_db, scratch_db=scratch_db,
+                                   placement=placement)
+
     def measure(obligation):
-        kind, oid = obligation["kind"], obligation["id"]
-        if measures and oid in measures:
-            return measures[oid](obligation)
-        if kind == "placement_evidence":
-            if placement is None:
-                return False, {"probe": "placement", "reason": "category_observer_unavailable"}
-            return placement(obligation["category"], frozenset(obligation["allowed_zones"]))
-        if kind == "return_target_check":
-            return probes.write_denied("target")
-        if oid == "fence.source_writes_denied" or kind == "stale_route_probe":
-            return probes.write_denied("source")
-        if kind == "final_content_comparison":
-            return probes.content_equal(oid.split(".", 1)[1])
-        if kind == "business_invariant":
-            return probes.order_effects_once()
-        if oid == "security.deny_cross_tenant_data_access":
-            return probes.cross_tenant_denied(other_db)
-        if oid == "security.verified_transport_encryption":
-            return probes.transport_encrypted("target")
-        if kind == "restore_drill" or oid == "security.tested_restore":
-            return probes.restore_drill(scratch_db)
-        if kind == "authority_readback":
-            return probes.single_writer()
-        if kind == "measured_budget":
-            end = "activate_target" if oid.endswith("write_admission_pause") else "commit_route"
-            spent = (observed[end] - observed["pause_admission"]).total_seconds() * 1000
-            return spent <= obligation["budget_ms"], {
-                "probe": "measured_budget", "spent_ms": round(spent, 3),
-                "budget_ms": obligation["budget_ms"]}
-        raise AssertionError(f"no probe for {oid}")
+        override = (measures or {}).get(obligation["id"])
+        return override(obligation) if override is not None else measure_default(obligation, observed)
 
     obligations = {o["id"]: o for o in doc["obligations"]}
     record = None
