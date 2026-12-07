@@ -96,6 +96,14 @@ Metal 실행은 로컬 TLS와 프로세스의 외부 IPv4·IPv6 연결 차단을
 
 추가 호출은 별도 승인을 받은 뒤에만 실행한다. [옵트인 실환경 시험](../../tests/integration/test_bedrock_text_personal_live.py)은 정확한 개인 계정, 전용 PostgreSQL, 비공개 시도 파일, 보존된 목적지 리전 목록을 요구한다. 시도 파일은 최초 전송 직전에 생성하며 같은 파일을 쓰는 실행은 다시 전송하지 않는다.
 
+## 실제 응답 검증 기록
+
+호출 예약과 검증한 응답을 따로 기록한다. 플랫폼은 응답 형식·모델·정책을 다시 확인한 뒤 같은 앱·요청·배포·정책의 예약에 검증 시각을 추가한다. PostgreSQL 시각으로 유효기간을 검사한다. 결과 검증 기록이 저장되어야 응답을 전달하며, 저장 뒤 권한과 기한을 한 번 더 확인한다.
+
+호출 예약만 남은 요청은 공급자가 처리했는지 확정할 수 없다. 같은 요청 키로 공급자를 다시 호출하지 않으며, 오래된 예약에는 검증 기록을 소급하지 않는다. 검증 시각은 서버에서 응답을 확인한 근거다. 응답 전달과 사용자 수신은 별도로 확인한다. 원장에는 프롬프트, 응답 본문, 자격증명 또는 본문의 해시를 보관하지 않는다.
+
+실제 TLS PostgreSQL과 로컬 HTTPS 모델 시험 경로에서 정상 응답·리디렉션 거부·검증 기록 저장 실패·같은 요청 재시도 거부·타 테넌트 조회 거부를 확인했다. AI 시험 46개를 통과했고 외부 공급자 1건과 별도 모델을 쓰는 2건은 이번 실행에서 제외했다. 원본은 `local-dev-records/sova-ai-response-receipts-20261207-ANMcON`에 있다.
+
 ## Gemini Enterprise Agent Platform의 관할 고정 텍스트 경로
 
 `vertex-gemini`의 등록에는 프로젝트, `eu` 또는 `us`, 첫 번째로 지원하는 Gemini 3 계열 텍스트 모델, 정확한 응답 모델 버전, 고정 CA 지문과 자격 파일을 넣는다. URL은 제품이 계산한다. 예를 들어 `eu`는 `aiplatform.eu.rep.googleapis.com`의 `generateContent`에만 연결한다. 처리 위치의 등록 근거는 해당 관할 하나와 일치해야 한다. 네트워크 경로·저장·로그·지원 접근은 고객 정책과 별도로 확인한다. 이번 범위에 전역·아시아 단일 리전 추론은 포함하지 않았다. [관할별 엔드포인트](https://docs.cloud.google.com/gemini-enterprise-agent-platform/resources/locations) · [Google 데이터 레지던시](https://docs.cloud.google.com/gemini-enterprise-agent-platform/resources/data-residency)
