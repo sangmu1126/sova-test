@@ -118,8 +118,8 @@ def publish_program_observation(lifecycle, registrations, application, spec, env
         if current is None or current.digest != spec["contract_sha256"]:
             raise ContractError("The registered service contract no longer matches")
         program = programs._get_program(conn, application, spec["program_sha256"])
-        if not _registered_run_matches(program, spec):
-            raise ContractError("Registration differs from the compiled migration run")
+        if not _registered_program_matches(program, spec):
+            raise ContractError("Registration differs from the compiled migration run or verifier channels")
         item = next((r.obligation for r in program.requirements if r.obligation.obligation_id == record.obligation_id), None)
         now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
         if (item is None or record.scope != item.scope or record.verifier_version != item.verifier_version
@@ -223,11 +223,12 @@ def _run_verification(programs, lifecycle, application, program, run, report, ob
     return dict(result, status="verified", reason=None, phase_receipts=receipts)
 
 
-def _registered_run_matches(program, spec):
-    return program.run_digest is None or (
-        "run" in spec and program_run_digest(spec["run"]) == program.run_digest
+def _registered_program_matches(program, spec):
+    return (
+        (program.service_contract_digest is None or spec["contract_sha256"] == program.service_contract_digest)
+        and (not program.verifier_issuers or spec["issuers"] == dict(program.verifier_issuers))
+        and (program.run_digest is None or ("run" in spec and program_run_digest(spec["run"]) == program.run_digest))
     )
-
 
 def read_program_observation(lifecycle, registrations, application, spec, *, clock):
     try:
@@ -237,7 +238,7 @@ def read_program_observation(lifecycle, registrations, application, spec, *, clo
             return unavailable()
         programs = PostgresMigrationProgramRepository(lifecycle)
         program = programs.get_program(application, spec["program_sha256"])
-        if not _registered_run_matches(program, spec) or not program.issued_at <= utc(clock()) < program.valid_until:
+        if not _registered_program_matches(program, spec) or not program.issued_at <= utc(clock()) < program.valid_until:
             return unavailable()
         availability = before.document["spec"]["availability"]
         envelopes, completions = _envelopes(lifecycle, application, _channels(program, issuers), spec, availability)

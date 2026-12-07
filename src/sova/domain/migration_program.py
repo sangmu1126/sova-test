@@ -246,6 +246,8 @@ class MigrationProgram:
     valid_until: datetime
     requirements: tuple[ProgramRequirement, ...]
     run_digest: str | None = None
+    verifier_issuers: tuple[tuple[str, str], ...] = ()
+    service_contract_digest: str | None = None
 
     def __post_init__(self):
         a, b = self.source_scope, self.target_scope
@@ -285,6 +287,22 @@ class MigrationProgram:
                 or not requirement.obligation.required
             ):
                 raise ContractError("Program cannot weaken or cross required scope")
+        channels = self.verifier_issuers
+        if type(channels) is not tuple:
+            raise ContractError("Immutable verifier channels required")
+        if bool(channels) != (self.service_contract_digest is not None):
+            raise ContractError("A pinned contract and verifier channels must be provided together")
+        if channels:
+            digest(self.service_contract_digest)
+            if (self.run_digest is None or len(channels) > 64
+                    or any(type(item) is not tuple or len(item) != 2 for item in channels)):
+                raise ContractError("Verifier channels must belong to a pinned migration run")
+            for verifier, issuer in channels:
+                identifier(verifier, "verifier version")
+                identifier(issuer, "issuer")
+            if (tuple(sorted(channels)) != channels or len({key for key, _ in channels}) != len(channels)
+                    or {key for key, _ in channels} != {item.obligation.verifier_version for item in self.requirements}):
+                raise ContractError("One configured issuer for each program verifier required")
         by_id = {r.obligation.obligation_id: r for r in self.requirements}
         for area, name, gate, verifier, _ in _SPECIFICATIONS:
             row = by_id.get(f"{area}:{name}")
@@ -304,7 +322,9 @@ class MigrationProgram:
         from dataclasses import asdict
 
         return {
-            "schema_version": 1 if self.run_digest is None else 2,
+            "schema_version": 3 if self.verifier_issuers else (2 if self.run_digest is not None else 1),
+            **({"verifier_issuers": dict(self.verifier_issuers),
+                "service_contract_digest": self.service_contract_digest} if self.verifier_issuers else {}),
             **({"run_digest": self.run_digest} if self.run_digest is not None else {}),
             "source_scope": asdict(self.source_scope),
             "target_scope": asdict(self.target_scope),
@@ -385,7 +405,11 @@ class MigrationProgram:
         }
 
 
-def six_area_program(source_scope, target_scope, revisions, *, issued_at, valid_until, run=None):
+def six_area_program(source_scope, target_scope, revisions, *, issued_at, valid_until,
+                     run=None, issuers=None, service_contract_digest=None):
+    if issuers is not None and (type(issuers) is not dict or not issuers or len(issuers) > 64
+                                or any(type(key) is not str for key in issuers)):
+        raise ContractError("An issuer mapping for all program verifiers is required")
     return MigrationProgram(
         source_scope,
         target_scope,
@@ -401,6 +425,8 @@ def six_area_program(source_scope, target_scope, revisions, *, issued_at, valid_
             for area, name, gate, verifier, objective in _SPECIFICATIONS
         ),
         run_digest=program_run_digest(run) if run is not None else None,
+        verifier_issuers=tuple(sorted(issuers.items())) if issuers else (),
+        service_contract_digest=service_contract_digest,
     )
 
 
@@ -427,6 +453,8 @@ def bind_program_observation(program, contract_sha256, obligation_id, observatio
         raise ContractError("A stored migration program and a measured observation are required")
     if not any(item.obligation.obligation_id == obligation_id for item in program.requirements):
         raise ContractError("Observation does not belong to this migration program")
+    if program.service_contract_digest is not None and program.service_contract_digest != digest(contract_sha256):
+        raise ContractError("Observation differs from the compiled service contract")
     if program.run_digest is not None and (run is None or program_run_digest(run) != program.run_digest):
         raise ContractError("Observation differs from the compiled migration run")
     document = {

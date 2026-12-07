@@ -256,6 +256,23 @@ class ControlPlane:
         return read_program_observation(self._lifecycle(tenant), self._registrations(tenant),
                                         application_id, spec, clock=self.clock)
 
+    def register_migration_program(self, principal, application_id, program_digest, body):
+        from sova.adapters.migration_codec import decode_migration_program
+        from sova.adapters.postgres_migration_programs import PostgresMigrationProgramRepository
+
+        tenant = self._require(principal, Role.REGISTRAR)
+        application = identifier(application_id, "application_id")
+        if type(body) is not dict or set(body) != {"program"}:
+            raise ContractError("One compiled migration program is required")
+        program = decode_migration_program(body["program"])
+        if (program.source_scope.tenant_id, program.source_scope.application_id) != (tenant, application):
+            raise Forbidden("Migration program scope differs from the path")
+        if not program.verifier_issuers or program.fingerprint != program_digest:
+            raise ContractError("Compiled program, contract, run and verifier channels must match the registration")
+        PostgresMigrationProgramRepository(self._lifecycle(tenant)).save_program(program, actor_id=principal.subject)
+        return {"program_sha256": program.fingerprint, "service_contract_sha256": program.service_contract_digest,
+                "run_sha256": program.run_digest, "execution_authorized": False}
+
     def publish_migration_observation(self, principal, application_id, reader, body):
         from sova.service.program_observation import publish_program_observation
 

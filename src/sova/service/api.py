@@ -130,6 +130,10 @@ def create_app(plane, authenticate, *, ready=lambda: True, operational_reads=Non
     def migration_readiness(application: str, who=Depends(principal)):
         return plane.migration_readiness(who, application, operational_reads)
 
+    @app.put("/v1/tenants/{tenant}/applications/{application}/migration-programs/{program_digest}")
+    def register_migration_program(application: str, program_digest: str, body: dict = Body(...), who=Depends(principal)):
+        return plane.register_migration_program(who, application, program_digest, body)
+
     @app.post("/v1/tenants/{tenant}/applications/{application}/migration-observations", status_code=201)
     def publish_migration_observation(application: str, body: dict = Body(...), who=Depends(principal)):
         return plane.publish_migration_observation(who, application, operational_reads, body)

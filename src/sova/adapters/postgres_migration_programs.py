@@ -13,7 +13,7 @@ from sova_security.adapters.signed_evidence_codec import decode_envelope
 from sova.adapters.ed25519_evidence import Ed25519EvidenceVerifier
 from sova.adapters.migration_codec import decode_migration_program
 from sova.adapters.postgres_evidence_observations import evidence_channel_key, lock_app_evidence
-from sova.adapters.postgres_registrations import lock_service_contract
+from sova.adapters.postgres_registrations import PostgresRegistrations, lock_service_contract
 from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
 from sova.application.migration_phases import (
     MigrationPhase,
@@ -36,6 +36,16 @@ class PostgresMigrationProgramRepository:
         identifier(actor_id, "program publisher")
         self.lifecycle.require_scope(program.source_scope)
         with self.lifecycle.transaction() as conn:
+            if program.service_contract_digest is not None:
+                application = program.source_scope.application_id
+                lock_service_contract(conn, self.tenant_id, application, shared=True)
+                now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+                registered = PostgresRegistrations(self.lifecycle.connect, tenant_id=self.tenant_id)._current(
+                    conn, "service_contract", application,
+                )
+                if (registered is None or registered.digest != program.service_contract_digest
+                        or not program.issued_at <= now < program.valid_until):
+                    raise ContractError("Program needs a current pinned service contract and validity")
             inserted = conn.execute(
                 "INSERT INTO sova_control.migration_programs(tenant_id,application_id,program_digest,document,issued_at,valid_until,created_by) VALUES(%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING program_digest",
                 (
@@ -97,7 +107,7 @@ class PostgresMigrationProgramRepository:
                 lock_app_evidence(conn, self.tenant_id, app, shared=True)
                 now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
                 accepted = self._current_phase_proofs(binding, evidence, now)
-                self._require_current_run_signatures(conn, app, evidence, accepted)
+                self._require_current_run_signatures(conn, binding, evidence, accepted)
             return run_digest
 
     def _require_evidence(self, conn, binding, evidence, *, operation_id=None):
@@ -137,7 +147,8 @@ class PostgresMigrationProgramRepository:
         runs = []
         for obligation, artifact_digest, contract, artifact, availability in rows:
             document = json_document(artifact, 65536)
-            if (sha256(artifact.encode()).hexdigest() != artifact_digest
+            if ((binding.program.service_contract_digest is not None and contract != binding.program.service_contract_digest)
+                    or sha256(artifact.encode()).hexdigest() != artifact_digest
                     or not matches_program_observation(
                         document, program_sha256, contract, obligation,
                         require_client_receipts=obligation in receipts_due, availability=availability,
@@ -181,7 +192,8 @@ class PostgresMigrationProgramRepository:
             raise ContractError("Phase requires current passing evidence")
         return {d.evidence_id for d in required}
 
-    def _require_current_run_signatures(self, conn, application, evidence, accepted):
+    def _require_current_run_signatures(self, conn, binding, evidence, accepted):
+        application = binding.plan.application_id
         records = {item.evidence_id: item for item in evidence if item.evidence_id in accepted}
         rows = conn.execute(
             """SELECT evidence_id,issuer_id,key_id,digest,document
@@ -191,6 +203,10 @@ class PostgresMigrationProgramRepository:
         ).fetchall()
         if len(rows) != len(accepted):
             raise ContractError("The run has missing signed evidence at completion")
+        pinned_issuers = dict(binding.program.verifier_issuers)
+        if pinned_issuers and any(pinned_issuers.get(records[evidence_id].verifier_version) != issuer
+                                  for evidence_id, issuer, *_ in rows):
+            raise ContractError("Phase evidence was signed by another verifier channel")
         channels = [{"id": evidence_id, "issuer": issuer,
                      "channel": evidence_channel_key(records[evidence_id].obligation_id, records[evidence_id].scope, issuer)}
                     for evidence_id, issuer, *_ in rows]
@@ -341,7 +357,7 @@ class PostgresMigrationProgramRepository:
             accepted = self._current_phase_proofs(binding, evidence, database_now)
             if run_digest is not None:
                 lock_app_evidence(conn, self.tenant_id, plan.application_id, shared=True)
-                self._require_current_run_signatures(conn, plan.application_id, evidence, accepted)
+                self._require_current_run_signatures(conn, binding, evidence, accepted)
                 _, database_now = ownership.require_current(conn, lease)
             if completion.verified_until > min(
                 plan.valid_until, saved.approval.valid_until, lease.valid_until,

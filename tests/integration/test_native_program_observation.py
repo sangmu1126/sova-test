@@ -270,15 +270,16 @@ def test_native_readiness_verifies_one_run_and_its_completed_phases(service, now
     expiry = now + timedelta(minutes=10)
     run = {"run_id": "trial-one", "cutover_operation_id": "cutover-one", "postcheck_operation_id": "postcheck-one"}
     base = six_area_program(source, target, revisions, issued_at=now - timedelta(seconds=1), valid_until=expiry, run=run)
+    signer = Ed25519EvidenceSigner(Ed25519PrivateKey.generate(), issuer_id="run-verifier", key_id="test-key")
     client_obligation = VerificationObligation(
         "migration:client-receipts", target, Gate.POSTFLIGHT, CLIENT_COMPLETION_VERIFIER,
     )
-    program = replace(base, requirements=base.requirements + (
-        ProgramRequirement(MigrationArea.MIGRATION, client_obligation, "Independent client completion"),
-    ))
-    signer = Ed25519EvidenceSigner(Ed25519PrivateKey.generate(), issuer_id="run-verifier", key_id="test-key")
-    obligations = tuple(req.obligation for req in program.requirements)
+    requirements = base.requirements + (ProgramRequirement(MigrationArea.MIGRATION, client_obligation,
+                                                           "Independent client completion"),)
+    obligations = tuple(req.obligation for req in requirements)
     verifiers = tuple(o.verifier_version for o in obligations)
+    program = replace(base, requirements=requirements, service_contract_digest=registered.digest,
+                      verifier_issuers=tuple(sorted(dict.fromkeys(verifiers, signer.issuer_id).items())))
     trust = VerifierTrust(signer.issuer_id, signer.key_id, signer.public_key_hex, (target,), verifiers,
                          now - timedelta(seconds=3), expiry)
     PostgresVerifierRegistry(service["connect"], tenant_id=tenant, application_id=app).publish(
@@ -287,7 +288,28 @@ def test_native_readiness_verifies_one_run_and_its_completed_phases(service, now
     lifecycle = PostgresLifecycleRepository(service["connect"], tenant_id=tenant)
     programs = PostgresMigrationProgramRepository(lifecycle)
     operations = PostgresOperationRepository(lifecycle)
-    programs.save_program(program, actor_id="program-publisher")
+    issuer = Issuer()
+    auth = BearerAuthenticator(issuer=ISSUER, audience=AUDIENCE, fetch_jwks=issuer.jwks)
+    registration_base = f"/v1/tenants/{tenant}/applications/{app}/migration-programs/"
+    with TestClient(create_app(plane, auth)) as client:
+        registrar = issuer.token(tenant, "registrar")
+        registration = {"program": program.document}
+        assert client.put(registration_base + program.fingerprint, headers=issuer.token(tenant, "attestor"),
+                          json=registration).status_code == 403
+        assert client.put(registration_base.replace(f"/{app}/", "/other-app/") + program.fingerprint,
+                          headers=registrar, json=registration).status_code == 403
+        wrong_contract = replace(program, service_contract_digest="f" * 64)
+        assert client.put(registration_base + wrong_contract.fingerprint, headers=registrar,
+                          json={"program": wrong_contract.document}).status_code == 422
+        assert client.put(registration_base + "0" * 64, headers=registrar, json=registration).status_code == 422
+        for _ in range(2):
+            response = client.put(registration_base + program.fingerprint, headers=registrar, json=registration)
+            assert response.status_code == 200, response.text
+            assert response.json() == {"program_sha256": program.fingerprint, "service_contract_sha256": registered.digest,
+                                       "run_sha256": program_run_digest(run), "execution_authorized": False}
+    with lifecycle.transaction() as conn:
+        assert conn.execute("""SELECT count(*) FROM sova_control.lifecycle_audit
+            WHERE action='migration_program_created' AND record_id=%s""", (program.fingerprint,)).fetchone() == (1,)
     phases = {}
     for phase in (MigrationPhase.CUTOVER, MigrationPhase.POSTCHECK):
         step = PlanStep(str(phase), target, "test-ingress", "set_ingress", '{"blocked":true}', "readback")
@@ -345,8 +367,6 @@ def test_native_readiness_verifies_one_run_and_its_completed_phases(service, now
             "issuers": dict.fromkeys(verifiers, signer.issuer_id), "run": run}
     reader = OperationalReadModels([{"tenant_id": tenant, "application_id": app, "health": None,
                                     "cost": None, "migration_program": spec}])
-    issuer = Issuer()
-    auth = BearerAuthenticator(issuer=ISSUER, audience=AUDIENCE, fetch_jwks=issuer.jwks)
     url = f"/v1/tenants/{tenant}/applications/{app}/migration-readiness"
     publish_url = url.replace("migration-readiness", "migration-observations")
     headers = issuer.token(tenant, "auditor")
@@ -384,6 +404,19 @@ def test_native_readiness_verifies_one_run_and_its_completed_phases(service, now
         with lifecycle.transaction() as conn:
             assert conn.execute("""SELECT count(*) FROM sova_control.lifecycle_audit
                                    WHERE action='migration_observation_published'""").fetchone() == (25,)
+        foreign_signer = Ed25519EvidenceSigner(Ed25519PrivateKey.generate(), issuer_id="other-verifier", key_id="test-key")
+        other_trust = replace(trust, issuer_id=foreign_signer.issuer_id, public_key_hex=foreign_signer.public_key_hex)
+        PostgresVerifierRegistry(service["connect"], tenant_id=tenant, application_id=app).publish(
+            VerifierTrustChange(tenant, app, 1, other_trust, "requester", "approver", "another trusted verifier", now, expiry),
+        )
+        wrong_channel = replace(initial, evidence_id="foreign-channel")
+        wrong_envelope = foreign_signer.sign(wrong_channel, issued_at=wrong_channel.observed_at)
+        assert client.post(publish_url, headers=publisher,
+                           json={"envelope": wrong_envelope.document, "artifact": stored}).status_code == 422
+        signed.save_envelope(wrong_envelope)
+        with pytest.raises(ContractError, match="another verifier channel"):
+            programs.require_evidence(phases[MigrationPhase.CUTOVER][0], (wrong_channel, *evidence[1:]),
+                                      operation_id=run["cutover_operation_id"])
         assert read()["reason"] == "cutover_unverified"
         other_run = publish(obligations[0], 2, run | {"run_id": "foreign-run"})
         assert read()["reason"] == "evidence_missing"
