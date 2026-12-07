@@ -50,7 +50,7 @@
 | 같은 실행기의 `hybrid-aws` | 실행 전용 개인 EKS → 이 Mac RKE2, 두 PostgreSQL·진입점 전환 | 등록한 경로의 제한된 stop-and-copy다. 2,000행 상한이며 CDC·무중단 자격이 아니다. |
 | `demo/onprem_response` | 이전 무상태 시험앱의 격리·대체·재검증·복귀 | [2026-11-08 인수 범위](docs/workload-response-acceptance.md). 고객 앱 전체·일반 공격 탐지로 확대하지 않는다. |
 | `demo/response_scenarios` 단독 서버 | 터미널 명령으로 진행하는 브라우저 시나리오 | 실제 실행 API가 없다. 실제 모드는 별도 `local_response.server`가 같은 UI 자산에 연결한다. |
-| `console` | 초기 React·TypeScript·Vite 콘솔 | 최신 대응 Studio와 다른 진입점이다. [기존 콘솔 안내](console/README.md) |
+| `console` | 등록된 앱의 계획·검증 근거·보류·관측을 조회하는 React 운영 콘솔 | 실제 워크로드 대응 Studio는 별도 진입점이다. [운영 콘솔 안내](console/README.md) |
 
 9개 대응 유형은 구성 요소 격리, 연관 구간 부분 격리, 발신 차단, 자격 회전, 패치·검증 후 교체, 작업자 재기동, 수평 확장, 환경 이전, 이미지 롤백이다. 현재 명령은 제한된 전용 앱과 자원을 대상으로 한다. 공격 신호는 통제된 시험 입력이며 일반 사이버공격 자동 탐지나 모의해킹 결과가 아니다. 지도 이동은 관측을 표시하는 애니메이션이며 실제 패킷이나 VM의 물리적 이동을 뜻하지 않는다.
 
