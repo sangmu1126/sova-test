@@ -1,6 +1,7 @@
 """Read the six themes from the scoped program and currently trusted signatures."""
 
 from datetime import timedelta
+from hashlib import md5
 
 from psycopg import Error as PostgresError
 from psycopg.types.json import Jsonb
@@ -13,6 +14,19 @@ from sova.domain.evidence import Gate
 from sova.domain.migration_program import AREA_TITLES, MigrationArea, six_area_catalog
 from sova.ports.plans import RecordNotFound
 from sova_security.adapters.signed_evidence_codec import decode_envelope
+
+
+_CHANNEL_EVIDENCE_SQL = """SELECT c.id, e.evidence_id, e.key_id, e.digest, e.document, e.observed, e.sort_key
+FROM jsonb_to_recordset(%(refs)s::jsonb) AS c(id text, issuer text, channel text)
+CROSS JOIN LATERAL (
+    SELECT evidence_id,key_id,digest,document,
+           document #>> '{evidence,observed_at}' AS observed,
+           program_observed_key AS sort_key
+    FROM sova_control.signed_security_evidence
+    WHERE program_channel_key=c.channel COLLATE "C"
+      AND tenant_id=%(tenant)s AND application_id=%(app)s AND issuer_id=c.issuer
+    ORDER BY sort_key DESC LIMIT 2
+) e ORDER BY c.id, e.sort_key DESC"""
 
 
 def check_program_observation_registration(spec):
@@ -38,47 +52,42 @@ def _channels(program, issuers):
     }
 
 
+def _channel_ref(obligation_id, scope, issuer):
+    channel = "".join(md5(part.encode(), usedforsecurity=False).hexdigest() for part in (
+        scope.tenant_id, scope.application_id, issuer, scope.environment_id, scope.resource_id, obligation_id,
+    ))
+    return {"id": obligation_id, "issuer": issuer, "channel": channel}
+
+
 def _envelopes(lifecycle, application, channels):
     if not channels:
         return ()
-    refs = [
-        {"id": key, "env": scope.environment_id, "resource": scope.resource_id, "issuer": issuer}
-        for key, (scope, issuer) in channels.items()
-    ]
+    refs = [_channel_ref(key, scope, issuer) for key, (scope, issuer) in channels.items()]
     with lifecycle.transaction() as conn:
         conn.execute("SET LOCAL statement_timeout='2500ms'")
         rows = conn.execute(
-            """SELECT c.id, e.evidence_id, e.key_id, e.digest, e.document, e.observed
-            FROM jsonb_to_recordset(%s::jsonb) AS c(id text, env text, resource text, issuer text)
-            CROSS JOIN LATERAL (
-                SELECT evidence_id,key_id,digest,document,
-                       (document #>> '{evidence,observed_at}')::timestamptz AS observed
-                FROM sova_control.signed_security_evidence
-                WHERE tenant_id=%s AND application_id=%s AND issuer_id=c.issuer
-                  AND document #>> '{evidence,scope,environment_id}'=c.env
-                  AND document #>> '{evidence,scope,resource_id}'=c.resource
-                  AND document #>> '{evidence,obligation_id}'=c.id
-                ORDER BY observed DESC LIMIT 2
-            ) e ORDER BY c.id, e.observed DESC""",
-            (Jsonb(refs), lifecycle.tenant_id, application),
+            _CHANNEL_EVIDENCE_SQL,
+            {"refs": Jsonb(refs), "tenant": lifecycle.tenant_id, "app": application},
         ).fetchall()
-    # Skip an ambiguous current observation instead of falling back to an old PASS.
+    # UTC is encoded at second or microsecond precision. In the C collation,
+    # the UTC suffix sorts before a fractional component of the same second.
     latest, ambiguous = {}, set()
-    for obligation_id, evidence_id, key_id, fingerprint, document, observed_at in rows:
+    for obligation_id, evidence_id, key_id, fingerprint, document, observed_at, sort_key in rows:
         if obligation_id not in latest:
-            latest[obligation_id] = (observed_at, evidence_id, key_id, fingerprint, document)
-        elif observed_at == latest[obligation_id][0]:
+            latest[obligation_id] = (sort_key, observed_at, evidence_id, key_id, fingerprint, document)
+        elif sort_key == latest[obligation_id][0]:
             ambiguous.add(obligation_id)
     result = []
     for obligation_id, row in latest.items():
         if obligation_id in ambiguous:
             continue
-        at, evidence_id, key_id, fingerprint, document = row
+        _, at, evidence_id, key_id, fingerprint, document = row
         try:
             envelope = decode_envelope(document)
             record = envelope.evidence
             if ((record.scope, envelope.issuer_id) == channels[obligation_id]
-                    and (record.obligation_id, record.evidence_id, envelope.key_id, envelope.fingerprint, record.observed_at)
+                    and (record.obligation_id, record.evidence_id, envelope.key_id, envelope.fingerprint,
+                         record.observed_at.isoformat())
                     == (obligation_id, evidence_id, key_id, fingerprint, at)):
                 result.append(envelope)
         except (ContractError, KeyError, TypeError, ValueError):

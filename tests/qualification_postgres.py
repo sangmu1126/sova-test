@@ -335,6 +335,7 @@ def main():
                                  root / "tests/integration/test_postgres_logical_replication.py",
                                  root / "tests/qualification_worker.py",
                                  root / "src/sova/adapters/sql/postgres_verifier_grant_impact_v1.sql",
+                                 root / "src/sova/adapters/sql/postgres_program_observation_v1.sql",
                                  *(root / test for test in tests[2:])])
     if args.suite in ("runtime", "worker", "startup"):
         tests.append("tests/integration/test_service_runtime_journey.py")

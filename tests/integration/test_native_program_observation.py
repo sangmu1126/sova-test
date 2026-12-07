@@ -2,9 +2,14 @@
 
 from dataclasses import replace
 from datetime import timedelta
+import json
+import os
+from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
+import psycopg
+from psycopg.types.json import Jsonb
 import pytest
 
 from oidc_fixture import AUDIENCE, ISSUER, Issuer
@@ -25,18 +30,19 @@ from sova.service.api import create_app
 from sova.service.auth import BearerAuthenticator
 from sova.service.control_plane import Role
 from sova.service.operational_reads import OperationalReadModels
+from sova.service.program_observation import _CHANNEL_EVIDENCE_SQL, _channel_ref
 
 
 pytestmark = [pytest.mark.postgres, pytest.mark.postgres_tls]
 
 
-def test_native_readiness_authenticates_only_the_newest_observation(service):
+def test_native_readiness_authenticates_only_the_newest_observation(service, postgres_database):
     plane, tenant, app = service["plane"], service["tenant"], service["app"]
     contract = service["world"]["contract"]
     source = ResourceScope(tenant, app, "cloud-a", "orders")
     target = replace(source, environment_id="onprem")
     revisions = RevisionSet("a" * 64, "b" * 64, "c" * 64, "d" * 64)
-    at = plane.clock() - timedelta(seconds=2)
+    at = (plane.clock() - timedelta(seconds=2)).replace(microsecond=0)
     expiry = at + timedelta(minutes=2)
     program = six_area_program(source, target, revisions, issued_at=at, valid_until=expiry)
     lifecycle = PostgresLifecycleRepository(service["connect"], tenant_id=tenant)
@@ -70,6 +76,27 @@ def test_native_readiness_authenticates_only_the_newest_observation(service):
     repository.save_envelope(signed(migration, "current-migration"))
     repository.save_envelope(signed(governance, "current-governance"))
     repository.save_envelope(signed(destination, "historical-destination", observation=at - timedelta(seconds=1)))
+    historical = signed(migration, "load-fixture", observation=at - timedelta(seconds=1)).document
+    with lifecycle.transaction() as conn:
+        # These older envelopes are volume-only fixture rows. Their signatures
+        # are invalid after changing the ID; no row may become current evidence.
+        conn.execute("""INSERT INTO sova_control.signed_security_evidence
+            (tenant_id,application_id,evidence_id,issuer_id,key_id,digest,document)
+            SELECT %s,%s,'history-' || n,%s,%s,repeat('a',64),
+                   jsonb_set(%s::jsonb,'{evidence,evidence_id}',to_jsonb('history-' || n))
+            FROM generate_series(1,12000) AS n""", (tenant, app, signer.issuer_id, signer.key_id, Jsonb(historical)))
+    with psycopg.connect(postgres_database[0], autocommit=True) as admin:
+        admin.execute("ANALYZE sova_control.signed_security_evidence")
+    with lifecycle.transaction() as conn:
+        refs = [_channel_ref(migration.obligation_id, target, signer.issuer_id)]
+        plan = conn.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + _CHANNEL_EVIDENCE_SQL,
+                            {"refs": Jsonb(refs), "tenant": tenant, "app": app}).fetchone()[0]
+        if directory := os.environ.get("SOVA_TEST_QUALIFICATION_ARTIFACTS"):
+            path = Path(directory) / "evidence-query-plan.json"
+            with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as output:
+                json.dump(plan, output, indent=2)
+                output.write("\n")
+        assert "program_evidence_channel_observed" in str(plan)
     spec = {"program_sha256": program.fingerprint, "contract_sha256": saved.digest,
             "issuers": {key: signer.issuer_id for key in trust.allowed_verifiers}}
     reader = OperationalReadModels([{"tenant_id": tenant, "application_id": app, "health": None,
@@ -102,10 +129,12 @@ def test_native_readiness_authenticates_only_the_newest_observation(service):
         assert first[destination.obligation_id] == "unknown"
         assert set(first.values()) == {"pass", "unknown"}
         repository.save_envelope(signed(migration, "changed-migration",
-            observation=at + timedelta(seconds=1), revision=replace(revisions, configuration="f" * 64)))
+            observation=at + timedelta(microseconds=1), revision=replace(revisions, configuration="f" * 64)))
         changed = read()
         assert changed[migration.obligation_id] == "unknown"
         assert changed[governance.obligation_id] == "pass"
+        repository.save_envelope(signed(governance, "duplicate-observation"))
+        assert read()[governance.obligation_id] == "unknown"
         publish_trust(2, replace(trust, revoked=True))
         assert set(read().values()) == {"unknown"}
         spec["contract_sha256"] = "0" * 64
