@@ -167,7 +167,7 @@ def main():
     parser.add_argument("--security-source", type=Path, required=True)
     parser.add_argument("--pool-source", type=Path, help="Private pinned psycopg_pool source for pool suite only")
     parser.add_argument("--artifacts", type=Path, required=True, help="New private output directory")
-    parser.add_argument("--suite", choices=("requests", "arrivals", "ai", "protection", "telemetry", "service", "runtime", "worker", "startup", "pods", "pod-http", "authority", "bootstrap", "clocks", "backpressure", "restore", "timing", "profile", "pool", "pool-lifecycle", "settlement", "physical-recovery", "control-restore", "journey", "history"), default="requests",
+    parser.add_argument("--suite", choices=("requests", "arrivals", "ai", "protection", "telemetry", "security-patch", "service", "runtime", "worker", "startup", "pods", "pod-http", "authority", "bootstrap", "clocks", "backpressure", "restore", "timing", "profile", "pool", "pool-lifecycle", "settlement", "physical-recovery", "control-restore", "journey", "history"), default="requests",
                         help="MQ-02, service, runtime API, or worker process/fault qualification checks")
     parser.add_argument("--local-model-config", "--local-vllm-config", dest="local_model_config", type=Path,
                         help="Private route configuration for a run-owned loopback model endpoint")
@@ -186,9 +186,9 @@ def main():
     parser.add_argument("--browser-node", type=Path)
     parser.add_argument("--keycloak-image", help="Exact cached Keycloak image ID, required only for journey")
     args = parser.parse_args()
-    if args.case_filter and (args.suite not in {"arrivals", "telemetry", "service"}
+    if args.case_filter and (args.suite not in {"arrivals", "security-patch", "telemetry", "service"}
                              or not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", args.case_filter)):
-        parser.error("Case filtering requires one test or profile name in arrivals, telemetry or service")
+        parser.error("Case filtering requires one test or profile name in arrivals, security-patch, telemetry or service")
     if args.local_model_config and (args.suite != "ai" or not args.local_model_config.is_file()):
         parser.error("A local model configuration file requires the AI suite")
     browser_options = (args.browser_tools, args.browser_executable, args.browser_node)
@@ -229,7 +229,7 @@ def main():
         parser.error("The pinned security source's src directory is required")
     root = Path(__file__).resolve().parents[1]
     args.artifacts.mkdir(parents=True, mode=0o700, exist_ok=False)
-    run = {"requests": "mq02-", "arrivals": "order-arrivals-", "ai": "ai-dispatch-", "protection": "protection-parity-", "telemetry": "workload-telemetry-", "service": "mq03-", "runtime": "mq03-runtime-",
+    run = {"requests": "mq02-", "arrivals": "order-arrivals-", "ai": "ai-dispatch-", "protection": "protection-parity-", "telemetry": "workload-telemetry-", "security-patch": "security-patch-", "service": "mq03-", "runtime": "mq03-runtime-",
            "worker": "mq04-worker-", "startup": "worker-startup-", "pods": "worker-pods-", "pod-http": "worker-http-", "authority": "authority-read-", "bootstrap": "database-bootstrap-", "clocks": "clock-observation-", "backpressure": "lookup-backpressure-", "restore": "restore-snapshot-", "timing": "cutover-timing-", "profile": "worker-profile-", "pool": "control-pool-", "pool-lifecycle": "pool-lifecycle-", "settlement": "effect-settlement-", "physical-recovery": "physical-recovery-", "control-restore": "control-restore-", "journey": "workspace-journey-", "history": "change-history-"}[args.suite] + uuid4().hex
     container, network = "sova-" + run, "sova-network-" + run
     report = {"run_id": run, "image_id": args.image, "shared_environment_used": False,
@@ -280,6 +280,14 @@ def main():
                                  root / "deploy/observability/metrics/web.yml",
                                  root / "src/sova/adapters/sql/postgres_workload_telemetry_v1.sql",
                                  root / "src/sova/adapters/sql/postgres_workload_telemetry_v2.sql"])
+    if args.suite == "security-patch":
+        tests = ["tests/unit/test_sandbox_artifacts.py", "tests/integration/test_security_patch_execution.py",
+                 "tests/integration/test_postgres_security_patch.py"]
+        measured_sources.extend([*(root / test for test in tests),
+                                 root / "src/sova/application/harbor_patch_admission.py",
+                                 root / "src/sova/application/sandbox_admission.py",
+                                 root / "src/sova/adapters/harbor_evidence_registry.py",
+                                 root / "tests/security_patch_support.py"])
     if args.suite == "protection":
         tests = ["tests/integration/test_live_postgres_protection_parity.py",
                  "tests/security/integration/test_postgres_protection_parity.py",

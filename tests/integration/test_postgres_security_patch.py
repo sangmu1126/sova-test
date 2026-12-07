@@ -7,15 +7,23 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from security_patch_support import patch_bundle, patch_rescan, signed_input_authority
+from sova.adapters.harbor_evidence_registry import HarborEvidenceRegistry, HarborPatchRegistration
 from sova.adapters.postgres_operations import PostgresOperationRepository
 from sova.adapters.postgres_execution import PostgresExecutionOwnership
 from sova.adapters.postgres_effects import PostgresEffectJournal
+from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
 from sova.application.effects import EffectExecutor
+from sova.application.harbor_patch_admission import HarborPatchAdmission
 from sova.application.plans import ApprovedPlanExecutor
+from sova.application.sandbox_admission import SandboxArtifactAdmission
 from sova.application.stored_plans import StoredPlanExecutor
 from sova.domain.contracts import EffectObservation, EffectStatus, ContractError
+from sova.domain.evidence import EvidenceRecord
 from sova.domain.operations import OperationRequest
 from sova.domain.plans import PlanApproval
+from sova.domain.sandbox import SandboxRequest
+from sova.domain.sandbox_artifacts import SandboxArtifact, artifact_obligations
+from sova.domain.verifier_registry import VerifierTrustChange
 from sova.security.application.patch_execution import (
     PatchPlanExecutionService,
     PatchPostflightRequired,
@@ -26,6 +34,7 @@ from sova_security.adapters.ed25519_evidence import (
     Ed25519EvidenceSigner,
     Ed25519EvidenceVerifier,
 )
+from sova_security.adapters.postgres_signed_evidence import PostgresSignedEvidence
 from sova_security.adapters.rehearsal_evidence import (
     RehearsalReceiptAuthority,
     rehearsal_evidence,
@@ -49,10 +58,24 @@ pytestmark = pytest.mark.postgres
 
 @pytest.fixture
 def setup(postgres_bundle):
+    return prepare_patch(postgres_bundle)
+
+
+def prepare_patch(postgres_bundle, *, harbor=False):
     lifecycle, base_plan, _, _, _ = postgres_bundle
     scope = base_plan.steps[0].scope
     origin = datetime.now(UTC) - timedelta(seconds=5)
     inputs, assessment, request, receipt = patch_bundle(scope, origin)
+    sandbox = candidate = None
+    if harbor:
+        profile = request.profile
+        sandbox = SandboxRequest(scope, "harbor-patch-qualification", request.proposal.base_source_digest,
+            profile.test_bundle_digest, "sandbox/agent@sha256:" + profile.runner_image_digest,
+            "sandbox/verifier@sha256:" + profile.verifier_image_digest, profile.max_seconds, request.valid_until)
+        candidate = SandboxArtifact(sandbox.request_id, sandbox.fingerprint, sandbox.source_digest,
+            request.proposal.patch_artifact_digest, receipt.artifacts[0].image_digest, sandbox.tests_digest,
+            receipt.issued_at - timedelta(seconds=1), receipt.valid_until)
+        receipt = replace(receipt, artifacts=(replace(receipt.artifacts[0], provenance_digest=candidate.fingerprint),))
 
     def clock():
         # The container database can trail the host by milliseconds; a time
@@ -68,12 +91,13 @@ def setup(postgres_bundle):
         issuer_id=request.verifier_issuer,
         key_id="isolated-test-key",
     )
+    sandbox_obligations = artifact_obligations(sandbox) if harbor else ()
     trust = VerifierTrust(
         signer.issuer_id,
         signer.key_id,
         signer.public_key_hex,
         (scope,),
-        (VERIFIER_VERSION, PATCH_VERSION, RUNTIME_VERIFIER_VERSION),
+        (VERIFIER_VERSION, PATCH_VERSION, RUNTIME_VERIFIER_VERSION, *(ob.verifier_version for ob in sandbox_obligations)),
         origin - timedelta(seconds=1),
         origin + timedelta(minutes=10),
     )
@@ -118,6 +142,44 @@ def setup(postgres_bundle):
         target_inventory=lambda _: inputs[0],
         clock=clock,
     )
+    if harbor:
+        revisions = RevisionSet(candidate.source_digest, candidate.fingerprint, request.proposal.policy_digest, "9" * 64)
+        proofs = tuple(EvidenceRecord("harbor-evidence-" + str(i), obligation.obligation_id, scope, revisions,
+            obligation.verifier_version, candidate.created_at, candidate.valid_until, R.PASS,
+            "harbor-test-observation-" + str(i), "8" * 64)
+            for i, obligation in enumerate(sandbox_obligations))
+        state["harbor_registration"] = HarborPatchRegistration(request.fingerprint, sandbox, candidate, "9" * 64,
+            tuple((test.verifier_version, signer.issuer_id) for test in sandbox_obligations))
+        persisted = PostgresSignedEvidence(lifecycle.connect, tenant_id=scope.tenant_id)
+        for record in proofs:
+            persisted.save_envelope(signer.sign(record, issued_at=receipt.issued_at))
+        current_trust = PostgresVerifierRegistry(lifecycle.connect, tenant_id=scope.tenant_id,
+                                                 application_id=scope.application_id)
+
+        def publish_harbor_trust(revision, registered_trust):
+            approved = clock()
+            current_trust.publish(VerifierTrustChange(scope.tenant_id, scope.application_id,
+                revision, registered_trust, "test-security-requester", "test-security-approver",
+                "Scoped Harbor verification evidence", approved, approved + timedelta(minutes=1)))
+
+        publish_harbor_trust(1, trust)
+        state["revoke_harbor_trust"] = lambda: publish_harbor_trust(2, replace(trust, revoked=True))
+        registry = HarborEvidenceRegistry(
+            registration_for=lambda hash_value, queried: state["harbor_registration"]
+                if (hash_value, queried) == (request.fingerprint, scope) else None,
+            current_envelope=persisted.current_envelope, resolve_trust=current_trust.resolve, clock=clock,
+        )
+        verify_harbor = Ed25519EvidenceVerifier(current_trust.resolve)
+        sandbox_admission = SandboxArtifactAdmission(
+            authorize=lambda *_: None,
+            authenticate_request=lambda seen: seen == sandbox,
+            authenticate_artifact=lambda seen: seen == candidate,
+            authenticate_evidence=lambda seen: verify_harbor.verify(persisted.get_envelope(scope.application_id, seen.evidence_id),
+                                                                   expected_record=seen, now=clock()),
+            clock=clock,
+        )
+        admission = HarborPatchAdmission(sandbox=sandbox_admission, rehearsal=admission,
+                                        registered_proof=registry.lookup, clock=clock)
     decision = admission.verify("operator", request=request, receipt=receipt)
     adapters = {scope: "test-qualified-artifact-adapter"}
     plan, binding = compile_patch(
@@ -151,7 +213,9 @@ def setup(postgres_bundle):
         )
     )
     ownership = PostgresExecutionOwnership(lifecycle)
-    lease = ownership.acquire(scope.application_id, "patch-operation", "patch-worker")
+    # This fixture calls the executor directly and has no worker heartbeat. The
+    # signed request and approval still have their original independent expiry.
+    lease = ownership.acquire(scope.application_id, "patch-operation", "patch-worker", lease_seconds=180)
     journal = PostgresEffectJournal(ownership, lease)
 
     def binding_for(_):
@@ -319,6 +383,25 @@ def test_pg_revoked_scan_issuer_blocks_approved_patch_before_provider_call(setup
     with pytest.raises(ContractError, match="revoked"):
         run()
     assert state["calls"] == 0
+
+
+@pytest.mark.parametrize("change", [None, "missing", "digest-changed", "revoked"])
+def test_harbor_patch_requires_verified_candidate_through_the_existing_executor(postgres_bundle, change):
+    state, run, _, _, _, _, _ = prepare_patch(postgres_bundle, harbor=True)
+    if change == "missing":
+        state["harbor_registration"] = None
+    if change == "digest-changed":
+        current = state["harbor_registration"]
+        state["harbor_registration"] = replace(current, artifact=replace(current.artifact, image_digest="0" * 64))
+    if change == "revoked":
+        state["revoke_harbor_trust"]()
+    if change:
+        with pytest.raises(ContractError, match="Harbor|revoked"):
+            run()
+        assert state["calls"] == 0
+    else:
+        assert run().effect.status == EffectStatus.APPLIED
+        assert state["calls"] == 1
 
 
 def test_authenticated_detection_hold_blocks_existing_patch_execution(setup):
