@@ -352,7 +352,8 @@ def prepare_patch(postgres_bundle, *, harbor=False, deployed=None):
             clock=clock,
         ),
         authenticate_binding=lambda *_: None,
-        authorize=lambda *_: None,
+        authorize=lambda actor, scope, action: actor == "operator" and scope == plan.steps[0].scope
+        and action == "security:verify-patch",
         record_hold=record_hold,
         clock=clock,
     )
@@ -411,6 +412,29 @@ def test_pg_revoked_approval_is_checked_before_provider_apply(setup):
     with pytest.raises(ContractError):
         run()
     assert state["calls"] == 0
+
+
+def test_applied_patch_postflight_can_be_rechecked_without_redelivery_or_lifting_the_hold(setup):
+    state, run, holds, journal, plan, lease, lifecycle = setup
+    command = plan.command("patch-1", operation_id=lease.operation_id, epoch=lease.epoch)
+    with pytest.raises(ContractError):
+        state["service"].recheck_applied("operator", command)
+    state["runtime"] = R.FAIL
+    with pytest.raises(PatchPostflightRequired):
+        run()
+    stored = journal.get(command)
+    active = holds.active_holds(plan.application_id)
+    assert stored.status == EffectStatus.APPLIED and active
+    lifecycle.revoke_approval(plan.application_id, "approval", expected_revision=1, actor_id="reviewer")
+    state["runtime"] = R.PASS
+    with pytest.raises(ContractError):
+        state["service"].recheck_applied("somebody-else", command)
+    report = state["service"].recheck_applied("operator", command)
+    assert report.effect == stored == journal.get(command)
+    assert holds.active_holds(plan.application_id) == active
+    with pytest.raises(ContractError):
+        run()
+    assert state["calls"] == 1
 
 
 def test_pg_revoked_scan_issuer_blocks_approved_patch_before_provider_call(setup):

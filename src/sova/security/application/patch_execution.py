@@ -7,10 +7,11 @@ No scanner, Harbor runtime or deployment adapter is implemented here.
 
 from dataclasses import dataclass
 
-from sova.domain.contracts import ContractError, EffectStatus, utc
+from sova.domain.contracts import ContractError, EffectCommand, EffectStatus, utc
 from sova.application.plans import ApprovedPlanExecutor
 from sova.application.stored_plans import StoredPlanExecutor
 from sova.application.effects import UncertainEffect
+from sova.ports.effects import EffectConflict
 from sova_security.application.boundary import require_accept
 from sova_security.domain.patch_execution import (
     PatchExecutionBinding,
@@ -135,92 +136,8 @@ class PatchPlanExecutionService:
             raise PatchPostflightRequired(
                 "Patch effect uncertain; reconcile the existing operation read-only"
             ) from error
-        # Historical APPLIED means no re-apply. It still needs fresh health proof.
         try:
-            if effect.status != EffectStatus.APPLIED or effect.observation is None:
-                raise ContractError("Patch effect is not independently confirmed")
-            command = effect.command
-            binding = self.binding_for(command)
-            if not isinstance(binding, PatchExecutionBinding):
-                raise ContractError("Registered runtime patch binding required")
-            require_accept(
-                self.authorize, actor, command.scope, "security:verify-patch"
-            )
-            require_accept(self.authenticate_binding, actor, binding)
-            proof = self.observe_runtime(command, binding)
-            reassessment = self.reassessment_for(proof)
-            require_accept(self.authenticate_runtime, actor, binding, command, proof)
-            if self.binding_for(command) != binding:
-                raise ContractError("Patch binding revoked during final verification")
-            require_postflight(
-                binding,
-                proof,
-                command=command,
-                not_before=started,
-                now=self.clock(),
-                reassessment=reassessment,
-            )
-            require_accept(
-                self.authorize, actor, command.scope, "security:verify-patch"
-            )
-            require_accept(self.authenticate_binding, actor, binding)
-            if self.binding_for(command) != binding:
-                raise ContractError("Patch binding changed during runtime verification")
-            # Recheck signature/trust after any host I/O, then clock/validity.
-            require_accept(self.authenticate_runtime, actor, binding, command, proof)
-            if self.reassessment_for(proof) != reassessment:
-                raise ContractError("Patch reassessment changed during verification")
-            if utc(self.clock()) < started:
-                raise ContractError("Execution verification clock moved backwards")
-            require_postflight(
-                binding,
-                proof,
-                command=command,
-                not_before=started,
-                now=self.clock(),
-                reassessment=reassessment,
-            )
-            review = None
-            if self.program_service is not None:
-                review = self.program_service.review(
-                    actor,
-                    scope=self.program_scope,
-                    subject_digest=command.plan_digest,
-                    phase=ProgramPhase.POSTFLIGHT,
-                    not_before=started,
-                )
-                if not review.passed:
-                    raise ContractError("Security program postflight has not passed")
-                # Program producers may perform I/O. Keep the original runtime
-                # and approval-bound patch authority current through that work.
-                require_accept(
-                    self.authorize, actor, command.scope, "security:verify-patch"
-                )
-                require_accept(self.authenticate_binding, actor, binding)
-                require_accept(
-                    self.authenticate_runtime, actor, binding, command, proof
-                )
-                if (
-                    self.binding_for(command) != binding
-                    or self.reassessment_for(proof) != reassessment
-                ):
-                    raise ContractError(
-                        "Runtime authority changed during program verification"
-                    )
-                finished = utc(self.clock())
-                if finished < started or finished >= review.valid_until:
-                    raise ContractError(
-                        "Program verification expired before completion"
-                    )
-                require_postflight(
-                    binding,
-                    proof,
-                    command=command,
-                    not_before=started,
-                    now=finished,
-                    reassessment=reassessment,
-                )
-            return VerifiedPatchStep(effect, proof, review)
+            return self._verify_applied(actor, effect, started=started)
         except Exception as error:
             # Fixed reason avoids persisting exception text containing remote data.
             require_accept(
@@ -229,3 +146,107 @@ class PatchPlanExecutionService:
             raise PatchPostflightRequired(
                 "Patch may be applied; retain the effect and reconcile read-only"
             ) from error
+
+    def recheck_applied(self, actor, command):
+        """Read current health for a confirmed effect without dispatching or lifting holds."""
+        if not isinstance(command, EffectCommand):
+            raise ContractError("Typed patch effect command required")
+        started = utc(self.clock())
+        require_accept(self.authorize, actor, command.scope, "security:verify-patch")
+        journal = self.stored.executor.effects.journal
+        try:
+            record = journal.get(command)
+        except EffectConflict as error:
+            raise ContractError("Confirmed patch effect is unavailable for verification") from error
+        if record.command != command:
+            raise ContractError("Stored effect belongs to a different patch")
+        report = self._verify_applied(actor, record, started=started)
+        if journal.get(command) != record:
+            raise ContractError("Stored patch effect changed during verification")
+        return report
+
+    def _verify_applied(self, actor, effect, *, started):
+        if effect.status != EffectStatus.APPLIED or effect.observation is None:
+            raise ContractError("Patch effect is not independently confirmed")
+        command = effect.command
+        binding = self.binding_for(command)
+        if not isinstance(binding, PatchExecutionBinding):
+            raise ContractError("Registered runtime patch binding required")
+        require_accept(
+            self.authorize, actor, command.scope, "security:verify-patch"
+        )
+        require_accept(self.authenticate_binding, actor, binding)
+        proof = self.observe_runtime(command, binding)
+        reassessment = self.reassessment_for(proof)
+        require_accept(self.authenticate_runtime, actor, binding, command, proof)
+        if self.binding_for(command) != binding:
+            raise ContractError("Patch binding revoked during final verification")
+        require_postflight(
+            binding,
+            proof,
+            command=command,
+            not_before=started,
+            now=self.clock(),
+            reassessment=reassessment,
+        )
+        require_accept(
+            self.authorize, actor, command.scope, "security:verify-patch"
+        )
+        require_accept(self.authenticate_binding, actor, binding)
+        if self.binding_for(command) != binding:
+            raise ContractError("Patch binding changed during runtime verification")
+        # Recheck signature/trust after any host I/O, then clock/validity.
+        require_accept(self.authenticate_runtime, actor, binding, command, proof)
+        if self.reassessment_for(proof) != reassessment:
+            raise ContractError("Patch reassessment changed during verification")
+        if utc(self.clock()) < started:
+            raise ContractError("Execution verification clock moved backwards")
+        require_postflight(
+            binding,
+            proof,
+            command=command,
+            not_before=started,
+            now=self.clock(),
+            reassessment=reassessment,
+        )
+        review = None
+        if self.program_service is not None:
+            review = self.program_service.review(
+                actor,
+                scope=self.program_scope,
+                subject_digest=command.plan_digest,
+                phase=ProgramPhase.POSTFLIGHT,
+                not_before=started,
+            )
+            if not review.passed:
+                raise ContractError("Security program postflight has not passed")
+            # Program producers may perform I/O. Keep the original runtime
+            # and approval-bound patch authority current through that work.
+            require_accept(
+                self.authorize, actor, command.scope, "security:verify-patch"
+            )
+            require_accept(self.authenticate_binding, actor, binding)
+            require_accept(
+                self.authenticate_runtime, actor, binding, command, proof
+            )
+            if (
+                self.binding_for(command) != binding
+                or self.reassessment_for(proof) != reassessment
+            ):
+                raise ContractError(
+                    "Runtime authority changed during program verification"
+                )
+            finished = utc(self.clock())
+            if finished < started or finished >= review.valid_until:
+                raise ContractError(
+                    "Program verification expired before completion"
+                )
+            require_postflight(
+                binding,
+                proof,
+                command=command,
+                not_before=started,
+                now=finished,
+                reassessment=reassessment,
+            )
+        return VerifiedPatchStep(effect, proof, review)
