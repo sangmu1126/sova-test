@@ -81,7 +81,7 @@ class TransitCipher:
         try:
             token = private_text(self._token_file)
             if not re.fullmatch(r"[A-Za-z0-9._-]{1,4096}", token):
-                raise ObjectUnavailable()
+                raise ObjectUnavailable("transit_credential_invalid")
             connection.request(
                 "POST",
                 f"/v1/{self._mount}/{operation}/{self._key}",
@@ -90,16 +90,21 @@ class TransitCipher:
             )
             response = connection.getresponse()
             if response.status != 200:
-                raise ObjectUnavailable()
+                reason = "transit_denied" if response.status in (401, 403) else "transit_unavailable"
+                raise ObjectUnavailable(reason)
             raw = response.read(MAX_CIPHERTEXT + 1)
             if len(raw) > MAX_CIPHERTEXT:
-                raise ObjectUnavailable()
+                raise ObjectUnavailable("transit_invalid_reply")
             result = json.loads(raw)["data"]
             if type(result) is not dict:
-                raise ObjectUnavailable()
+                raise ObjectUnavailable("transit_invalid_reply")
             return result
-        except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
-            raise ObjectUnavailable() from None
+        except TimeoutError:
+            raise ObjectUnavailable("transit_timeout") from None
+        except (OSError, http.client.HTTPException):
+            raise ObjectUnavailable("transit_transport") from None
+        except (ValueError, TypeError, KeyError):
+            raise ObjectUnavailable("transit_invalid_reply") from None
         finally:
             connection.close()
 
@@ -175,12 +180,14 @@ class OnPremS3Objects:
                 CacheControl="no-store",
             )
         except ClientError as exc:
-            if exc.response["Error"]["Code"] not in {"PreconditionFailed", "412"}:
-                raise ObjectUnavailable() from None
+            code = exc.response.get("Error", {}).get("Code")
+            if code not in {"PreconditionFailed", "412"}:
+                reason = "s3_write_denied" if code in {"403", "AccessDenied"} else "s3_write_unavailable"
+                raise ObjectUnavailable(reason) from None
             if not hmac.compare_digest(self.get(key), content):
                 raise Conflict() from None
         except BotoCoreError:
-            raise ObjectUnavailable() from None
+            raise ObjectUnavailable("s3_write_transport") from None
 
     def get(self, key):
         from botocore.exceptions import BotoCoreError, ClientError

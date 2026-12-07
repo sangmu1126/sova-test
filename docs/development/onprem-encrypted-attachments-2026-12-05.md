@@ -58,3 +58,8 @@
 별도 kind 시험에서 등록한 네임스페이스·ServiceAccount·audience의 Kubernetes 토큰을 TokenReview로 검증하고 OpenBao 암복호화 전용 토큰을 발급했다. 다른 계정과 다른 audience는 거부했다. 역할 제거로 신규 발급을 즉시 닫고, 기존 OpenBao 토큰은 별도로 철회했다. ServiceAccount를 삭제한 뒤 Kubernetes TokenReview의 거부도 따로 확인했다. 첫 시도에서 계정 삭제 직후의 조회는 잠시 승인됐으므로, 운영 철회에는 역할 제거와 기존 토큰 회수를 함께 사용한다. 고객 RKE2에서의 자동 갱신·배치는 인수 범위로 남는다. [OpenBao Kubernetes 인증 API](https://openbao.org/docs/api/auth/kubernetes/) · [Kubernetes ServiceAccount 자격 무효화](https://kubernetes.io/docs/reference/access-authn-authz/service-accounts-admin/)
 
 최종 상담 앱 이미지는 로컬 arm64에서 빌드했다. UID 10001로 실행되며 온프렘 암호화 모듈과 첨부 재확인 UI를 포함한다. 이미지 ID는 `sha256:cdf26af7932a89e06e3e2c6432615a4d76ca23383cea408822e2d1383ae67b2d`이다.
+## 전용 저장소 연속 시험과 오류 원인 분리
+
+12월 7일 독립된 arm64 Versity Gateway와 OpenBao에서 첨부 읽기·쓰기와 주기적 Transit 키 회전을 반복했다. 장시간 실행 중 쓰기 단계가 두 차례 일시 실패했고 이후 쓰기와 두 번째 키 회전은 다시 성공했다. 해당 실행이 시작할 때의 코드는 암호화 호출과 객체 저장 요청이 같은 오류로 처리되므로 두 실패의 세부 원인을 확정할 수 없다.
+
+이후 코드에서 Transit의 기한·연결·권한 거부와 S3 쓰기 거부·연결 실패를 내부 고정 코드로 구분했다. 공개 HTTP 응답에는 기존 `object_store_unavailable`만 반환한다. 별도 90초 시험은 6회 모두 처리했고, 서명 CA가 신뢰하더라도 잘못된 서버 이름을 거부하는 경계, 키 조회 거부, 키 회전 및 회수 동작을 포함해 4개 시험이 통과했다. 장시간 실행의 실패를 대체하지 않는다. 원문과 시험 자원 정리는 `local-dev-records/sova-encrypted-soak-20261207/diagnostics-window`에 있다.

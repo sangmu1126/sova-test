@@ -462,7 +462,7 @@ def test_real_ciphertext_scope_rotation_and_token_revocation(protected_store, tr
     assert objects.get(attachment) == objects.get(next_attachment) == expected
 
     assert admin("auth/token/revoke", {"token": token})[0] == 204
-    with pytest.raises(ObjectUnavailable):
+    with pytest.raises(ObjectUnavailable, match="^transit_denied$"):
         objects.get(attachment)
     replace_token(token_file, app_token())
     assert objects.get(attachment) == expected
@@ -492,7 +492,7 @@ def test_unauthorized_storage_principal_and_wrong_cert_hostname(
         key=KEY,
         scope=SCOPE,
     )
-    with pytest.raises(ObjectUnavailable):
+    with pytest.raises(ObjectUnavailable, match="^transit_transport$"):
         cipher.encrypt(attachment, b"sova-synthetic")
 
 
@@ -612,6 +612,7 @@ def test_encrypted_path_soak(request):
     next_round = start
     rounds, rotations, not_ready = 0, 0, 0
     unavailable_by_step = {}
+    unavailable_by_reason = {}
 
     def snapshot(state):
         body = {
@@ -623,6 +624,7 @@ def test_encrypted_path_soak(request):
             "key_rotations": rotations,
             "unavailable_rounds": not_ready,
             "unavailable_by_step": unavailable_by_step,
+            "unavailable_by_reason": unavailable_by_reason,
         }
         temporary = report.with_suffix(".tmp")
         with temporary.open("x", encoding="utf-8") as stream:
@@ -662,9 +664,16 @@ def test_encrypted_path_soak(request):
                     == 403
                 )
                 rounds += 1
-            except (ObjectUnavailable, TimeoutError, ConnectionError):
+            except (ObjectUnavailable, TimeoutError, ConnectionError) as exc:
                 not_ready += 1
                 unavailable_by_step[step] = unavailable_by_step.get(step, 0) + 1
+                code = exc.args[0] if isinstance(exc, ObjectUnavailable) and exc.args else None
+                reason = code if code in {
+                    "transit_credential_invalid", "transit_denied", "transit_unavailable",
+                    "transit_invalid_reply", "transit_timeout", "transit_transport",
+                    "s3_write_denied", "s3_write_unavailable", "s3_write_transport",
+                } else "other_io"
+                unavailable_by_reason[reason] = unavailable_by_reason.get(reason, 0) + 1
             snapshot("running")
             next_round = now + interval
         assert rounds >= 1 and not_ready == 0
