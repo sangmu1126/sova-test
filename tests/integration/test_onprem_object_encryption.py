@@ -547,17 +547,21 @@ def test_consultation_http_uses_encrypted_destination_and_recovers_after_revocat
     ambiguous = str(uuid4())
     ambiguous_uri = f"/api/rooms/{room}/attachments/{ambiguous}"
     send = objects._client.put_object
+    writes = 0
 
     def lose_acknowledgement(**kwargs):
+        nonlocal writes
+        writes += 1
         send(**kwargs)
         raise ConnectionClosedError(endpoint_url=objects._client.meta.endpoint_url)
 
     with monkeypatch.context() as fault:
         fault.setattr(objects._client, "put_object", lose_acknowledgement)
         assert (
-            app.put(ambiguous_uri, content=content, headers=headers).status_code == 503
+            app.put(ambiguous_uri, content=content, headers=headers).status_code == 200
         )
-    assert app.get(ambiguous_uri).status_code == 403
+    assert writes == 1
+    assert app.get(ambiguous_uri).content == content
     with gateway.get_object(Bucket=bucket, Key=f"{PREFIX}/{ambiguous}")[
         "Body"
     ] as stored:
@@ -568,6 +572,22 @@ def test_consultation_http_uses_encrypted_destination_and_recovers_after_revocat
         "Body"
     ] as retried:
         assert retried.read() == ciphertext
+
+    missing = str(uuid4())
+    missing_uri = f"/api/rooms/{room}/attachments/{missing}"
+
+    def closed_before_write(**_):
+        raise ConnectionClosedError(endpoint_url=objects._client.meta.endpoint_url)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(objects._client, "put_object", closed_before_write)
+        rejected = app.put(missing_uri, content=content, headers=headers)
+        assert rejected.status_code == 503
+        assert rejected.json() == {"error": "object_store_unavailable"}
+        assert app.get(missing_uri).status_code == 403
+    with pytest.raises(ClientError) as absent:
+        gateway.get_object(Bucket=bucket, Key=f"{PREFIX}/{missing}")
+    assert absent.value.response["ResponseMetadata"]["HTTPStatusCode"] == 404
 
     spans = consultation["telemetry"].buffer.snapshot()["spans"]
     statuses = {
@@ -672,6 +692,7 @@ def test_encrypted_path_soak(request):
                     "transit_credential_invalid", "transit_denied", "transit_unavailable",
                     "transit_invalid_reply", "transit_timeout", "transit_transport",
                     "s3_write_denied", "s3_write_unavailable", "s3_write_transport",
+                    "s3_write_unconfirmed",
                 } else "other_io"
                 unavailable_by_reason[reason] = unavailable_by_reason.get(reason, 0) + 1
             snapshot("running")

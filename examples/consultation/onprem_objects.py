@@ -164,7 +164,12 @@ class OnPremS3Objects:
         return {"Bucket": self._bucket, "Key": self._prefix + "/" + object_id(key)}
 
     def put(self, key, content):
-        from botocore.exceptions import BotoCoreError, ClientError
+        from botocore.exceptions import (
+            BotoCoreError,
+            ClientError,
+            ConnectionClosedError,
+            ReadTimeoutError,
+        )
 
         if type(content) is not bytes or not 1 <= len(content) <= MAX_ATTACHMENT:
             raise AppError()
@@ -181,13 +186,25 @@ class OnPremS3Objects:
             )
         except ClientError as exc:
             code = exc.response.get("Error", {}).get("Code")
-            if code not in {"PreconditionFailed", "412"}:
-                reason = "s3_write_denied" if code in {"403", "AccessDenied"} else "s3_write_unavailable"
-                raise ObjectUnavailable(reason) from None
-            if not hmac.compare_digest(self.get(key), content):
-                raise Conflict() from None
+            status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if status == 403 or code in {"403", "AccessDenied"}:
+                raise ObjectUnavailable("s3_write_denied") from None
+            if code not in {"PreconditionFailed", "412"} and status not in {500, 502, 503, 504}:
+                raise ObjectUnavailable("s3_write_unavailable") from None
+        except (ConnectionClosedError, ReadTimeoutError):
+            pass  # The object server may have committed the PUT before the response was lost.
         except BotoCoreError:
             raise ObjectUnavailable("s3_write_transport") from None
+        else:
+            return
+
+        # The immutable object's authenticated contents settle the request. Never retransmit here.
+        try:
+            stored = self.get(key)
+        except ObjectUnavailable:
+            raise ObjectUnavailable("s3_write_unconfirmed") from None
+        if not hmac.compare_digest(stored, content):
+            raise Conflict() from None
 
     def get(self, key):
         from botocore.exceptions import BotoCoreError, ClientError
