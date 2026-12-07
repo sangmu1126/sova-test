@@ -98,15 +98,20 @@ def test_projects_only_registered_azure_declarations(azure_scope, now, kind):
         assert report["declarations"]["data_plane_rbac"] is True
         assert report["declarations"]["purge_protection"] is False
         assert report["declarations"]["soft_delete"] is None
+    elif kind is AzureResourceKind.KUBERNETES_CLUSTER:
+        assert report["declarations"]["workload_controls_verified"] is False
+        assert report["declarations"]["local_accounts_disabled"] is None
+        assert report["declarations"]["observed_kubernetes_version"] is None
     else:
         assert report["declarations"]["public_blob_access"] is False
         assert report["declarations"]["network_default_action"] is None
 
 
+@pytest.mark.parametrize("kind", [AzureResourceKind.KEY_VAULT, AzureResourceKind.KUBERNETES_CLUSTER])
 @pytest.mark.parametrize("mode", ["current", "other-workspace", "wrong-parent", "disallowed-before-child", "malformed"])
-def test_key_vault_diagnostic_scope_and_redaction(azure_scope, now, mode):
+def test_diagnostic_scope_and_redaction(azure_scope, now, mode, kind):
     workspace = f"/subscriptions/{SUBSCRIPTION}/resourceGroups/{GROUP}/providers/Microsoft.OperationalInsights/workspaces/private-logs"
-    binding = replace(azure_scope(AzureResourceKind.KEY_VAULT), diagnostic_name="audit-export", diagnostic_workspace_id=workspace)
+    binding = replace(azure_scope(kind), diagnostic_name="audit-export", diagnostic_workspace_id=workspace)
     paths = []
     authority = []
 
@@ -124,8 +129,9 @@ def test_key_vault_diagnostic_scope_and_redaction(azure_scope, now, mode):
                         "defaultAction": "Deny", "bypass": "None", "ipRules": ["private-addresses"]}}}).encode()))
         assert request.url.path == binding.diagnostic_id
         returned_id = binding.diagnostic_id if mode != "wrong-parent" else binding.diagnostic_id.replace(binding.name, "different-vault")
+        category = "AuditEvent" if kind is AzureResourceKind.KEY_VAULT else "kube-audit-admin"
         properties = {"workspaceId": workspace if mode != "other-workspace" else workspace + "-wrong",
-                      "logs": [{"category": "AuditEvent", "enabled": "true" if mode == "malformed" else True}],
+                      "logs": [{"category": category, "enabled": "true" if mode == "malformed" else True}],
                       "storageAccountId": "private-archive"}
         return httpx.Response(200, stream=Body(json.dumps({"id": returned_id, "type": DIAGNOSTIC_KIND,
                                                           "properties": properties}).encode()))
@@ -141,16 +147,44 @@ def test_key_vault_diagnostic_scope_and_redaction(azure_scope, now, mode):
         return
     result = port.collect("auditor", binding)
     assert paths == [primary, child]
-    assert result["declarations"]["soft_delete_retention_days"] == 45
+    enabled = None if mode == "malformed" else True
+    if kind is AzureResourceKind.KEY_VAULT:
+        assert result["declarations"]["soft_delete_retention_days"] == 45
+        audit = {"audit_event_enabled": enabled}
+    else:
+        audit = {"kubernetes_audit_enabled": None if enabled is None else False,
+                 "kubernetes_admin_audit_enabled": enabled}
     assert result["declarations"]["diagnostics"] == {
         "api_version": DIAGNOSTIC_API_VERSION,
-        "audit_event_enabled": None if mode == "malformed" else True,
+        **audit,
         "workspace_matches_registration": mode != "other-workspace",
         "additional_destination_configured": True,
         "delivery_verified": False,
     }
     assert not result["authorizes_execution"]
     assert all(value not in repr(result) for value in ("private-logs", "private-archive", "private-addresses"))
+
+
+def test_aks_reports_configuration_without_inferring_identity_or_firewall_enforcement(azure_scope, now):
+    port, tokens, reqs = reader(azure_scope(AzureResourceKind.KUBERNETES_CLUSTER), now, properties={
+        "currentKubernetesVersion": "1.32.6", "kubernetesVersion": "1.34",
+        "publicNetworkAccess": "Disabled", "enableRBAC": True, "disableLocalAccounts": "true",
+        "apiServerAccessProfile": {"enablePrivateCluster": True, "disableRunCommand": False, "subnetId": "private-network"},
+        "aadProfile": {"managed": True, "enableAzureRBAC": True, "adminGroupObjectIDs": ["private-group"]},
+        "oidcIssuerProfile": {"enabled": True, "issuerURL": "private-issuer"},
+        "securityProfile": {"workloadIdentity": {"enabled": False}, "azureKeyVaultKms": {"enabled": True, "keyId": "private-key-id"}},
+        "networkProfile": {"networkPolicy": "cilium", "networkDataplane": "cilium"},
+    })
+    report = port.collect("auditor", azure_scope(AzureResourceKind.KUBERNETES_CLUSTER))
+    assert len(reqs) == len(tokens) == 1
+    facts = report["declarations"]
+    assert facts["observed_kubernetes_version"] == "1.32.6" and facts["public_network_access"] == "Disabled"
+    assert facts["local_accounts_disabled"] is None and facts["api_server_run_command_disabled"] is False
+    assert facts["api_server_private"] and facts["kubernetes_rbac"] and facts["azure_rbac"]
+    assert facts["oidc_issuer_enabled"] and facts["workload_identity_enabled"] is False
+    assert facts["network_policy"] == "cilium" and facts["key_vault_kms_enabled"]
+    assert not facts["workload_controls_verified"] and not report["authorizes_execution"]
+    assert all(value not in repr(report) for value in ("private-network", "private-group", "private-issuer", "private-key-id"))
 
 
 @pytest.mark.parametrize("mode", ["other-resource", "wrong-region", "redirect", "oversize"])
@@ -236,13 +270,13 @@ def test_foundry_rejects_unbound_responses_and_rechecks_before_child(foundry, no
     assert len(calls) == count
 
 
-@pytest.mark.parametrize("kind", [AzureResourceKind.STORAGE_ACCOUNT, AzureResourceKind.KEY_VAULT])
+@pytest.mark.parametrize("kind", [AzureResourceKind.STORAGE_ACCOUNT, AzureResourceKind.KEY_VAULT, AzureResourceKind.KUBERNETES_CLUSTER])
 def test_azure_cli_reads_only_the_pinned_private_registration(azure_scope, tmp_path, monkeypatch, capsys, kind):
     from sova.interfaces.cli import main
 
     now = datetime.now(UTC)
     binding = replace(azure_scope(kind), valid_until=now + timedelta(minutes=2))
-    if kind is AzureResourceKind.KEY_VAULT:
+    if kind in {AzureResourceKind.KEY_VAULT, AzureResourceKind.KUBERNETES_CLUSTER}:
         workspace = f"/subscriptions/{SUBSCRIPTION}/resourceGroups/{GROUP}/providers/Microsoft.OperationalInsights/workspaces/target-logs"
         binding = replace(binding, diagnostic_name="audit-export", diagnostic_workspace_id=workspace)
     doc = {"version": 1, **asdict(binding), "kind": str(binding.kind), "valid_until": binding.valid_until.isoformat()}

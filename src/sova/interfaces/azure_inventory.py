@@ -2,7 +2,7 @@
 
 from datetime import datetime
 import hashlib
-from sova.adapters.azure_arm_inventory import ARM_SCOPE, AzureArmBinding, AzureArmInventory, AzureFileCredential, AzureResourceKind
+from sova.adapters.azure_arm_inventory import ARM_SCOPE, DIAGNOSTIC_RESOURCES, AzureArmBinding, AzureArmInventory, AzureFileCredential, AzureResourceKind
 from sova.adapters.kubernetes.https import private_text
 from sova.domain.contracts import ContractError, ResourceScope, canonical_json, digest
 from sova.domain.json_documents import json_document
@@ -22,7 +22,7 @@ def collect_registered_azure(path, sha256, token_file):
     required = fields
     if value.get("kind") == AzureResourceKind.FOUNDRY_DEPLOYMENT:
         required |= {"account"}
-    elif value.get("kind") == AzureResourceKind.KEY_VAULT and "diagnostics" in value:
+    elif isinstance(value.get("kind"), str) and value["kind"] in DIAGNOSTIC_RESOURCES and "diagnostics" in value:
         required |= {"diagnostics"}
     if (type(value) is not dict or set(value) != required
             or type(value["version"]) is not int or value["version"] != 1 or type(value["scope"]) is not dict
@@ -32,7 +32,7 @@ def collect_registered_azure(path, sha256, token_file):
     diagnostics = value.get("diagnostics", {})
     if "diagnostics" in value and (type(diagnostics) is not dict or set(diagnostics) != {"name", "workspace_resource_id"}
                                    or any(type(item) is not str for item in diagnostics.values())):
-        raise ContractError("Exact Key Vault diagnostics registration required")
+        raise ContractError("Exact Azure diagnostics registration required")
     bound = AzureArmBinding(ResourceScope(**value["scope"]), value["subscription"], value["resource_group"],
                             AzureResourceKind(value["kind"]), value["name"], value["region"],
                             datetime.fromisoformat(value["valid_until"]), account=value.get("account"),

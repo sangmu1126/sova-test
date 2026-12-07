@@ -19,6 +19,7 @@ class AzureResourceKind(StrEnum):
     POSTGRESQL = "Microsoft.DBforPostgreSQL/flexibleServers"
     STORAGE_ACCOUNT = "Microsoft.Storage/storageAccounts"
     KEY_VAULT = "Microsoft.KeyVault/vaults"
+    KUBERNETES_CLUSTER = "Microsoft.ContainerService/managedClusters"
     FOUNDRY_DEPLOYMENT = "Microsoft.CognitiveServices/accounts/deployments"
 
 
@@ -27,6 +28,7 @@ API_VERSION = {
     AzureResourceKind.POSTGRESQL: "2024-08-01",
     AzureResourceKind.STORAGE_ACCOUNT: "2025-08-01",
     AzureResourceKind.KEY_VAULT: "2024-11-01",
+    AzureResourceKind.KUBERNETES_CLUSTER: "2026-02-01",
     AzureResourceKind.FOUNDRY_DEPLOYMENT: "2025-06-01",
 }
 _NAMES = {
@@ -34,11 +36,13 @@ _NAMES = {
     AzureResourceKind.POSTGRESQL: r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]",
     AzureResourceKind.STORAGE_ACCOUNT: r"[a-z0-9]{3,24}",
     AzureResourceKind.KEY_VAULT: r"(?![a-z0-9-]*--)[a-z][a-z0-9-]{1,22}[a-z0-9]",
+    AzureResourceKind.KUBERNETES_CLUSTER: r"[A-Za-z0-9](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?",
     AzureResourceKind.FOUNDRY_DEPLOYMENT: r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]|[A-Za-z0-9]",
 }
 FOUNDRY_ACCOUNT_KIND = "Microsoft.CognitiveServices/accounts"
 DIAGNOSTIC_KIND = "Microsoft.Insights/diagnosticSettings"
 DIAGNOSTIC_API_VERSION = "2021-05-01-preview"
+DIAGNOSTIC_RESOURCES = {AzureResourceKind.KEY_VAULT, AzureResourceKind.KUBERNETES_CLUSTER}
 _SUBSCRIPTION_ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 _WORKSPACE_ID = (rf"/subscriptions/{_SUBSCRIPTION_ID}/resourceGroups/[A-Za-z0-9_.()-]{{1,90}}"
                  r"/providers/Microsoft\.OperationalInsights/workspaces/[A-Za-z0-9][A-Za-z0-9-]{2,61}[A-Za-z0-9]")
@@ -62,7 +66,8 @@ class AzureFileCredential:
 
     def get_token(self, scope):
         data = json_document(private_text(self.path, limit=12288), 12288)
-        if (set(data) != {"scope", "token", "expires_on"} or data["scope"] != scope or scope != self.required_scope
+        if (type(data) is not dict or set(data) != {"scope", "token", "expires_on"}
+                or data["scope"] != scope or scope != self.required_scope
                 or type(data["expires_on"]) is not int or type(data["token"]) is not str
                 or not re.fullmatch(r"[A-Za-z0-9_.~/+\-=]{32,8192}", data["token"])):
             raise ContractError("Private Azure credential scope or format rejected")
@@ -98,11 +103,11 @@ class AzureArmBinding:
         elif self.account is not None:
             raise ContractError("An account name is allowed only for a Foundry deployment")
         if self.diagnostic_name is not None or self.diagnostic_workspace_id is not None:
-            if (self.kind is not AzureResourceKind.KEY_VAULT
+            if (self.kind not in DIAGNOSTIC_RESOURCES
                     or type(self.diagnostic_name) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", self.diagnostic_name)
                     or type(self.diagnostic_workspace_id) is not str or not re.fullmatch(_WORKSPACE_ID, self.diagnostic_workspace_id, re.I)
                     or self.diagnostic_workspace_id.split("/")[2].lower() != self.subscription):
-                raise ContractError("Key Vault diagnostics require an explicit name and same-subscription workspace")
+                raise ContractError("Azure diagnostics require an explicit name and same-subscription workspace")
         if self.scope.resource_id != self.resource_id:
             raise ContractError("Azure scope resource ID must match its registered ARM path")
         object.__setattr__(self, "valid_until", utc(self.valid_until))
@@ -170,7 +175,33 @@ def _foundry_facts(deployment, properties, account):
     }
 
 
+def _aks_facts(properties):
+    access = _mapping(properties.get("apiServerAccessProfile"))
+    identity = _mapping(properties.get("aadProfile"))
+    security = _mapping(properties.get("securityProfile"))
+    network = _mapping(properties.get("networkProfile"))
+    version = properties.get("currentKubernetesVersion")
+    return {
+        "observed_kubernetes_version": version if type(version) is str and re.fullmatch(r"[0-9]{1,2}\.[0-9]{1,3}\.[0-9]{1,4}", version) else None,
+        "public_network_access": _enum(properties.get("publicNetworkAccess"), "Enabled", "Disabled"),
+        "api_server_private": _explicit_bool(access.get("enablePrivateCluster")),
+        "api_server_run_command_disabled": _explicit_bool(access.get("disableRunCommand")),
+        "local_accounts_disabled": _explicit_bool(properties.get("disableLocalAccounts")),
+        "kubernetes_rbac": _explicit_bool(properties.get("enableRBAC")),
+        "managed_entra": _explicit_bool(identity.get("managed")),
+        "azure_rbac": _explicit_bool(identity.get("enableAzureRBAC")),
+        "oidc_issuer_enabled": _explicit_bool(_mapping(properties.get("oidcIssuerProfile")).get("enabled")),
+        "workload_identity_enabled": _explicit_bool(_mapping(security.get("workloadIdentity")).get("enabled")),
+        "key_vault_kms_enabled": _explicit_bool(_mapping(security.get("azureKeyVaultKms")).get("enabled")),
+        "network_policy": _enum(network.get("networkPolicy"), "none", "calico", "azure", "cilium"),
+        "network_data_plane": _enum(network.get("networkDataplane"), "azure", "cilium"),
+        "workload_controls_verified": False,
+    }
+
+
 def _facts(kind, properties):
+    if kind is AzureResourceKind.KUBERNETES_CLUSTER:
+        return _aks_facts(properties)
     if kind is AzureResourceKind.CONTAINER_APP:
         configuration = _mapping(properties.get("configuration"))
         ingress = _mapping(configuration.get("ingress"))
@@ -225,17 +256,29 @@ def _facts(kind, properties):
 
 def _diagnostic_facts(properties, binding):
     logs = properties.get("logs")
-    selected = None
+    enabled = None
     if type(logs) is list and len(logs) <= 64 and all(
         type(item) is dict and type(item.get("enabled")) is bool
         and any(type(item.get(key)) is str and item[key] for key in ("category", "categoryGroup")) for item in logs
     ):
-        selected = any(item["enabled"] and (item.get("category") == "AuditEvent"
-                       or item.get("categoryGroup") in ("audit", "allLogs")) for item in logs)
+        enabled = [item for item in logs if item["enabled"]]
+    if binding.kind is AzureResourceKind.KUBERNETES_CLUSTER:
+        categories = {"kubernetes_audit_enabled": "kube-audit", "kubernetes_admin_audit_enabled": "kube-audit-admin"}
+        if enabled is None:
+            declarations = dict.fromkeys(categories)
+        else:
+            explicit = {item.get("category") for item in enabled if type(item.get("category")) is str}
+            grouped = any(item.get("categoryGroup") in ("allLogs", "audit") for item in enabled)
+            declarations = {key: True if category in explicit else None if grouped else False
+                            for key, category in categories.items()}
+    else:
+        declarations = {"audit_event_enabled": (any(item.get("category") == "AuditEvent"
+                         or item.get("categoryGroup") in ("audit", "allLogs") for item in enabled)
+                        if enabled is not None else None)}
     workspace = properties.get("workspaceId")
     return {
         "api_version": DIAGNOSTIC_API_VERSION,
-        "audit_event_enabled": selected,
+        **declarations,
         "workspace_matches_registration": (workspace.casefold() == binding.diagnostic_workspace_id.casefold()
                                            if type(workspace) is str else None),
         "additional_destination_configured": any(bool(properties.get(key)) for key in (

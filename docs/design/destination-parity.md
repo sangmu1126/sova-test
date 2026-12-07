@@ -76,6 +76,7 @@ S3 선택은 명시적 환경 설정이며 bucket owner·동일 계정/리전의
 | Container Apps | 준비됐다고 보고된 배포 revision의 일치, revision 방식, 외부·평문 인입 허용, 이미지 digest 고정 여부 |
 | PostgreSQL Flexible Server | 공개 네트워크, Microsoft Entra·비밀번호 인증, 백업 보관·지역 이중화, HA 방식 |
 | Storage Account | 공개 네트워크·Blob·공유 키 허용, HTTPS 강제, 최소 TLS, 네트워크 기본 동작 |
+| Azure Kubernetes Service | 사설 API 설정·공개 접근·로컬 계정·Run Command 제한, Kubernetes 및 Azure RBAC, OIDC·워크로드 신원, 네트워크 정책·Key Vault 키 설정 |
 
 누락된 설정은 미확인으로 남긴다. 응답에서 시크릿·태그·실제 인증값·서비스 URL을 반환하지 않는다. 합성 응답으로 다른 경로·범위, 리디렉션, 초과 크기, 권한 회수를 거부하고 비밀 값이 결과에 포함되지 않는 것을 시험했다. Azure 리소스에 실제로 접속한 검증은 별도다. 운영 자격에는 테넌트 전용 읽기 역할, 실제 정상·거부 요청, 앱의 기능·데이터·복구 검증이 필요하다. 이 출력은 설정 관측이며 이전 실행 권한을 만들지 않는다. [Container Apps API](https://learn.microsoft.com/en-us/rest/api/resource-manager/containerapps/container-apps/get?view=rest-resource-manager-containerapps-2025-07-01) · [PostgreSQL API](https://learn.microsoft.com/en-us/rest/api/postgresql/servers?view=rest-postgresql-2024-08-01) · [Storage API](https://learn.microsoft.com/en-us/rest/api/storagerp/storage-accounts/get-properties?view=rest-storagerp-2025-08-01)
 
@@ -86,3 +87,11 @@ S3 선택은 명시적 환경 설정이며 bucket owner·동일 계정/리전의
 감사 설정도 조사하려면 같은 등록에 `diagnostics.name`과 같은 구독의 `diagnostics.workspace_resource_id`를 넣는다. 등록된 Key Vault의 정확한 하위 설정을 GET으로 확인한다. `AuditEvent`나 해당 카테고리 그룹의 활성 여부, 지정한 Log Analytics 워크스페이스와의 일치 여부, 추가 전송 대상 존재 여부만 기록한다. 다른 테넌트에서 온 값이나 설정 조회만으로 감사 배달을 통과시키지 않는다. [Diagnostic Settings Get](https://learn.microsoft.com/en-us/rest/api/monitor/diagnostic-settings/get?view=rest-monitor-2021-05-01-preview) · [Key Vault 로그 카테고리](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/supported-logs/microsoft-keyvault-vaults-logs)
 
 합성 ARM 응답을 사용한 23개 시험에서 등록 파일 지문, 주소 바꿔치기 거부, 중간 권한 회수, 다른 워크스페이스 표시, 규칙·식별자 비노출을 확인했다. 운영 자격에는 실제 앱 권한의 허용·다른 앱 권한의 거부, 키 회전·복원, 실제 감사 이벤트가 지정 저장소에서 조회되는지 시험해야 한다.
+
+### AKS의 제어면·감사 설정 조사
+
+`Microsoft.ContainerService/managedClusters`를 등록하면 ARM에서 보고한 현재 Kubernetes 버전과 제어면의 보호 설정을 읽는다. OIDC 발급기와 워크로드 신원 활성 여부를 각각 기록한다. 관리 그룹의 식별자, 발급기 주소·서브넷·키 위치는 응답에서 제외한다. 클러스터 자격 파일이나 운영 명령은 요청하지 않는다. [AKS Managed Clusters Get](https://learn.microsoft.com/en-us/rest/api/aks/managed-clusters/get?view=rest-aks-2026-02-01)
+
+지정한 진단 설정의 `kube-audit`와 `kube-audit-admin`을 구분한다. 변경 작업 로그만 켜져 있으면 조회를 포함하는 전체 로그는 확인되지 않은 상태로 둔다. 카테고리 그룹만 지정한 경우도 개별 로그 설정을 확정하지 않는다. 실제 배달 여부는 해당 워크스페이스에서 시험 이벤트를 조회해 확인한다. [AKS 감사 로그 범위](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/tables/microsoft-containerservice-managedclusters)
+
+합성 ARM 응답을 사용해 AKS·Key Vault의 등록 범위, 진단 전 권한 회수, 다른 리소스 응답 거부, 워크스페이스 일치, 비공개 속성 제거와 CLI 등록 해시를 확인했다. Azure와 AI 정책 단위 시험 49개가 통과했다. Azure 자원 생성이나 실제 AKS 호출은 없었다.
