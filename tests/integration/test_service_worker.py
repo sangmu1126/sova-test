@@ -25,6 +25,7 @@ import psycopg
 import pytest
 from sova_security.domain.protection_parity import Availability, ProtectionEndpoint, ProtectionPolicy, ProtectionRequirement
 from sova_security.domain.protection_profiles import production_protection_profile
+from test_order_http_handoff import http_business as http_business
 from test_service_control_plane import feeds_complete, register_everything, request_of
 
 from sova.adapters.ed25519_evidence import Ed25519EvidenceSigner
@@ -36,7 +37,7 @@ from sova.adapters.postgres_plans import PostgresLifecycleRepository
 from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
 from sova.application.handoff_coordinator import ProtectionBlocked
 from sova.application.service_contracts import example_service_contract
-from sova.domain.contracts import ResourceScope
+from sova.domain.contracts import ContractError, ResourceScope
 from sova.domain.evidence import EvidenceRecord, Gate, RevisionSet, VerificationObligation, VerificationResult
 from sova.domain.migration_program import (CLIENT_COMPLETION_VERIFIER, MigrationArea, MigrationProgramReference,
                                            ProgramRequirement, bind_program_observation, program_run_digest, six_area_program)
@@ -200,7 +201,7 @@ def prepare_program(service, registry, request, now):
     return program, signer, reference
 
 
-def publish_program_proofs(h, *, include):
+def publish_program_proofs(h, *, include, client_observation=None):
     program, signer, reference = h["program_gate"]
     profile = OperationalReadModels([{"tenant_id": h["tenant"], "application_id": h["app"],
                                       "health": None, "cost": None, "migration_program": {
@@ -214,13 +215,13 @@ def publish_program_proofs(h, *, include):
         if not include(ob):
             continue
         summary = {"report_sha256": "a" * 64}
+        result = VerificationResult.PASS
         if ob.verifier_version == CLIENT_COMPLETION_VERIFIER:
-            summary.update(method="reconciled_client_receipts_v1", latency_budget_ref="orders-slo-v1", scheduled=120,
-                           first_attempt_accepted=120, client_confirmed=120, database_reconciled=120,
-                           maximum_completion_ms=100, write_admission_pause_ms=50)
+            assert client_observation is not None
+            summary, result = client_observation
         artifact = bind_program_observation(program, program.service_contract_digest, ob.obligation_id, summary, run=reference.run)
         record = EvidenceRecord("fixture-" + uuid4().hex, ob.obligation_id, ob.scope, program.revisions,
-                                ob.verifier_version, at, program.valid_until, VerificationResult.PASS, "fixture-observation",
+                                ob.verifier_version, at, program.valid_until, result, "qualification-observation",
                                 sha256(observation_text(artifact).encode()).hexdigest())
         envelope = signer.sign(record, issued_at=at)
         h["plane"].publish_migration_observation(h["people"][Role.ATTESTOR], h["app"], profile,
@@ -244,9 +245,31 @@ def test_a_worker_takes_an_admitted_handoff_to_completion(postgres_database, now
     assert (h["app"], h["unit"]) not in w.open_units(h["tenant"])  # done: nothing to take
 
 
-def test_opted_in_worker_requires_current_and_causal_program_evidence(postgres_database, now, business, tmp_path):
+def test_opted_in_worker_requires_current_and_causal_program_evidence(postgres_database, now, http_business, tmp_path, request):
+    from contextlib import ExitStack
+    from qualification_orders import application as order_app, observe as read_orders, serve
+    from qualification_runtime import private_file
+    from sova.adapters.postgres_effects import PostgresEffectJournal
+    from sova.qualification.client_completion import build_completion_report
+    from sova.qualification.http_orders import OrderHttpClient
+    from sova.qualification.requests import OrderIntent, RequestJournal
+
+    business = http_business
     h = admitted(postgres_database, now, business, witness_dir=tmp_path, program_gate=True)
     lifecycle = PostgresLifecycleRepository(h["connect"], tenant_id=h["tenant"])
+    workload = sha256(b"one order before cutover and one after").hexdigest()
+    reference = h["program_gate"][2]
+    stack = ExitStack()
+    request.addfinalizer(stack.close)
+    client_journal = RequestJournal.create(tmp_path / "program-client.sqlite", run_id=reference.run_id,
+                                          tenant_id=h["tenant"], profile_digest=workload)
+    stack.callback(client_journal.close)
+    client_token = uuid4().hex
+    origin = stack.enter_context(serve(order_app(business, h["route"], client_journal.scope, client_token)))
+    client = OrderHttpClient(origin, bearer_token=client_token, journal=client_journal)
+    stack.callback(client.close)
+    first = OrderIntent("before", "verification-client", "before", "31.01")
+    assert client.submit(first) == 200
     programs = PostgresMigrationProgramRepository(lifecycle)
     other_plan = replace(h["plan"], plan_id="other-handoff")
     with pytest.raises(RepositoryConflict, match="already bound"):
@@ -270,7 +293,34 @@ def test_opted_in_worker_requires_current_and_causal_program_evidence(postgres_d
     with pytest.raises(ProtectionBlocked, match="observations are incomplete"):
         drive()
     assert h["route"].get() == business["names"]["tgt"]
-    profile = publish_program_proofs(h, include=lambda ob: ob.due_gate == Gate.POSTFLIGHT)
+    assert client.submit(OrderIntent("after", "verification-client", "after", "29.03")) == 200
+    assert client.lookup(first) == 200
+    final_readback = read_orders(business, business["names"]["tgt"], client_journal)
+    plan = h["plan"]
+    roles = ("pause_admission", "activate_target", "commit_route")
+    with lifecycle.transaction() as conn:
+        conn.execute("SET TRANSACTION READ ONLY")
+        rows = conn.execute("""SELECT fingerprint,command_document,status,revision,observation_document
+            FROM sova_control.effects WHERE tenant_id=%s AND application_id=%s AND operation_id=%s
+                AND command_document->>'action'=ANY(%s::text[]) AND status='confirmed_applied'""",
+                            (h["tenant"], h["app"], plan.plan_id, list(roles))).fetchall()
+    assert len(rows) == 3 and {row[1]["action"] for row in rows} == set(roles)
+    by_action = {row[1]["action"]: PostgresEffectJournal._decode(row) for row in rows}
+    receipts = dict(reference=reference, plan=plan, workload_profile_digest=workload, scheduled=2,
+                    journal=client_journal.snapshot(), database_readback=final_readback,
+                    authority_effects=tuple(by_action[role] for role in roles),
+                    availability=h["world"]["contract"].document["spec"]["availability"])
+    real_receipt, verdict, private_report = build_completion_report(**receipts)
+    assert verdict == VerificationResult.PASS and real_receipt["scheduled"] == 2
+    assert real_receipt["database_reconciled"] == real_receipt["first_attempt_accepted"] == 2
+    with pytest.raises(ContractError, match="another run or workload"):
+        build_completion_report(**(receipts | {"reference": replace(reference, run_id="foreign-run")}))
+    missing, verdict, _ = build_completion_report(**(receipts | {"scheduled": 3}))
+    assert verdict == VerificationResult.UNKNOWN and missing["maximum_completion_ms"] is None
+    if parent := os.environ.get("SOVA_TEST_QUALIFICATION_ARTIFACTS"):
+        private_file(Path(parent) / "independent-program-client-report.json", private_report.decode())
+    profile = publish_program_proofs(h, include=lambda ob: ob.due_gate == Gate.POSTFLIGHT,
+                                     client_observation=(real_receipt, VerificationResult.PASS))
     auditor = h["people"][Role.AUDITOR]
     def report():
         return h["plane"].migration_readiness(auditor, h["app"], profile)["report"]["run_verification"]
