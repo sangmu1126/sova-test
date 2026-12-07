@@ -90,6 +90,10 @@ PostgreSQL은 같은 앱의 요청 ID를 한 번만 예약한다. 재전송, 리
 
 Metal 실행은 로컬 TLS와 프로세스의 외부 IPv4·IPv6 연결 차단을 사용했다. 7B 실행의 응답 시간은 약 0.72~1.30초였으며 일곱 번째 요청은 차단됐다. 고정 주제 6건 중 5건에 대한 합격 기준이다. 고객 품질 또는 데이터 위치 자격은 발급하지 않았다. 앞선 7B 초기 실행에서는 전용 DB 준비 시간과 비공개 파일의 모드·경로 검증에서 중단됐고 설정을 바로잡은 뒤에 모델 요청을 비교했다. 원본은 `local-dev-records/sova-llama-cpp-20261207/trial-quality-c`, `sova-qwen-cpu-20261207`, `sova-llama-metal-20261207/native-b`, `sova-qwen-7b-metal-20261207/native-d`에 있다. [Qwen 7B 고정 모델 리비전](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF/commit/293ca9a10157b0e5fc5cb32af8b636a88bede891) · [llama.cpp b13026](https://github.com/ggml-org/llama.cpp/releases/tag/b13026)
 
+세 언어의 합성 문장 54건으로 다시 평가했다. 영어는 17/18건, 한국어와 일본어는 각각 15/18건을 맞혔다. 세 언어 모두 각 분류에서 6건 중 4건 이상을 맞혔고, 인증 API의 54건은 모두 성공했으며 55번째는 한도 초과로 HTTP 422를 반환했다. 실제 TLS PostgreSQL의 영속 예약은 54건이었다.
+
+첫 다국어 실행은 모델 정답 수는 같았지만 VM DB 시계와 조회 시간 기준을 통과하지 못했다. 같은 모델과 입력을 Mac의 별도 네이티브 TLS PostgreSQL로 반복해 시계 전후 대조와 시험 7건을 통과했다. 시험 DB와 모델 프로세스를 정리했다. 이번 결과는 합성 입력의 최소 품질 기준을 충족하며 고객 품질 및 위치 증명은 발급하지 않았다. 원문은 `local-dev-records/sova-qwen-7b-metal-20261207/native-multilingual-c/qualification`에 있다.
+
 추가 호출은 별도 승인을 받은 뒤에만 실행한다. [옵트인 실환경 시험](../../tests/integration/test_bedrock_text_personal_live.py)은 정확한 개인 계정, 전용 PostgreSQL, 비공개 시도 파일, 보존된 목적지 리전 목록을 요구한다. 시도 파일은 최초 전송 직전에 생성하며 같은 파일을 쓰는 실행은 다시 전송하지 않는다.
 
 ## Gemini Enterprise Agent Platform의 관할 고정 텍스트 경로
