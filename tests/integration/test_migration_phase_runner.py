@@ -11,6 +11,7 @@ from sova.adapters.postgres_effects import PostgresEffectJournal
 from sova.adapters.postgres_execution import PostgresExecutionOwnership
 from sova.adapters.postgres_governance import PostgresSecurityHolds
 from sova.adapters.postgres_operations import PostgresOperationRepository
+from sova.adapters.postgres_registrations import PostgresRegistrations
 from sova.application.migration_phase_runner import MigrationPhaseRunner
 from sova.application.migration_phases import PhaseAction, compile_migration_phase
 from sova.domain.contracts import ContractError, EffectStatus
@@ -318,6 +319,38 @@ def test_final_readback_failure_does_not_become_phase_success(saved, now, adapte
         services[1].get("app", "phase-op").state.status
         == OperationStatus.RECOVERY_REQUIRED
     )
+
+
+def test_service_contract_changed_between_final_read_and_commit_requires_recovery(saved, now, adapter, monkeypatch):
+    programs, operations, _ = services = setup(saved)
+    registrations = PostgresRegistrations(programs.lifecycle.connect, tenant_id=programs.tenant_id)
+    final_commit = programs.finish_phase
+    original = registrations.current("service_contract", "app")
+    changed = original.document
+    changed["metadata"]["revision"] += 1
+    changed["spec"]["availability"]["latency_budget_ref"] = "replacement-latency-budget"
+
+    def finish(*args, **kwargs):
+        assert operations.get("app", "phase-op").state.status == OperationStatus.VERIFYING
+        updated = registrations.register(
+            "service_contract", "app", changed,
+            expected_revision=original.revision, registered_by="contract-publisher",
+        )
+        assert updated.digest != original.digest
+        return final_commit(*args, **kwargs)
+
+    monkeypatch.setattr(programs, "finish_phase", finish)
+    with pytest.raises(ContractError, match="current program and service contract"):
+        runner(saved, services, now).run(
+            "app", "phase-op", owner_id="worker", evidence=saved[3], adapter_factory=lambda *_: adapter,
+        )
+    assert len(adapter.calls) == 1
+    assert operations.get("app", "phase-op").state.status == OperationStatus.RECOVERY_REQUIRED
+    with pytest.raises(RecordNotFound):
+        programs.get_phase_completion(operations, "app", "phase-op")
+    with programs.lifecycle.transaction() as conn:
+        assert conn.execute("SELECT owner_id FROM sova_control.app_execution").fetchone() == ("worker",)
+        assert conn.execute("SELECT status FROM sova_control.effects").fetchone() == (str(EffectStatus.APPLIED),)
 
 
 def test_adapter_cannot_request_another_steps_grant(saved, now, adapter):

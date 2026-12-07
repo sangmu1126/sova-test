@@ -15,10 +15,19 @@ re-decodes the document. Rows are tenant-scoped by row security.
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from hashlib import sha256
 import json
 
 from sova.domain.contracts import ContractError, canonical_json, identifier, utc
 from sova.adapters.registration import registry_codec as codecs
+
+
+def lock_service_contract(conn, tenant_id, application_id, *, shared=False):
+    """Serialize current service-contract publication with phase completion."""
+    scope = canonical_json({"tenant": tenant_id, "application": application_id})
+    key = int.from_bytes(sha256(("sova-service-contract:" + scope).encode()).digest()[:8], "big", signed=True)
+    query = "SELECT pg_advisory_xact_lock_shared(%s)" if shared else "SELECT pg_advisory_xact_lock(%s)"
+    conn.execute(query, (key,))
 
 
 class RegistrationConflict(ContractError):
@@ -82,6 +91,8 @@ class PostgresRegistrations:
         digest, canonical = value.fingerprint, canonical_json(document, limit=1048576)
         revision = expected_revision + 1
         with self.transaction() as conn:
+            if kind == "service_contract":
+                lock_service_contract(conn, self.tenant_id, subject_id)
             if expected_revision == 0:
                 moved = conn.execute(
                     """INSERT INTO sova_control.registration_heads

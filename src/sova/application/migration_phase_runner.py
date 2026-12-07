@@ -231,6 +231,7 @@ class MigrationPhaseRunner:
                 completion,
                 expected_revision=state.revision,
                 action_registry=self.registry(application_id),
+                evidence=evidence,
             )
             state = committed.state
             return self.outcome(committed, proof)

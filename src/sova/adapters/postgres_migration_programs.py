@@ -9,13 +9,14 @@ from hashlib import sha256
 from psycopg.types.json import Jsonb
 
 from sova.adapters.migration_codec import decode_migration_program
+from sova.adapters.postgres_registrations import lock_service_contract
 from sova.application.migration_phases import (
     MigrationPhase,
     compile_migration_phase,
     phase_action_digest,
 )
 from sova.domain.contracts import ContractError, digest, identifier
-from sova.domain.evidence import EvidenceRecord
+from sova.domain.evidence import EvidenceRecord, VerificationResult, evaluate_gate
 from sova.domain.json_documents import json_document
 from sova.domain.migration_program import matches_program_observation
 from sova.ports.plans import RecordNotFound, RepositoryConflict
@@ -83,6 +84,11 @@ class PostgresMigrationProgramRepository:
 
     def require_evidence(self, binding, evidence):
         """Authenticate the source/target program and current contract in one storage snapshot."""
+        with self.lifecycle.transaction() as conn:
+            conn.execute("SET LOCAL statement_timeout='2500ms'")
+            self._require_evidence(conn, binding, evidence)
+
+    def _require_evidence(self, conn, binding, evidence):
         if (type(evidence) is not tuple or len(evidence) > 4096
                 or any(not isinstance(record, EvidenceRecord) for record in evidence)):
             raise ContractError("Immutable migration evidence snapshot required")
@@ -95,9 +101,7 @@ class PostgresMigrationProgramRepository:
             # The execution gate still requires every due proof.
             return
         app = binding.plan.application_id
-        with self.lifecycle.transaction() as conn:
-            conn.execute("SET LOCAL statement_timeout='2500ms'")
-            rows = conn.execute("""SELECT x.obligation_id, x.artifact_digest, h.digest, o.document
+        rows = conn.execute("""SELECT x.obligation_id, x.artifact_digest, h.digest, o.document
                 FROM jsonb_to_recordset(%s::jsonb) AS x(obligation_id text, artifact_digest text)
                 JOIN sova_control.registration_heads h ON h.tenant_id=%s AND h.subject_id=%s
                     AND h.kind='service_contract'
@@ -138,6 +142,7 @@ class PostgresMigrationProgramRepository:
         *,
         expected_revision,
         action_registry,
+        evidence,
     ):
         from datetime import timedelta
         from sova.adapters.postgres_effects import PostgresEffectJournal
@@ -220,10 +225,22 @@ class PostgresMigrationProgramRepository:
             if len(completion.observations) != len(plan.steps):
                 raise ContractError("Every phase effect needs a fresh final readback")
             journal = PostgresEffectJournal(ownership, lease)
+            # Keep the contract unchanged across the last evidence check and commit.
+            # The worker role needs only read access to the registration records.
+            conn.execute("SET LOCAL statement_timeout='2500ms'")
+            lock_service_contract(conn, self.tenant_id, plan.application_id, shared=True)
+            self._require_evidence(conn, binding, evidence)
             _, database_now = ownership.require_current(conn, lease)
             saved.approval.require_valid(plan, database_now)
+            gate = binding.execution_gate(plan, database_now)
+            assessment = evaluate_gate(gate, plan.obligations, evidence, plan.revisions, now=database_now)
+            required = tuple(d for d in assessment.decisions if d.obligation.required and d.obligation.due_gate <= gate)
+            if not required or any(d.result != VerificationResult.PASS for d in required):
+                raise ContractError("Phase completion requires current passing evidence")
+            accepted = {d.evidence_id for d in required}
             if completion.verified_until > min(
-                plan.valid_until, saved.approval.valid_until, lease.valid_until
+                plan.valid_until, saved.approval.valid_until, lease.valid_until,
+                *(record.valid_until for record in evidence if record.evidence_id in accepted),
             ):
                 raise ContractError(
                     "Phase completion exceeds an authorization lifetime"
