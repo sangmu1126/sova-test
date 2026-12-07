@@ -1,7 +1,11 @@
 """Real PG repositories, approval, lease, effects and signatures; fake provider."""
 
 from datetime import UTC, datetime, timedelta
+from contextlib import ExitStack
 from dataclasses import replace
+import json
+import os
+from pathlib import Path
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -10,6 +14,7 @@ from fastapi.testclient import TestClient
 from security_patch_support import patch_bundle, patch_rescan, signed_input_authority
 from sova.adapters.harbor_evidence_registry import HarborEvidenceRegistry
 from sova.adapters.postgres_operations import PostgresOperationRepository
+from sova.adapters.postgres_plans import PostgresLifecycleRepository
 from sova.adapters.postgres_execution import PostgresExecutionOwnership
 from sova.adapters.postgres_effects import PostgresEffectJournal
 from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
@@ -64,20 +69,23 @@ def setup(postgres_bundle):
     return prepare_patch(postgres_bundle)
 
 
-def prepare_patch(postgres_bundle, *, harbor=False):
+def prepare_patch(postgres_bundle, *, harbor=False, deployed=None):
     lifecycle, base_plan, _, _, _ = postgres_bundle
-    scope = base_plan.steps[0].scope
+    scope = deployed.scope if deployed is not None else base_plan.steps[0].scope
     origin = datetime.now(UTC) - timedelta(seconds=5)
-    inputs, assessment, request, receipt = patch_bundle(scope, origin)
+    inputs, assessment, request, receipt = patch_bundle(scope, origin, deployed=deployed)
     sandbox = candidate = None
     if harbor:
         profile = request.profile
         sandbox = SandboxRequest(scope, "harbor-patch-qualification", request.proposal.base_source_digest,
             profile.test_bundle_digest, "sandbox/agent@sha256:" + profile.runner_image_digest,
             "sandbox/verifier@sha256:" + profile.verifier_image_digest, profile.max_seconds, request.valid_until)
-        candidate = SandboxArtifact(sandbox.request_id, sandbox.fingerprint, sandbox.source_digest,
-            request.proposal.patch_artifact_digest, receipt.artifacts[0].image_digest, sandbox.tests_digest,
-            receipt.issued_at - timedelta(seconds=1), receipt.valid_until)
+        if deployed is None:
+            candidate = SandboxArtifact(sandbox.request_id, sandbox.fingerprint, sandbox.source_digest,
+                request.proposal.patch_artifact_digest, receipt.artifacts[0].image_digest, sandbox.tests_digest,
+                receipt.issued_at - timedelta(seconds=1), receipt.valid_until)
+        else:
+            candidate = deployed.candidate(sandbox, request.proposal, now=datetime.now(UTC))
         receipt = replace(receipt, artifacts=(replace(receipt.artifacts[0], provenance_digest=candidate.fingerprint),))
 
     def clock():
@@ -147,9 +155,13 @@ def prepare_patch(postgres_bundle, *, harbor=False):
     )
     if harbor:
         revisions = RevisionSet(candidate.source_digest, candidate.fingerprint, request.proposal.policy_digest, "9" * 64)
+        artifact_digest = deployed.trial_digest if deployed is not None else "8" * 64
+        # The host checks the just-read export now. The archived sandbox's
+        # finish time remains the distinct artifact creation timestamp.
+        observed = clock() if deployed is not None else candidate.created_at
         proofs = tuple(EvidenceRecord("harbor-evidence-" + str(i), obligation.obligation_id, scope, revisions,
-            obligation.verifier_version, candidate.created_at, candidate.valid_until, R.PASS,
-            "harbor-test-observation-" + str(i), "8" * 64)
+            obligation.verifier_version, observed, candidate.valid_until, R.PASS,
+            "harbor-test-observation-" + str(i), artifact_digest)
             for i, obligation in enumerate(sandbox_obligations))
         state["harbor_registration"] = HarborPatchRegistration(request.fingerprint, sandbox, candidate, "9" * 64,
             tuple((test.verifier_version, signer.issuer_id) for test in sandbox_obligations), proposal_scope=request.proposal.scope)
@@ -173,7 +185,7 @@ def prepare_patch(postgres_bundle, *, harbor=False):
         assert first.status_code == 200 and first.json()["revision"] == 1
         persisted = PostgresSignedEvidence(lifecycle.connect, tenant_id=scope.tenant_id)
         for record in proofs:
-            persisted.save_envelope(signer.sign(record, issued_at=receipt.issued_at))
+            persisted.save_envelope(signer.sign(record, issued_at=max(receipt.issued_at, record.observed_at)))
         current_trust = PostgresVerifierRegistry(lifecycle.connect, tenant_id=scope.tenant_id,
                                                  application_id=scope.application_id)
 
@@ -199,7 +211,8 @@ def prepare_patch(postgres_bundle, *, harbor=False):
         admission = HarborPatchAdmission(sandbox=sandbox_admission, rehearsal=admission,
                                         registered_proof=registry.lookup, clock=clock)
     decision = admission.verify("operator", request=request, receipt=receipt)
-    adapters = {scope: "test-qualified-artifact-adapter"}
+    assert decision.allowed, decision.reasons
+    adapters = {scope: deployed.adapter_id if deployed is not None else "test-qualified-artifact-adapter"}
     plan, binding = compile_patch(
         request,
         receipt,
@@ -291,8 +304,11 @@ def prepare_patch(postgres_bundle, *, harbor=False):
             )
 
     def observe(command, current):
+        measured = deployed.observe(command) if deployed is not None else None
+        resource_revision = measured.resource_version if measured is not None else "resource-v2"
+        state["runtime_snapshot"] = measured
         reassessment, after_assessment, after_inputs = patch_rescan(
-            inputs, assessment, request.proposal, current.artifacts[0], clock()
+            inputs, assessment, request.proposal, current.artifacts[0], clock(), resource_revision=resource_revision,
         )
         for value in (*after_inputs, after_assessment, reassessment):
             artifacts.register(scope, value, actor_id=signer.issuer_id)
@@ -302,7 +318,7 @@ def prepare_patch(postgres_bundle, *, harbor=False):
             plan.fingerprint,
             command.fingerprint,
             current.artifacts[0],
-            "resource-v2",
+            resource_revision,
             signer.issuer_id,
             "e" * 64,
             R.PASS,
@@ -341,6 +357,8 @@ def prepare_patch(postgres_bundle, *, harbor=False):
         clock=clock,
     )
 
+    adapter = Adapter() if deployed is None else deployed.register(binding.artifacts[0], request, receipt)
+
     def run():
         return service.execute_step(
             "operator",
@@ -351,7 +369,7 @@ def prepare_patch(postgres_bundle, *, harbor=False):
             operation_id=lease.operation_id,
             epoch=lease.epoch,
             evidence=records,
-            adapter=Adapter(),
+            adapter=adapter,
         )
 
     state["service"] = service
@@ -423,6 +441,41 @@ def test_harbor_patch_requires_verified_candidate_through_the_existing_executor(
     else:
         assert run().effect.status == EffectStatus.APPLIED
         assert state["calls"] == 1
+
+
+def test_live_harbor_kubernetes_manifest_survives_the_stored_patch_approval(
+        postgres_bundle, postgres_database, request):
+    root = os.environ.get("SOVA_TEST_LOCAL_HARBOR_RUNTIME")
+    if not root:
+        pytest.skip("The explicit run-owned Harbor and kind qualification is required")
+    assert os.environ.get("SOVA_TEST_CONTROL_POOL_PINNED") == "1"
+    from qualification_kind_harbor import LiveHarborDeployment
+    from qualification_pool import ControlPool
+
+    stack = ExitStack()
+    request.addfinalizer(stack.close)
+    pool = stack.enter_context(ControlPool(*postgres_database))
+    assets = Path(root)
+    originals = assets.parent / "sova-harbor-benign-20261207"
+    repository, base_plan, _, _, _ = postgres_bundle
+    lifecycle = PostgresLifecycleRepository(pool.connect, tenant_id=repository.tenant_id, clock=repository.clock)
+    live = LiveHarborDeployment(assets=assets, state_dir=assets / "kind", harbor_assets=originals,
+        tenant=repository.tenant_id, application=base_plan.application_id,
+        clock=lambda: datetime.now(UTC) - timedelta(seconds=1))
+    state, run, _, journal, _, _, _ = prepare_patch((lifecycle, *postgres_bundle[1:]), harbor=True, deployed=live)
+    result = run()
+    assert result.effect.status == EffectStatus.APPLIED
+    assert journal.get(result.effect.command) == result.effect
+    assert result.observation.artifact.image_digest == live.new_digest
+    assert state["runtime_snapshot"].observed_image_digests == (live.new_digest,)
+    assert state["runtime_snapshot"].rollout_ready
+    assert live.health().encode() == live.patch_bytes
+    summary = {"hosted_scope": "run-owned kind and TLS PostgreSQL", "harbor_trial_sha256": live.trial_digest,
+               "before_manifest_sha256": live.old_digest, "verified_installed_manifest_sha256": live.new_digest,
+               "exact_http_bytes_confirmed": True, "signed_guard_admitted": True, "execution_recorded": True,
+               "risk_and_rescan_fixture": "synthetic", "production_qualification_issued": False}
+    path = Path(os.environ["SOVA_TEST_QUALIFICATION_ARTIFACTS"]) / "harbor-kind-promotion.json"
+    path.write_text(json.dumps(summary, indent=2) + "\n")
 
 
 def test_authenticated_detection_hold_blocks_existing_patch_execution(setup):

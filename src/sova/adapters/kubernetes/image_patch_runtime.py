@@ -15,6 +15,10 @@ from sova.domain.contracts import ContractError, ResourceScope, canonical_json, 
 from sova_security.domain.assessment import Document
 
 
+class KubernetesRuntimeChanged(ContractError):
+    """A fresh read is needed because the Deployment changed during observation."""
+
+
 @dataclass(frozen=True, slots=True)
 class KubernetesRuntimeSnapshot(Document):
     scope: ResourceScope
@@ -301,7 +305,7 @@ class KubernetesRuntimeCollector:
         # or concurrently changed Deployment cannot borrow the earlier pod proof.
         final_deployment = reader._deployment(command)
         if final_deployment != deployment:
-            raise ContractError("Deployment changed during runtime collection")
+            raise KubernetesRuntimeChanged("Deployment changed during runtime collection")
         final = utc(self.clock())
         if final < started:
             raise ContractError("Runtime collection clock moved backwards")

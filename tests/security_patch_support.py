@@ -2,6 +2,7 @@
 
 from dataclasses import fields, is_dataclass, replace
 from datetime import datetime
+import hashlib
 import json
 from pathlib import Path
 
@@ -11,7 +12,7 @@ from sova_security.domain.assessment import assess_risk
 from sova_security.domain.patch_reassessment import reassess_patch
 
 
-def patch_bundle(scope, now):
+def patch_bundle(scope, now, *, deployed=None):
     data = json.loads(
         (
             Path(__file__).parent / "fixtures/security/synthetic-patch-v1.json"
@@ -38,8 +39,11 @@ def patch_bundle(scope, now):
         return value
 
     inventory, scan, exposure, policy = tuple(shift(v) for v in originals)
-    scan = replace(scan, inventory_digest=inventory.fingerprint)
-    exposure = replace(exposure, inventory_digest=inventory.fingerprint)
+    if deployed is not None:
+        inventory = replace(inventory, image_digest=deployed.old_digest, configuration_digest=deployed.config_digest,
+                            resource_revision=deployed.resource_version, source_digest=deployed.source_digest)
+    scan = replace(scan, inventory_digest=inventory.fingerprint, image_digest=inventory.image_digest)
+    exposure = replace(exposure, inventory_digest=inventory.fingerprint, resource_revision=inventory.resource_revision)
     inputs = (inventory, scan, exposure, policy)
     assessment = assess_risk(*inputs, now=now)
     request = shift(restore(data["request"]))
@@ -48,12 +52,32 @@ def patch_bundle(scope, now):
         assessment_digest=assessment.fingerprint,
         inventory_digest=inventory.fingerprint,
         policy_digest=policy.fingerprint,
+        base_source_digest=inventory.source_digest,
+        base_image_digest=inventory.image_digest,
+        base_configuration_digest=inventory.configuration_digest,
         findings=(assessment.decisions[0].fingerprint,),
     )
+    profile = request.profile
+    requirements = request.requirements
+    if deployed is not None:
+        from sova_security.domain.remediation import FileChange, fix_test_id
+
+        changed = FileChange("status-label.txt", hashlib.sha256(deployed.base_body.encode()).hexdigest(),
+                             hashlib.sha256(deployed.patch_bytes).hexdigest())
+        proposal = replace(proposal, patch_artifact_digest=changed.after_digest, changes=(changed,))
+        profile = replace(profile, allowed_files=(changed.path,), test_bundle_digest=deployed.tests_digest,
+                          runner_image_digest=deployed.runner_digest, verifier_image_digest=deployed.verifier_digest,
+                          egress_policy_digest=deployed.egress_digest)
+        bound_fix_test = fix_test_id(proposal.findings[0])
+        requirements = tuple(replace(test, test_id=bound_fix_test) if test.test_id.startswith("security-fix:") else test
+                             for test in requirements)
     request = replace(
         request,
         proposal=proposal,
-        targets=(replace(request.targets[0], snapshot_digest=inventory.fingerprint),),
+        profile=profile,
+        requirements=requirements,
+        targets=(replace(request.targets[0], snapshot_digest=inventory.fingerprint,
+                         base_image_digest=inventory.image_digest),),
     )
     receipt = shift(restore(data["receipt"]))
     receipt = replace(
@@ -61,17 +85,27 @@ def patch_bundle(scope, now):
         request_digest=request.fingerprint,
         proposal_digest=proposal.fingerprint,
     )
+    if deployed is not None:
+        proofs = tuple(replace(proof, image_digest=deployed.old_digest if proof.phase == "before" else deployed.new_digest,
+                               test_id=bound_fix_test if proof.test_id.startswith("security-fix:") else proof.test_id)
+                       for proof in receipt.proofs)
+        receipt = replace(receipt, changed_files=proposal.changes, test_bundle_digest=profile.test_bundle_digest,
+                          runner_image_digest=profile.runner_image_digest, verifier_image_digest=profile.verifier_image_digest,
+                          egress_policy_digest=profile.egress_policy_digest,
+                          artifacts=(replace(receipt.artifacts[0], source_digest=deployed.candidate_source_digest,
+                                             configuration_digest=deployed.config_digest, image_digest=deployed.new_digest),),
+                          proofs=proofs)
     return inputs, assessment, request, receipt
 
 
-def patch_rescan(inputs, baseline, proposal, artifact, at):
+def patch_rescan(inputs, baseline, proposal, artifact, at, *, resource_revision="resource-v2"):
     """Synthetic fixed-package observations, not a real scanner invocation."""
     inventory = replace(
         inputs[0],
         source_digest=artifact.source_digest,
         image_digest=artifact.image_digest,
         configuration_digest=artifact.configuration_digest,
-        resource_revision="resource-v2",
+        resource_revision=resource_revision,
         observed_at=at,
         components=(replace(inputs[0].components[0], version="1.1"),),
     )

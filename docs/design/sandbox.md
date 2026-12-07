@@ -65,3 +65,9 @@ prompt injection, 악성 archive/path, fork·디스크·메모리 고갈, egress
 후보는 기존 등록 API의 `harbor_patch` 유형으로 등록한다. 등록자는 동일 테넌트의 현행 리허설을 참조하고, 그 리허설에 포함된 대상으로만 후보를 게시할 수 있다. 등록 리비전이 일치해야 하며 같은 실행의 요청·후보·검증자 식별자는 변경할 수 없다. 철회한 실행을 다시 활성화하려면 새 리허설과 검증이 필요하다. 등록 이력은 보존하며 후보 등록 자체를 배포로 표시하는 변경 이벤트는 생성하지 않는다. 콘솔에서 이 유형을 조회할 수 있다.
 
 격리 PostgreSQL 17.12에서 TLS로 서명과 검증자 권한을 읽었다. 등록 API를 실제 DB에 연결한 시험은 다른 테넌트와 일반 실행자의 등록 거부, 리비전 충돌, 후보 철회·재활성화 거부, 최신 서명 검증을 확인했다. 시험에는 합성 후보와 시험용 배포 어댑터를 사용했다. 원문은 `local-dev-records/sova-harbor-patch-postgres-20261207-e`에 보존했다. 고객 앱의 Harbor 실행부터 실제 배포까지 연결하는 인수는 남아 있다.
+
+### 실제 Harbor 후보의 kind 배포와 HTTP 대조
+
+같은 제한된 변경 제안을 실제 격리 Harbor 작업에서 다시 실행했다. 결과 파일을 후보 이미지에 포함하고 OCI 레이아웃의 manifest·config·각 레이어 길이와 SHA-256을 독립 확인했다. 단일 Linux arm64 manifest만 이 시험에 등록했다. 승인에는 Harbor 산출물, 원본과 대상 digest 및 검증자의 유효한 서명을 결속했다.
+
+TLS PostgreSQL 등록·승인·효과 원장을 통해 전용 kind의 Deployment를 `ab93cfb9…`에서 `7ba508f7…`로 실제 변경했다. 별도 서비스 계정으로 Deployment·ReplicaSet·Pod를 읽고 실행 digest와 HTTP 응답 바이트가 후보에 일치하는 것을 확인했다. 첫 실행에서 Deployment 상태가 조회 도중 바뀌자 사후 확인을 보류했다. 다음 전용 실행은 변화가 감지된 스냅샷을 폐기하고 읽기만 다시 수행해 안정된 상태를 확인했다. 시험 중 취약점 위험 입력과 재스캔 결과는 합성값이었다. 고객 앱의 스캐너·롤백·배포 권한 인수는 별도다. 원문은 `local-dev-records/sova-harbor-kind-approval-20261207-{e,f}`에 있다. [OCI Manifest](https://github.com/opencontainers/image-spec/blob/v1.1.1/manifest.md)
