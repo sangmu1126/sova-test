@@ -63,6 +63,24 @@ def test_aws_refuses_the_team_profile_before_using_aws_sdk(runner, tmp_path, mon
         runner.AWSPeer(tmp_path, "123456789abc", "bravo-personal")
 
 
+def test_read_only_preflight_reports_missing_eice_without_stopping_gcp_checks(runner, tmp_path, monkeypatch):
+    aws = SimpleNamespace(preflight=lambda: {"ImageId": "fixture-ami"}, get_eice_role=lambda: None,
+                          inventory=lambda: {}, prepare_temporary_role=lambda: pytest.fail("Role created"))
+    checks = []
+    gcp = SimpleNamespace(preflight=lambda: checks.append("gcp"), provision=lambda *_: pytest.fail("VM created"))
+    monkeypatch.setattr(runner, "AWSPeer", lambda *_: aws)
+    monkeypatch.setattr(runner, "Source", lambda *_, **__: gcp)
+    monkeypatch.setattr(runner, "cloud", lambda *_, **__: {"name": runner.GCE_IMAGE, "status": "READY",
+                                                         "architecture": "X86_64"})
+    receipt = runner.run(tmp_path / "read", "aws-to-gcp", "default", preflight_only=True)
+    assert checks == ["gcp"] and receipt["preflight_passed"] is True
+    assert receipt["provisioning_ready"] is False and receipt["provisioning_started"] is False
+    assert receipt["aws_access_mode"] == "eice-role-absent"
+    with pytest.raises(RuntimeError, match="Instance Connect role is absent"):
+        runner.run(tmp_path / "changes-not-authorized", "aws-to-gcp", "default")
+    assert checks == ["gcp"]
+
+
 def test_cleanup_preserves_a_service_role_created_by_another_session(runner):
     peer = object.__new__(runner.AWSPeer)
     peer.role_description = "Disposable Sova direct cloud trial 123456789abc"

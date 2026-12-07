@@ -83,9 +83,13 @@ def run(directory, direction, profile, cleanup_only=False, preflight_only=False,
             aws = make_aws()
             image = aws.preflight()
             role = aws.get_eice_role()
-            if role is None and not allow_temporary_eice_role:
+            if role is None and not allow_temporary_eice_role and not preflight_only:
                 raise RuntimeError("EC2 Instance Connect role is absent, explicit temporary role mode is required")
-            report["aws_access_mode"] = "existing-eice-role" if role is not None else "temporary-eice-role"
+            report["aws_access_mode"] = (
+                "existing-eice-role" if role is not None
+                else "temporary-eice-role" if allow_temporary_eice_role
+                else "eice-role-absent"
+            )
             gcp.preflight()
             gce_image = cloud("compute", "images", "describe", GCE_IMAGE, project="debian-cloud")
             if (gce_image.get("name") != GCE_IMAGE or gce_image.get("status") != "READY"
@@ -93,7 +97,8 @@ def run(directory, direction, profile, cleanup_only=False, preflight_only=False,
                 raise RuntimeError("Pinned GCE Debian x86_64 image differs")
             if any(aws.inventory().values()):
                 raise RuntimeError("AWS scope must be empty before creation")
-            report.update({"preflight_passed": True, "aws_image": image["ImageId"], "gcp_image": GCE_IMAGE})
+            report.update({"preflight_passed": True, "provisioning_ready": role is not None or allow_temporary_eice_role,
+                           "aws_image": image["ImageId"], "gcp_image": GCE_IMAGE})
             if not preflight_only:
                 report["provisioning_started"] = True
                 save(path, report)
