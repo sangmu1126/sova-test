@@ -552,6 +552,10 @@ def test_local_model_quality_for_synthetic_ticket_classification(postgres_databa
     with connect() as conn:
         conn.execute("SELECT set_config('sova.tenant_id', %s, true)", (tenant,))
         stored = conn.execute("SELECT request_id,to_jsonb(d) FROM sova_control.ai_text_dispatches d ORDER BY request_id").fetchall()
+        validations = conn.execute("""SELECT v.request_id, v.validated_at >= d.reserved_at,
+                to_jsonb(v) - 'validated_at' - 'request_id' - 'tenant_id' - 'application_id'
+            FROM sova_control.ai_text_validations v JOIN sova_control.ai_text_dispatches d
+            USING (tenant_id, application_id, request_id) ORDER BY v.request_id""").fetchall()
     correct = sum(item["correct"] for item in results)
     all_returned = all(item["http_status"] == 200 for item in results)
     by_locale = {locale: {label: sum(item["correct"] for item in results
@@ -566,13 +570,15 @@ def test_local_model_quality_for_synthetic_ticket_classification(postgres_databa
                   "deployment_sha256": config["deployment_sha256"], "correct_by_locale_and_class": by_locale,
                   "tested": len(cases), "correct": correct, "required_correct": required_correct, "customer_quality_qualified": False,
                   "eligible_for_this_synthetic_task": accepted, "qualifies_residency": False, "cases": results,
-                  "budget_excess_status": denied.status_code, "durable_reservations": len(stored)}
+                  "budget_excess_status": denied.status_code, "durable_reservations": len(stored),
+                  "durable_validations": len(validations), "prompt_or_output_in_validation": False}
         with os.fdopen(os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as file:
             json.dump(report, file, indent=2)
             file.write("\n")
     assert denied.status_code == 422
     assert [row[0] for row in stored] == [item["case"] for item in results]
     assert all(text not in repr(stored) for _, text, _ in cases)
+    assert validations == [(item["case"], True, {}) for item in results if item["http_status"] == 200]
     assert accepted, "The registered local model did not meet this synthetic ticket task's threshold"
 
 
