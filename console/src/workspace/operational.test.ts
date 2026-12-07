@@ -25,7 +25,10 @@ it("projects registered Prometheus counters and hides them after expiry", () => 
         counts: [{ http_status: 200, sampled_count: 1 }],
         alerts: {
           evaluation: "observed",
-          active: [{ name: "SovaSampledHealthErrors", state: "firing" }],
+          active: [
+            { name: "SovaSampledHealthErrors", state: "firing" },
+            { name: "SovaSampledAttachmentErrors", state: "pending" },
+          ],
         },
       },
     ],
@@ -43,6 +46,9 @@ it("projects registered Prometheus counters and hides them after expiry", () => 
   expect(
     renderToStaticMarkup(createElement(PrometheusSamples, { data, tick: at })),
   ).toContain("상태 확인 HTTP 5xx 증가 · 발생");
+  expect(
+    renderToStaticMarkup(createElement(PrometheusSamples, { data, tick: at })),
+  ).toContain("첨부 요청 HTTP 5xx 증가 · 확인 중");
   expect(() =>
     checkPrometheusSamples({
       ...valid,
