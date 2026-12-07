@@ -202,8 +202,10 @@ def _validate(data):
     _text(availability["latency_budget_ref"])
     _text(availability["read_consistency_during_handoff"])
     security = spec["security"]
-    _object(security, ("required_controls",), ("protection_policies",))
+    _object(security, ("required_controls",), ("protection_policies", "program_gate_required"))
     _texts(security["required_controls"])
+    if "program_gate_required" in security:
+        _boolean(security["program_gate_required"])
     if "protection_policies" in security:
         _protection_policies(security["protection_policies"])
     _object(spec["residency"], ("business_data", "backups", "audit", "ai_inputs"))

@@ -57,39 +57,42 @@ class PostgresLifecycleRepository:
         )
 
     def save_plan(self, plan):
+        with self.transaction() as conn:
+            self._save_plan(conn, plan)
+
+    def _save_plan(self, conn, plan):
         if plan.tenant_id != self.tenant_id:
             raise ContractError("Repository tenant scope mismatch")
-        with self.transaction() as conn:
-            changed = conn.execute(
-                """INSERT INTO sova_control.plans
-                (tenant_id,application_id,plan_id,digest,document) VALUES(%s,%s,%s,%s,%s)
-                ON CONFLICT DO NOTHING RETURNING plan_id""",
-                (
-                    self.tenant_id,
-                    plan.application_id,
-                    plan.plan_id,
-                    plan.fingerprint,
-                    Jsonb(plan.document),
-                ),
-            ).fetchone()
-            row = conn.execute(
-                "SELECT digest FROM sova_control.plans WHERE tenant_id=%s AND application_id=%s AND plan_id=%s",
-                (self.tenant_id, plan.application_id, plan.plan_id),
-            ).fetchone()
-            if not row or row[0] != plan.fingerprint:
-                raise RepositoryConflict(
-                    "Plan ID already has different immutable content"
-                )
-            if changed:
-                self.audit(
-                    conn,
-                    self.tenant_id,
-                    plan.application_id,
-                    plan.plan_id,
-                    "plan_created",
-                    plan.created_by,
-                    1,
-                )
+        changed = conn.execute(
+            """INSERT INTO sova_control.plans
+            (tenant_id,application_id,plan_id,digest,document) VALUES(%s,%s,%s,%s,%s)
+            ON CONFLICT DO NOTHING RETURNING plan_id""",
+            (
+                self.tenant_id,
+                plan.application_id,
+                plan.plan_id,
+                plan.fingerprint,
+                Jsonb(plan.document),
+            ),
+        ).fetchone()
+        row = conn.execute(
+            "SELECT digest FROM sova_control.plans WHERE tenant_id=%s AND application_id=%s AND plan_id=%s",
+            (self.tenant_id, plan.application_id, plan.plan_id),
+        ).fetchone()
+        if not row or row[0] != plan.fingerprint:
+            raise RepositoryConflict(
+                "Plan ID already has different immutable content"
+            )
+        if changed:
+            self.audit(
+                conn,
+                self.tenant_id,
+                plan.application_id,
+                plan.plan_id,
+                "plan_created",
+                plan.created_by,
+                1,
+            )
 
     def _get_plan(self, conn, app, plan_id):
         row = conn.execute(

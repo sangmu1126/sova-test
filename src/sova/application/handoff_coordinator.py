@@ -55,6 +55,9 @@ _BLOCKED = TERMINAL | {
     HandoffState.RESTORING_SOURCE,
 }
 CUTOVER_PROTECTION_STEPS = frozenset({"pause_admission", "activate_target", "commit_route"})
+_PROGRAM_GATES = {"pause_admission": Gate.PROTECTION, "record_activation_intent": Gate.PREFLIGHT,
+                  "activate_target": Gate.PREFLIGHT, "commit_route": Gate.PREFLIGHT,
+                  "stabilize": Gate.POSTFLIGHT}
 AUTHORITY_RECOVERY_VERIFIER = "authority-recovery-v1"
 
 
@@ -115,11 +118,11 @@ class SignedObligationEvidence:
 
 
 class HandoffCoordinator:
-    def __init__(self, *, store, evidence, changes, clock, protection=None):
+    def __init__(self, *, store, evidence, changes, clock, protection=None, program_gate=None):
         if not all(callable(f) for f in (evidence, changes, clock)):
             raise ContractError("Evidence source, change impact source, and clock required")
         self.store, self.evidence, self.changes, self.clock = store, evidence, changes, clock
-        self.protection = protection
+        self.protection, self.program_gate = protection, program_gate
 
     @staticmethod
     def _check(revision, plan):
@@ -206,6 +209,10 @@ class HandoffCoordinator:
                                    outcome=outcome, satisfied_evidence=satisfied)
         if after == record:
             return record
+        if (outcome == EffectOutcome.EFFECT_CONFIRMED and "program_gate" in doc["inputs"]
+                and op["kind"] in {"record_activation_intent", "stabilize"}):
+            return self.store.transition(record, after, action=action, actor_id=actor_id,
+                verify=lambda conn: self.require_program_evidence(doc, op["kind"], connection=conn))
         return self.store.transition(record, after, action=action, actor_id=actor_id)
 
     def supervise(self, revision, plan, *, actor_id):
@@ -322,6 +329,17 @@ class HandoffCoordinator:
         elif "protection_policy_digest" in document["inputs"]:
             raise ProtectionBlocked("Independent protection evidence issuer is not configured")
 
+    def require_program_evidence(self, document, step, *, connection=None):
+        gate = _PROGRAM_GATES.get(step)
+        if gate is None or "program_gate" not in document["inputs"]:
+            return
+        if self.program_gate is None:
+            raise ProtectionBlocked("Independent program verification is unavailable")
+        try:
+            self.program_gate(document, gate, connection=connection)
+        except ContractError as error:
+            raise ProtectionBlocked(str(error)) from error
+
     def protection_lost_after_reservation(self, revision, plan, *, actor_id):
         _, record = self._current(revision, plan)
         after = escalate(record, revision, outcome=EffectOutcome.CONTRACT_BREACH)
@@ -370,6 +388,7 @@ class HandoffCoordinator:
             # Identify independent verifier expiry/revocation before a generic
             # registry change can hide the reason for keeping writes closed.
             self.require_protection(doc)
+        self.require_program_evidence(doc, current["kind"])
         impact = self._impact(revision, plan, doc, record)
         impact.require_commands_allowed()
         if not cutover:

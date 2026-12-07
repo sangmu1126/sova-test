@@ -48,26 +48,32 @@ class PostgresCompiledPlans:
 
     def save(self, revision):
         """Store once; storing the same digest again is a no-op."""
-        doc = self._check(revision)
         with self.transaction() as conn:
-            inserted = conn.execute(
-                """INSERT INTO sova_control.compiled_plans
-                (tenant_id,application_id,compiled_digest,canonical) VALUES(%s,%s,%s,%s)
-                ON CONFLICT (tenant_id,compiled_digest) DO NOTHING RETURNING 1""",
-                (self.tenant_id, doc["service_id"], revision.digest, revision.canonical),
-            ).fetchone()
-        if not inserted and self.load(revision.digest) != revision:
+            return self._save(conn, revision)
+
+    def _save(self, conn, revision):
+        doc = self._check(revision)
+        inserted = conn.execute(
+            """INSERT INTO sova_control.compiled_plans
+            (tenant_id,application_id,compiled_digest,canonical) VALUES(%s,%s,%s,%s)
+            ON CONFLICT (tenant_id,compiled_digest) DO NOTHING RETURNING 1""",
+            (self.tenant_id, doc["service_id"], revision.digest, revision.canonical),
+        ).fetchone()
+        if not inserted and self._load(conn, revision.digest) != revision:
             raise RepositoryConflict("Stored compiled plan differs from its digest")
         return revision.digest
 
     def load(self, compiled_digest):
-        digest(compiled_digest)
         with self.transaction() as conn:
-            row = conn.execute(
-                """SELECT canonical FROM sova_control.compiled_plans
-                WHERE tenant_id=%s AND compiled_digest=%s""",
-                (self.tenant_id, compiled_digest),
-            ).fetchone()
+            return self._load(conn, compiled_digest)
+
+    def _load(self, conn, compiled_digest):
+        digest(compiled_digest)
+        row = conn.execute(
+            """SELECT canonical FROM sova_control.compiled_plans
+            WHERE tenant_id=%s AND compiled_digest=%s""",
+            (self.tenant_id, compiled_digest),
+        ).fetchone()
         if row is None:
             raise ContractError("Compiled plan not found")
         revision = PlanRevision(row[0])

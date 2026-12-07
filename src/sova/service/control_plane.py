@@ -44,6 +44,7 @@ from sova.application.migration_protection import MigrationProtection
 from sova.application.registry_authentication import postgres_registry_authenticator
 from sova.application.signed_evidence import SignedEvidenceAuthority
 from sova.domain.contracts import ContractError, identifier, utc
+from sova.domain.migration_program import MigrationProgramReference
 from sova.domain.operations import OperationRequest
 from sova.domain.plan_compiler import compile_revision, compile_failback
 from sova.domain.plan_lowering import lower_plan
@@ -99,25 +100,28 @@ class PlanRequest:
     qualification: str
     nodes: tuple
     rows: int
+    program_reference: MigrationProgramReference | None = None
 
     @classmethod
     def from_document(cls, data):
         fields = ("service_id", "snapshot_id", "source_profile", "target_profile",
                   "manifest", "qualification", "nodes", "rows")
-        if type(data) is not dict or set(data) != set(fields):
+        if type(data) is not dict or set(data) - {"program_reference"} != set(fields):
             raise ContractError("Plan request fields do not match the schema")
         if type(data["nodes"]) is not list or not data["nodes"]:
             raise ContractError("At least one requested node")
         if type(data["rows"]) is not int or data["rows"] < 1:
             raise ContractError("A positive row bound")
-        return cls(*(data[f] for f in fields[:6]), tuple(sorted(data["nodes"])), data["rows"])
+        reference = MigrationProgramReference.from_document(data["program_reference"]) if "program_reference" in data else None
+        return cls(*(data[f] for f in fields[:6]), tuple(sorted(data["nodes"])), data["rows"], reference)
 
     @property
     def document(self):
         return {"service_id": self.service_id, "snapshot_id": self.snapshot_id,
                 "source_profile": self.source_profile, "target_profile": self.target_profile,
                 "manifest": self.manifest, "qualification": self.qualification,
-                "nodes": list(self.nodes), "rows": self.rows}
+                "nodes": list(self.nodes), "rows": self.rows,
+                **({"program_reference": self.program_reference.document} if self.program_reference is not None else {})}
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,8 +225,16 @@ class ControlPlane:
                 current_envelope=signed.current_envelope,
                 resolve_trust=registry.resolve, issuer=self.settings.protection_evidence_issuer,
                 clock=self.clock)
-        return HandoffCoordinator(store=store, evidence=evidence,
-                                  changes=changes, clock=self.clock, protection=protection), store
+        from sova.service.program_observation import require_handoff_program_gate
+
+        def program_gate(document, gate, *, connection=None):
+            return require_handoff_program_gate(
+                PostgresLifecycleRepository(connect, tenant_id=tenant, clock=self.clock),
+                PostgresRegistrations(connect, tenant_id=tenant), document, gate,
+                worker_issuer=self.settings.evidence_issuer, connection=connection,
+            )
+        return HandoffCoordinator(store=store, evidence=evidence, changes=changes, clock=self.clock,
+                                  protection=protection, program_gate=program_gate), store
 
     # -- registry ------------------------------------------------------------------
     def identity(self, principal):
@@ -253,8 +265,11 @@ class ControlPlane:
         spec = reader.program_registration(tenant, application_id) if reader is not None else None
         if spec is None:
             return unavailable()
-        return read_program_observation(self._lifecycle(tenant), self._registrations(tenant),
-                                        application_id, spec, clock=self.clock)
+        def authority():
+            return PostgresHandoffAuthority(self.connect, tenant_id=tenant, witness=self.settings.witness_for(tenant))
+
+        return read_program_observation(self._lifecycle(tenant), self._registrations(tenant), application_id, spec,
+                                        clock=self.clock, authority_for=authority if self.settings is not None else None)
 
     def register_migration_program(self, principal, application_id, program_digest, body):
         from sova.adapters.migration_codec import decode_migration_program
@@ -467,6 +482,18 @@ class ControlPlane:
             rows=request.rows, authenticate=authenticate, clock=self.clock)
         subjects = (current("service_contract", request.service_id),
                     current("dependency_snapshot", request.snapshot_id))
+        if request.program_reference is not None:
+            from sova.adapters.postgres_migration_programs import PostgresMigrationProgramRepository
+            from sova.ports.plans import RecordNotFound
+
+            if not isinstance(request.program_reference, MigrationProgramReference):
+                raise ContractError("Typed migration program reference required")
+            programs = PostgresMigrationProgramRepository(self._lifecycle(tenant))
+            try:
+                program = programs.get_program(request.service_id, request.program_reference.program_sha256)
+            except RecordNotFound:
+                program = None
+            inputs.update(migration_program=program, program_reference=request.program_reference)
         if forward:
             original, digest = self._request(tenant, request.service_id, forward.forward_plan_id)
             if isinstance(original, FailbackPlanRequest):
@@ -511,15 +538,20 @@ class ControlPlane:
             return {"status": result["status"], "blockers": result["blockers"]}
         plan = lower_plan(revision, created_by=principal.subject,
                           verifiers=self._verifiers(revision))
-        self._lifecycle(tenant).save_plan(plan)
-        with self._lifecycle(tenant).transaction() as conn:
+        lifecycle = self._lifecycle(tenant)
+        with lifecycle.transaction() as conn:
+            lifecycle._save_plan(conn, plan)
+            PostgresCompiledPlans(self.connect, tenant_id=tenant)._save(conn, revision)
+            if (program_gate := result["inputs"].get("program_gate")) is not None:
+                from sova.adapters.postgres_migration_programs import PostgresMigrationProgramRepository
+
+                PostgresMigrationProgramRepository(lifecycle)._bind_handoff(conn, plan, program_gate["program_sha256"])
             conn.execute(
                 """INSERT INTO sova_control.plan_requests
                 (tenant_id,application_id,plan_id,compiled_digest,request,requested_by)
                 VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
                 (tenant, plan.application_id, plan.plan_id, revision.digest,
                  json.dumps(request.document, sort_keys=True), principal.subject))
-        PostgresCompiledPlans(self.connect, tenant_id=tenant).save(revision)
         return {"status": "COMPILED", "application_id": plan.application_id,
                 "plan_id": plan.plan_id, "plan_digest": plan.fingerprint,
                 "compiled_digest": revision.digest, "blockers": result["blockers"]}

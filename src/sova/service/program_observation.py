@@ -1,22 +1,26 @@
 """Read the six themes from the scoped program and currently trusted signatures."""
 
-from datetime import timedelta
+from contextlib import nullcontext
+from datetime import datetime, timedelta
 from hashlib import sha256
 
 from psycopg import Error as PostgresError
 from psycopg.types.json import Jsonb
 
 from sova.adapters.ed25519_evidence import Ed25519EvidenceVerifier
+from sova.adapters.postgres_compiled_plans import PostgresCompiledPlans
 from sova.adapters.postgres_evidence_observations import PostgresEvidenceObservations, evidence_channel_key, lock_app_evidence, observation_text
 from sova.adapters.postgres_governance import PostgresSecurityHolds
 from sova.adapters.postgres_migration_programs import PostgresMigrationProgramRepository
 from sova.adapters.postgres_operations import PostgresOperationRepository
 from sova.adapters.postgres_registrations import lock_service_contract
 from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
-from sova.domain.contracts import ContractError, digest, identifier, utc
+from sova.domain.contracts import ContractError, EffectCommand, canonical_json, digest, identifier, utc
 from sova.domain.evidence import Gate, VerificationResult
+from sova.domain.handoff_authority import HandoffState, record_from_document
 from sova.domain.json_documents import json_document
 from sova.domain.migration_phases import MigrationPhase
+from sova.domain.plan_compiler import MAX_PLAN_BYTES
 from sova.domain.migration_program import (
     AREA_TITLES, CLIENT_COMPLETION_VERIFIER, MigrationArea, check_program_run, matches_program_observation, program_run_digest,
     six_area_catalog,
@@ -145,11 +149,11 @@ def publish_program_observation(lifecycle, registrations, application, spec, env
             "program_sha256": program.fingerprint, "authorizes_execution": False}
 
 
-def _envelopes(lifecycle, application, channels, spec, availability):
+def _envelopes(lifecycle, application, channels, spec, availability, *, connection=None):
     if not channels:
         return (), {}
     refs = [_channel_ref(key, scope, issuer) for key, (scope, issuer) in channels.items()]
-    with lifecycle.transaction() as conn:
+    with (lifecycle.transaction() if connection is None else nullcontext(connection)) as conn:
         conn.execute("SET LOCAL statement_timeout='2500ms'")
         rows = conn.execute(
             _CHANNEL_EVIDENCE_SQL,
@@ -186,7 +190,154 @@ def _envelopes(lifecycle, application, channels, spec, availability):
     return result, completions
 
 
-def _run_verification(programs, lifecycle, application, program, run, report, observed_at):
+def _require_handoff_evidence_order(conn, document, operation, program, gate, evidence):
+    if gate < Gate.PREFLIGHT:
+        return
+    by_kind = {step["kind"]: step["operation_id"] for step in document["operations"]}
+    required = {"migration:single-writer": by_kind["fence_source_writes"],
+                "migration:final-data": by_kind["verify_final_state"],
+                "migration:sequence-safety": by_kind["verify_final_state"]}
+    if gate == Gate.POSTFLIGHT:
+        required.update((item.obligation.obligation_id, by_kind["commit_route"])
+                        for item in program.requirements if item.obligation.due_gate == Gate.POSTFLIGHT)
+    receipts = dict(conn.execute("""SELECT command_document->>'step_id', observation_document->>'observed_at'
+                   FROM sova_control.effects WHERE tenant_id=%s AND application_id=%s AND operation_id=%s
+                     AND status='confirmed_applied' AND command_document->>'step_id'=ANY(%s::text[])""",
+                  (document["tenant_id"], document["service_id"], operation, sorted(set(required.values())))).fetchall())
+    for record in evidence:
+        if record.obligation_id not in required:
+            continue
+        time = receipts.get(required[record.obligation_id])
+        if time is None or not utc(datetime.fromisoformat(time)) <= record.observed_at:
+            raise ContractError("Program evidence predates its required handoff step")
+
+
+def require_handoff_program_gate(lifecycle, registrations, document, gate, *, worker_issuer, connection=None):
+    """Read the exact contract and its signed, independent obligations for this effect."""
+    reference = document["inputs"]["program_gate"]
+    application = document["service_id"]
+    tenant = lifecycle.tenant_id
+    spec = {"program_sha256": reference["program_sha256"], "run": reference["run"],
+            "contract_sha256": document["inputs"]["contract_digest"]}
+    registry = PostgresVerifierRegistry(lifecycle.connect, tenant_id=tenant, application_id=application)
+    programs = PostgresMigrationProgramRepository(lifecycle)
+    try:
+        with (lifecycle.transaction() if connection is None else nullcontext(connection)) as conn:
+            conn.execute("SET LOCAL statement_timeout='2500ms'")
+            lock_service_contract(conn, tenant, application, shared=True)
+            lock_app_evidence(conn, tenant, application, shared=True)
+            program = programs._get_program(conn, application, spec["program_sha256"])
+            spec["issuers"] = dict(program.verifier_issuers)
+            compiled = sha256(canonical_json(document, limit=MAX_PLAN_BYTES).encode()).hexdigest()
+            operation = "handoff-" + compiled[:24]
+            binding = conn.execute("""SELECT plan_id,compiled_digest FROM sova_control.program_handoff_bindings
+                      WHERE tenant_id=%s AND application_id=%s AND program_digest=%s""",
+                                   (tenant, application, program.fingerprint)).fetchone()
+            if binding != (operation, compiled):
+                raise ContractError("This program does not belong to the current compiled handoff")
+            current = registrations._current(conn, "service_contract", application)
+            direction = document["environments"]
+            if (not spec["issuers"] or worker_issuer in spec["issuers"].values()
+                    or not _registered_program_matches(program, spec)
+                    or (program.source_scope.environment_id, program.target_scope.environment_id)
+                        != (direction["source"], direction["target"])
+                    or program.valid_until.isoformat() != reference["valid_until"]
+                    or current is None or current.digest != spec["contract_sha256"]):
+                raise ContractError("Current program, directional service contract and independent verifier channels required")
+            due = {r.obligation.obligation_id for r in program.requirements if r.obligation.due_gate <= gate}
+            scoped = {key: item for key, item in _channels(program, spec["issuers"]).items() if key in due}
+            envelopes, completions = _envelopes(lifecycle, application, scoped, spec,
+                                               current.document["spec"]["availability"], connection=conn)
+            if len(envelopes) != len(due):
+                raise ContractError("Current independently signed program observations are incomplete")
+            keys = {(envelope.issuer_id, envelope.key_id) for envelope in envelopes}
+            for issuer, key in sorted(keys):
+                token = document_hash({"tenant": tenant, "app": application, "issuer": issuer, "key": key})
+                conn.execute("SELECT pg_advisory_xact_lock_shared(hashtextextended(%s,0))", (token,))
+            trusts = {key: registry._latest(conn, *key) for key in keys}
+            if any(trust is None for trust in trusts.values()):
+                raise ContractError("Current program verifier trust is missing")
+            verifier = Ed25519EvidenceVerifier(lambda issuer, key: trusts[(issuer, key)].trust)
+            now = utc(conn.execute("SELECT clock_timestamp()").fetchone()[0])
+            evidence = tuple(verifier.verify(item, expected_record=item.evidence, now=now) for item in envelopes
+                             if item.evidence.observed_at >= program.issued_at)
+            _require_handoff_evidence_order(conn, document, operation, program, gate, evidence)
+            if not program.assess(evidence, gate, now=now)["gate_accepted"]:
+                raise ContractError("Required program observations have not passed")
+            if gate == Gate.POSTFLIGHT and not completions:
+                raise ContractError("Independent client receipts required before stabilization")
+    except (RecordNotFound, PostgresError):
+        raise ContractError("The current program evidence could not be verified") from None
+
+
+def _handoff_run_receipts(lifecycle, authority_for, application, program, run, observed_at, report):
+    """Use the witnessed current handoff and its actual cutover readback when bound."""
+    tenant = lifecycle.tenant_id
+    with lifecycle.transaction() as conn:
+        conn.execute("SET TRANSACTION READ ONLY")
+        conn.execute("SET LOCAL statement_timeout='2500ms'")
+        binding = conn.execute("""SELECT plan_id,plan_digest,compiled_digest FROM sova_control.program_handoff_bindings
+                    WHERE tenant_id=%s AND application_id=%s AND program_digest=%s""",
+                               (tenant, application, program.fingerprint)).fetchone()
+        if binding is None:
+            return None
+        if authority_for is None:
+            return "postcheck_unverified", None
+        authority = authority_for()
+        plan_id, plan_digest, compiled_digest = binding
+        revision = PostgresCompiledPlans(lifecycle.connect, tenant_id=tenant)._load(conn, compiled_digest)
+        document = json_document(revision.canonical, MAX_PLAN_BYTES)
+        operations = {step["kind"]: step for step in document["operations"]}
+        if (document["service_id"] != application
+                or document["inputs"]["program_gate"]["run"] != run
+                or (operations["commit_route"]["operation_id"], operations["stabilize"]["operation_id"])
+                    != (run["cutover_operation_id"], run["postcheck_operation_id"])):
+            return "cutover_unverified", None
+        unit = document["unit"]["unit_digest"]
+        current = authority._current(conn, application, unit, lock=False)
+        if current is None or (current.plan_digest, current.compiled_digest) != (plan_digest, compiled_digest):
+            return "cutover_unverified", None
+        operation = PostgresOperationRepository(lifecycle)._get(conn, application, plan_id)
+        if operation.request.plan_digest != plan_digest or operation.request.plan_id != plan_id:
+            return "cutover_unverified", None
+        if operation.state.security_hold or PostgresSecurityHolds(lifecycle.connect, tenant_id=tenant)._active(conn, application):
+            return "active_security_hold", None
+        effects = conn.execute("""SELECT fingerprint, command_document, observation_document
+                  FROM sova_control.effects WHERE tenant_id=%s AND application_id=%s AND operation_id=%s
+                    AND status='confirmed_applied' AND command_document->>'step_id'=%s LIMIT 2""",
+                               (tenant, application, plan_id, run["cutover_operation_id"])).fetchall()
+        if len(effects) != 1:
+            return "cutover_unverified", None
+        fingerprint, command_doc, observation = effects[0]
+        command = EffectCommand.from_document(command_doc)
+        if ((command.operation_id, command.plan_digest, command.fingerprint, command.action,
+             command.scope.tenant_id, command.scope.application_id)
+                != (plan_id, plan_digest, fingerprint, "commit_route", tenant, application)
+                or observation["status"] != "confirmed_applied"
+                or observation["command_digest"] != fingerprint or observation["scope"] != command_doc["scope"]):
+            return "cutover_unverified", None
+        cutover_at = utc(datetime.fromisoformat(observation["observed_at"]))
+        if not program.issued_at <= cutover_at <= observed_at:
+            return "cutover_unverified", None
+        if (current.state != HandoffState.HANDOFF_COMPLETE or current.owner_environment != current.target_environment
+                or current.next_operation != len(document["operations"])):
+            return "postcheck_unverified", None
+        finished = conn.execute("""SELECT recorded_at, document FROM sova_control.handoff_authority_events
+            WHERE tenant_id=%s AND application_id=%s AND unit_digest=%s AND plan_digest=%s AND revision=%s
+              AND action='effect.effect_confirmed'""", (tenant, application, unit, plan_digest, current.revision)).fetchone()
+        if (finished is None or record_from_document(finished[1]) != current
+                or not cutover_at <= finished[0] <= observed_at):
+            return "postcheck_unverified", None
+        if any(utc(datetime.fromisoformat(row["proof"]["observed_at"])) < cutover_at
+               for area in report["areas"] for row in area["requirements"] if row["due_gate"] == Gate.POSTFLIGHT):
+            return "postcheck_unverified", None
+        return None, {
+            "cutover": sha256(canonical_json({"command_sha256": fingerprint, "observation": observation}, limit=131072).encode()).hexdigest(),
+            "postcheck": sha256(canonical_json({"recorded_at": finished[0].isoformat(), "authority": current.document}).encode()).hexdigest(),
+        }
+
+
+def _run_verification(programs, lifecycle, application, program, run, report, observed_at, *, authority_for=None):
     result = {"run_id": run["run_id"], "status": "incomplete", "reason": "evidence_missing",
               "phase_receipts": None}
     if not report["all_areas_verified"]:
@@ -195,6 +346,13 @@ def _run_verification(programs, lifecycle, application, program, run, report, ob
     if not any(row["due_gate"] == Gate.POSTFLIGHT and row.get("proof", {}).get("client_completion") is not None
                for row in migration["requirements"]):
         return dict(result, reason="client_completion_missing")
+    try:
+        handoff = _handoff_run_receipts(lifecycle, authority_for, application, program, run, observed_at, report)
+    except (ContractError, RecordNotFound, PostgresError, KeyError, TypeError, ValueError):
+        return dict(result, reason="postcheck_unverified")
+    if handoff is not None:
+        reason, receipts = handoff
+        return dict(result, reason=reason) if reason else dict(result, status="verified", reason=None, phase_receipts=receipts)
     operations = PostgresOperationRepository(lifecycle)
     receipts = {}
     expected_run = program_run_digest(run)
@@ -230,7 +388,7 @@ def _registered_program_matches(program, spec):
         and (program.run_digest is None or ("run" in spec and program_run_digest(spec["run"]) == program.run_digest))
     )
 
-def read_program_observation(lifecycle, registrations, application, spec, *, clock):
+def read_program_observation(lifecycle, registrations, application, spec, *, clock, authority_for=None):
     try:
         issuers = check_program_observation_registration(spec)
         before = registrations.current("service_contract", application)
@@ -290,7 +448,7 @@ def read_program_observation(lifecycle, registrations, application, spec, *, clo
                      *(change.trust.valid_until for change in trusts.values() if finish < change.trust.valid_until))
         if "run" in spec:
             report["run_verification"] = _run_verification(
-                programs, lifecycle, application, program, spec["run"], report, finish,
+                programs, lifecycle, application, program, spec["run"], report, finish, authority_for=authority_for,
             )
         if not finish <= utc(clock()) < expiry:
             return unavailable()

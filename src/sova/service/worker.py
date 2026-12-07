@@ -324,6 +324,7 @@ class HandoffWorker:
                 # Before reserving the step, absent evidence may still be supplied.
                 # The dispatch guard checks it again after the durable claim.
                 coordinator.require_protection(doc)
+                coordinator.require_program_evidence(doc, op["kind"])
             try:
                 effect = engine.execute(command, permit_for(command), execution.adapter)
             except ProtectionBlocked:

@@ -4,6 +4,7 @@ authority advanced only by the coordinator. One worker holds a handoff at a
 time; one that dies during a step is replaced only on proof it is gone."""
 
 from dataclasses import replace
+from hashlib import sha256
 import json
 import os
 import subprocess
@@ -27,14 +28,18 @@ from sova_security.domain.protection_profiles import production_protection_profi
 from test_service_control_plane import feeds_complete, register_everything, request_of
 
 from sova.adapters.ed25519_evidence import Ed25519EvidenceSigner
+from sova.adapters.postgres_evidence_observations import observation_text
 from sova.adapters.postgres_execution import PostgresExecutionOwnership
 from sova.adapters.postgres_governance import PostgresSecurityHolds
+from sova.adapters.postgres_migration_programs import PostgresMigrationProgramRepository
 from sova.adapters.postgres_plans import PostgresLifecycleRepository
 from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
 from sova.application.handoff_coordinator import ProtectionBlocked
 from sova.application.service_contracts import example_service_contract
 from sova.domain.contracts import ResourceScope
-from sova.domain.evidence import EvidenceRecord, VerificationResult
+from sova.domain.evidence import EvidenceRecord, Gate, RevisionSet, VerificationObligation, VerificationResult
+from sova.domain.migration_program import (CLIENT_COMPLETION_VERIFIER, MigrationArea, MigrationProgramReference,
+                                           ProgramRequirement, bind_program_observation, program_run_digest, six_area_program)
 from sova.domain.signed_evidence import VerifierTrust
 from sova.domain.governance import SecurityHold
 from sova.domain.handoff_authority import HandoffState
@@ -43,6 +48,7 @@ from sova.domain.verifier_registry import VerifierTrustChange
 from sova.ports.plans import RepositoryConflict
 from sova.service.api import create_app
 from sova.service.control_plane import ControlPlane, Principal, Role, Settings
+from sova.service.operational_reads import OperationalReadModels
 from sova.service.postgres_execution import postgres_factory
 from sova.service.quiescence import KubernetesWorkerQuiescence
 from sova.service.worker import AdapterCatalog, Execution, HandoffWorker
@@ -71,13 +77,18 @@ def protection_for(tenant, app, now):
                             now + timedelta(minutes=5), baseline.fingerprint)
 
 
-def admitted(postgres_database, now, business, *, witness_dir, protected=False, pause_budget_ms=None):
+def admitted(postgres_database, now, business, *, witness_dir, protected=False, pause_budget_ms=None,
+             program_gate=False):
     """A handoff admitted through the service, its evidence producer trusted."""
     dsn, role = postgres_database
     tenant = "tenant-" + uuid4().hex
     data = example_service_contract().document
     data["metadata"]["tenant_id"] = tenant
     without_transport_control(data)  # the local reference server has no TLS
+    if program_gate:
+        data["spec"]["security"]["program_gate_required"] = True
+        data["spec"]["availability"]["max_write_admission_pause_ms"] = 60000
+        data["spec"]["availability"]["max_client_completion_wait_ms"] = 60000
     if pause_budget_ms is not None:
         data["spec"]["availability"]["max_write_admission_pause_ms"] = pause_budget_ms
     policy = None
@@ -117,7 +128,11 @@ def admitted(postgres_database, now, business, *, witness_dir, protected=False, 
     if policy is not None:
         plane.publish_protection_policy(people[Role.PROTECTION_PUBLISHER], app,
                                         policy.document, expected_revision=0)
-    compiled = plane.compile(people[Role.PLANNER], request_of(world))
+    request = request_of(world)
+    programs = prepare_program(s, registry, request, now) if program_gate else None
+    if programs:
+        request = replace(request, program_reference=programs[2])
+    compiled = plane.compile(people[Role.PLANNER], request)
     assert compiled["status"] == "COMPILED", compiled["blockers"]
     plane.approve(people[Role.APPROVER], app, compiled["plan_id"], "approval-1")
     feeds_complete(s, compiled)
@@ -152,7 +167,65 @@ def admitted(postgres_database, now, business, *, witness_dir, protected=False, 
     catalog = AdapterCatalog({adapter_id: postgres_factory(adapter_id, resolve)})
     return {**s, "settings": settings, "catalog": catalog, "signer": signer, "key": key,
             "unit": unit, "plan": plan, "route": route, "clock": clock, "dsn": dsn,
-            "role": role, "policy": policy}
+            "role": role, "policy": policy, "program_gate": programs}
+
+
+def prepare_program(service, registry, request, now):
+    plane, people, world = service["plane"], service["people"], service["world"]
+    blocked = plane.compile(people[Role.PLANNER], request)
+    assert blocked["status"] == "NEEDS_EVIDENCE"
+    missing = next(row for row in blocked["blockers"] if row["code"] == "QUALIFICATION_PROGRAM_REQUIRED")
+    run = {key: missing[key] for key in ("cutover_operation_id", "postcheck_operation_id")} | {"run_id": "program-run"}
+    source = ResourceScope(service["tenant"], service["app"], world["source"].profile_id, "orders")
+    target = replace(source, environment_id=world["target"].profile_id)
+    revisions = RevisionSet(*(world[key].fingerprint for key in ("contract", "manifest", "qualification", "snapshot")))
+    deadline = now + timedelta(minutes=6)
+    program = six_area_program(source, target, revisions, issued_at=now - timedelta(seconds=1), valid_until=deadline)
+    client_evidence = VerificationObligation("migration:client-receipts", target, Gate.POSTFLIGHT, CLIENT_COMPLETION_VERIFIER)
+    requirements = program.requirements + (ProgramRequirement(MigrationArea.MIGRATION, client_evidence, "Independent client receipts"),)
+    signer = Ed25519EvidenceSigner(Ed25519PrivateKey.generate(), issuer_id="program-verifier", key_id="program-key")
+    issuers = {item.obligation.verifier_version: signer.issuer_id for item in requirements}
+    program = replace(program, requirements=requirements, run_digest=program_run_digest(run),
+                      verifier_issuers=tuple(sorted(issuers.items())), service_contract_digest=world["contract"].fingerprint)
+    trust = VerifierTrust(signer.issuer_id, signer.key_id, signer.public_key_hex, (target,), tuple(issuers),
+                          now - timedelta(seconds=2), deadline)
+    registry.publish(VerifierTrustChange(service["tenant"], service["app"], 1, trust, "security-requester",
+                                         "security-approver", "Independent program verifier", now, deadline))
+    reference = MigrationProgramReference(program.fingerprint, **run)
+    plane.register_migration_program(people[Role.REGISTRAR], service["app"], program.fingerprint,
+                                     {"program": program.document})
+    unbound = replace(reference, postcheck_operation_id="another-postcheck")
+    invalid = plane.compile(people[Role.PLANNER], replace(request, program_reference=unbound))
+    assert invalid["status"] == "NEEDS_EVIDENCE"
+    return program, signer, reference
+
+
+def publish_program_proofs(h, *, include):
+    program, signer, reference = h["program_gate"]
+    profile = OperationalReadModels([{"tenant_id": h["tenant"], "application_id": h["app"],
+                                      "health": None, "cost": None, "migration_program": {
+                                          "program_sha256": program.fingerprint, "run": reference.run,
+                                          "issuers": dict(program.verifier_issuers),
+                                          "contract_sha256": program.service_contract_digest,
+                                      }}])
+    at = datetime.now(UTC) - timedelta(milliseconds=1)
+    for requirement in program.requirements:
+        ob = requirement.obligation
+        if not include(ob):
+            continue
+        summary = {"report_sha256": "a" * 64}
+        if ob.verifier_version == CLIENT_COMPLETION_VERIFIER:
+            summary.update(method="reconciled_client_receipts_v1", latency_budget_ref="orders-slo-v1", scheduled=120,
+                           first_attempt_accepted=120, client_confirmed=120, database_reconciled=120,
+                           maximum_completion_ms=100, write_admission_pause_ms=50)
+        artifact = bind_program_observation(program, program.service_contract_digest, ob.obligation_id, summary, run=reference.run)
+        record = EvidenceRecord("fixture-" + uuid4().hex, ob.obligation_id, ob.scope, program.revisions,
+                                ob.verifier_version, at, program.valid_until, VerificationResult.PASS, "fixture-observation",
+                                sha256(observation_text(artifact).encode()).hexdigest())
+        envelope = signer.sign(record, issued_at=at)
+        h["plane"].publish_migration_observation(h["people"][Role.ATTESTOR], h["app"], profile,
+                                                {"envelope": envelope.document, "artifact": artifact})
+    return profile
 
 
 def worker(h, owner, **extra):
@@ -169,6 +242,48 @@ def test_a_worker_takes_an_admitted_handoff_to_completion(postgres_database, now
     assert record.state == HandoffState.HANDOFF_COMPLETE, (record.reason, record.held_from)
     assert h["route"].get() == business["names"]["tgt"]
     assert (h["app"], h["unit"]) not in w.open_units(h["tenant"])  # done: nothing to take
+
+
+def test_opted_in_worker_requires_current_and_causal_program_evidence(postgres_database, now, business, tmp_path):
+    h = admitted(postgres_database, now, business, witness_dir=tmp_path, program_gate=True)
+    lifecycle = PostgresLifecycleRepository(h["connect"], tenant_id=h["tenant"])
+    programs = PostgresMigrationProgramRepository(lifecycle)
+    other_plan = replace(h["plan"], plan_id="other-handoff")
+    with pytest.raises(RepositoryConflict, match="already bound"):
+        with lifecycle.transaction() as conn:
+            lifecycle._save_plan(conn, other_plan)
+            programs._bind_handoff(conn, other_plan, h["program_gate"][0].fingerprint)
+    with lifecycle.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM sova_control.plans WHERE plan_id='other-handoff'").fetchone() == (0,)
+    w = worker(h, "program-worker")
+    drive = lambda: w.drive(h["tenant"], h["app"], h["unit"])  # noqa: E731
+    with pytest.raises(ProtectionBlocked, match="observations are incomplete"):
+        drive()
+    assert h["route"].get() == business["names"]["src"]
+    publish_program_proofs(h, include=lambda ob: ob.due_gate <= Gate.PREFLIGHT)
+    with pytest.raises(ProtectionBlocked, match="predates its required handoff step"):
+        drive()
+    assert h["route"].get() == business["names"]["src"]
+    publish_program_proofs(h, include=lambda ob: ob.obligation_id in {
+        "migration:single-writer", "migration:final-data", "migration:sequence-safety",
+    })
+    with pytest.raises(ProtectionBlocked, match="observations are incomplete"):
+        drive()
+    assert h["route"].get() == business["names"]["tgt"]
+    profile = publish_program_proofs(h, include=lambda ob: ob.due_gate == Gate.POSTFLIGHT)
+    auditor = h["people"][Role.AUDITOR]
+    def report():
+        return h["plane"].migration_readiness(auditor, h["app"], profile)["report"]["run_verification"]
+    assert report()["reason"] == "postcheck_unverified"
+    assert drive().state == HandoffState.HANDOFF_COMPLETE
+    verified = report()
+    assert verified["status"] == "verified" and all(len(value) == 64 for value in verified["phase_receipts"].values())
+    assert len(set(verified["phase_receipts"].values())) == 2
+    PostgresSecurityHolds(h["connect"], tenant_id=h["tenant"]).open_hold(
+        SecurityHold("program-review", h["program_gate"][0].target_scope, "security", "Controlled postcheck hold",
+                     datetime.now(UTC) - timedelta(seconds=1)),
+    )
+    assert report()["reason"] == "active_security_hold"
 
 
 def test_worker_holds_before_target_activation_when_pause_budget_is_exhausted(

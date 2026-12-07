@@ -15,6 +15,7 @@ never assumed satisfied. Lowering to environment commands (C9) and approval
 """
 
 from dataclasses import dataclass
+from datetime import datetime
 import hashlib
 import json
 import re
@@ -28,7 +29,10 @@ from sova.domain.capability_catalog import (
 )
 from sova.domain.contracts import ContractError, canonical_json, utc
 from sova.domain.environments import LINUX_VM_OCI, VM_READINESS, Provider
+from sova.domain.evidence import Gate, RevisionSet
 from sova.domain.identity_contract import evaluate_identity
+from sova.domain.migration_program import (CLIENT_COMPLETION_VERIFIER, MigrationProgram, MigrationProgramReference,
+                                           program_run_digest)
 from sova.domain.migration_units import DependencySnapshot, analyze_boundary
 from sova.domain.service_contracts import MigrationProfile, ServiceContract
 from sova.domain.system_graph import ResourceKind
@@ -170,6 +174,12 @@ class PlanRevision:
         return hashlib.sha256(self.canonical.encode()).hexdigest()
 
 
+def plan_step_ids(template, unit_digest):
+    """Stable scoped step IDs available before a migration program is attested."""
+    prefix = unit_digest[:16]
+    return {step.step_id: f"{prefix}.{i:02d}.{step.step_id}" for i, step in enumerate(template)}
+
+
 def _blocker(stage, code, **detail):
     return {"stage": stage, "code": code, **detail}
 
@@ -300,6 +310,8 @@ def compile_revision(
     clock,
     required_grade=EvidenceGrade.LIVE,
     failback=None,
+    migration_program=None,
+    program_reference=None,
 ):
     """C0-C11 for one unit. ``failback`` comes only from ``compile_failback``."""
     if not isinstance(contract, ServiceContract) or not isinstance(
@@ -456,6 +468,32 @@ def compile_revision(
         "source_profile_digest": source.fingerprint,
         "target_profile_digest": target.fingerprint,
     }
+    required = spec["security"].get("program_gate_required") and failback is None
+    if required or program_reference is not None:
+        step_ids = plan_step_ids(TEMPLATES.get(manifest.strategy_id, ()), boundary["unit_digest"]) if boundary["unit_digest"] else {}
+        expected_run_operations = (step_ids.get("commit_route"), step_ids.get("stabilize"))
+        expected_revisions = (RevisionSet(*(inputs[name] for name in (
+            "contract_digest", "manifest_digest", "qualification_digest", "snapshot_digest",
+        ))) if inputs["qualification_digest"] is not None else None)
+        if (not isinstance(migration_program, MigrationProgram)
+                or not isinstance(program_reference, MigrationProgramReference)
+                or migration_program.fingerprint != program_reference.program_sha256
+                or migration_program.run_digest != program_run_digest(program_reference.run)
+                or (program_reference.cutover_operation_id, program_reference.postcheck_operation_id) != expected_run_operations
+                or migration_program.service_contract_digest != contract.fingerprint
+                or migration_program.revisions != expected_revisions
+                or (migration_program.source_scope.tenant_id, migration_program.source_scope.application_id)
+                    != (contract.tenant_id, contract.service_id)
+                or (migration_program.source_scope.environment_id, migration_program.target_scope.environment_id)
+                    != (source.profile_id, target.profile_id)
+                or not migration_program.issued_at <= finished < migration_program.valid_until
+                or not any(req.obligation.verifier_version == CLIENT_COMPLETION_VERIFIER and req.obligation.due_gate == Gate.POSTFLIGHT
+                           for req in migration_program.requirements)):
+            blockers.append(_blocker("C4", "QUALIFICATION_PROGRAM_REQUIRED",
+                                     cutover_operation_id=expected_run_operations[0],
+                                     postcheck_operation_id=expected_run_operations[1]))
+        else:
+            inputs["program_gate"] = program_reference.document | {"valid_until": migration_program.valid_until.isoformat()}
     if "protection_policies" in spec["security"]:
         policy = next((entry["policy_sha256"] for entry in spec["security"]["protection_policies"]
                        if (entry["source_environment"], entry["target_environment"])
@@ -500,8 +538,7 @@ def _freeze(contract, snapshot, boundary, manifest, qualification, source, targe
     scopes = {r.node_id: r.scope.environment_id for r in snapshot.graph.resources}
     uids = dict(snapshot.resource_uids)
     template = TEMPLATES[manifest.strategy_id]
-    prefix = boundary["unit_digest"][:16]
-    ids = {s.step_id: f"{prefix}.{i:02d}.{s.step_id}" for i, s in enumerate(template)}
+    ids = plan_step_ids(template, boundary["unit_digest"])
     obligations = _obligations(spec, template, identity_unit=identity_unit)
     if target.compute_backend == LINUX_VM_OCI:
         # Measure before progress can reach source quiescence and again at the
@@ -587,6 +624,8 @@ def _freeze(contract, snapshot, boundary, manifest, qualification, source, targe
         if o.get("still_valid_at"):
             o["still_valid_at"] = ids[o["still_valid_at"]]
     valid_until = min(qualification.expires_at, snapshot.graph.valid_until)
+    if "program_gate" in inputs:
+        valid_until = min(valid_until, datetime.fromisoformat(inputs["program_gate"]["valid_until"]))
     document = {
         "schema_version": 1,
         "kind": "MigrationPlanRevision",

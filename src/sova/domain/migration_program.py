@@ -443,6 +443,33 @@ def check_program_run(run):
     return checked
 
 
+@dataclass(frozen=True, slots=True)
+class MigrationProgramReference:
+    program_sha256: str
+    run_id: str
+    cutover_operation_id: str
+    postcheck_operation_id: str
+
+    def __post_init__(self):
+        digest(self.program_sha256)
+        check_program_run(self.run)
+
+    @property
+    def run(self):
+        return {"run_id": self.run_id, "cutover_operation_id": self.cutover_operation_id,
+                "postcheck_operation_id": self.postcheck_operation_id}
+
+    @property
+    def document(self):
+        return {"program_sha256": self.program_sha256, "run": self.run}
+
+    @classmethod
+    def from_document(cls, raw):
+        if type(raw) is not dict or set(raw) != {"program_sha256", "run"}:
+            raise ContractError("Exact migration program reference required")
+        return cls(raw["program_sha256"], **check_program_run(raw["run"]))
+
+
 def program_run_digest(run):
     return hashlib.sha256(canonical_json(check_program_run(run), limit=8192).encode()).hexdigest()
 

@@ -74,6 +74,19 @@ class PostgresMigrationProgramRepository:
                     1,
                 )
 
+    def _bind_handoff(self, conn, plan, program_digest):
+        self.lifecycle.require_scope(plan.steps[0].scope)
+        expected = (plan.plan_id, plan.fingerprint, plan.origin_plan_digest)
+        conn.execute("""INSERT INTO sova_control.program_handoff_bindings
+               (tenant_id,application_id,program_digest,plan_id,plan_digest,compiled_digest)
+               VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                     (self.tenant_id, plan.application_id, program_digest, *expected))
+        row = conn.execute("""SELECT plan_id,plan_digest,compiled_digest FROM sova_control.program_handoff_bindings
+            WHERE tenant_id=%s AND application_id=%s AND program_digest=%s""",
+                           (self.tenant_id, plan.application_id, program_digest)).fetchone()
+        if row != expected:
+            raise RepositoryConflict("A migration program is already bound to another handoff plan")
+
     def _get_program(self, conn, application_id, program_digest):
         digest(program_digest)
         row = conn.execute(

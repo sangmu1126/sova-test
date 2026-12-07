@@ -198,7 +198,7 @@ class PostgresHandoffAuthority:
                                 record.document)
         return record
 
-    def transition(self, before, after, *, action, actor_id):
+    def transition(self, before, after, *, action, actor_id, verify=None):
         if not isinstance(before, AuthorityRecord) or not isinstance(after, AuthorityRecord):
             raise ContractError("Typed authority records required")
         if (
@@ -219,6 +219,8 @@ class PostgresHandoffAuthority:
             if after.state not in _SAFETY_WARD:
                 require_no_security_hold(conn, self.connect, self.tenant_id,
                                          after.application_id)
+            if verify is not None:
+                verify(conn)
             changed = conn.execute(
                 """UPDATE sova_control.handoff_authority
                 SET revision=%s,state=%s,document=%s,updated_at=clock_timestamp()
