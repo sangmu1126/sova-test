@@ -16,7 +16,7 @@ from psycopg.types.json import Jsonb
 import pytest
 
 from sova.adapters.s3_authority_witness import S3ObjectLockAuthorityWitness
-from sova.domain.contracts import ContractError
+from sova.domain.contracts import ContractError, canonical_json
 from sova.domain.handoff_authority import (
     ROLLBACK_RECOVERY,
     AuthorityRollbackDetected,
@@ -96,8 +96,8 @@ def test_a_concurrent_append_is_refused_not_overwritten(store):
     first.append(APP, UNIT, "opened", {"revision": 1})
     original = first._chain
 
-    def raced(prefix):
-        chain = original(prefix)
+    def raced(application_id, unit_digest):
+        chain = original(application_id, unit_digest)
         second.append(APP, UNIT, "transition", {"revision": 2, "by": "second"})
         return chain
 
@@ -116,13 +116,55 @@ def test_unlocked_storage_or_entries_are_not_a_witness(s3_stores, store):
                                      retention=HOUR).require_locked_bucket()
     w = witness(store)
     w.append(APP, UNIT, "opened", {"revision": 1})
-    chain, previous = w._chain(w._prefix(APP, UNIT))
+    _, previous, _ = w._chain(APP, UNIT)
     _, bucket = store
     client.put_object(  # a well-formed next entry, written without a lock
         Bucket=bucket, Key=w._prefix(APP, UNIT) + "000000000002.json",
         Body=json.dumps({"tenant_id": "tenant-a", "seq": 2, "prev": previous,
                          "record": {"revision": 2}}).encode())
     with pytest.raises(ContractError, match="not locked"):
+        w.latest(APP, UNIT)
+
+
+def test_listing_and_append_apply_the_same_capacity_limit(store):
+    w = witness(store, max_entries=1)
+    w.append(APP, UNIT, "opened", {"revision": 1})
+    with pytest.raises(ContractError, match="longer than its bound"):
+        w.append(APP, UNIT, "transition", {"revision": 2})
+    assert w.latest(APP, UNIT) == {"revision": 1}
+    assert len(versions(store)) == 1
+
+
+def test_a_compliance_reader_rejects_a_governance_only_record(store):
+    witness(store, mode="GOVERNANCE").append(APP, UNIT, "opened", {"revision": 1})
+    with pytest.raises(ContractError, match="requires compliance-mode retention"):
+        witness(store).latest(APP, UNIT)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("application_id", "other-app"), ("unit_digest", "b" * 64),
+    ("tenant_id", "other-tenant"), ("seq", True), ("record", []),
+])
+def test_record_requires_exact_scope_and_shape(store, field, value):
+    w = witness(store)
+    client, bucket = store
+    entry = {"tenant_id": "tenant-a", "application_id": APP, "unit_digest": UNIT,
+             "action": "opened", "record": {"revision": 1}, "seq": 1, "prev": "0" * 64}
+    entry[field] = value
+    client.put_object(Bucket=bucket, Key=w._prefix(APP, UNIT) + "000000000001.json",
+                      Body=canonical_json(entry).encode(), ObjectLockMode="COMPLIANCE",
+                      ObjectLockRetainUntilDate=datetime.now(UTC) + HOUR)
+    with pytest.raises(ContractError, match="chain is broken"):
+        w.latest(APP, UNIT)
+
+
+def test_oversized_locked_record_is_refused(store):
+    w = witness(store)
+    client, bucket = store
+    client.put_object(Bucket=bucket, Key=w._prefix(APP, UNIT) + "000000000001.json",
+                      Body=b"x" * 262145, ObjectLockMode="COMPLIANCE",
+                      ObjectLockRetainUntilDate=datetime.now(UTC) + HOUR)
+    with pytest.raises(ContractError, match="exceeds its size bound"):
         w.latest(APP, UNIT)
 
 

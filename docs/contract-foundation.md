@@ -315,7 +315,7 @@ sova plan-explain plan.json --expect-digest <digest>
 - 삭제 표식·덮어쓰기·동시 추가·잠금 없는 항목·만료된 잠금은 모두 감지한다.
 - 권한 DB 복원 시나리오(AT-33)를 이 witness로 다시 통과한다.
 
-결함 5종을 일부러 넣으면 모두 잡는다. AWS S3 Object Lock에서는 아직 시험하지 않았다.
+2026년 12월 7일 S3 권한 기록 조회에서 테넌트·앱·전환 단위와 정확한 객체 버전을 함께 대조하도록 보강했다. compliance 모드에서는 governance 잠금을 거부한다. 한 기록의 읽기는 256 KiB로 제한하고, 쓰기도 경계 설정의 최대 기록 수를 넘지 못한다. 실제 로컬 VersityGW의 Object Lock 시험 14개가 통과했다. 이번 변경의 증거는 `local-dev-records/sova-object-lock-20261207-b`에 있다. AWS 실측은 아래 이전 실행 기록을 참조한다. [S3 버전별 객체 조회](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
 
 **활성화 뒤 원본 차단 감시(AT-32, §15.4~15.6).** 활성화 가능성이 생긴 뒤에는 인계가 끝나도 원본 폐기 전까지 원본이 업무 쓰기를 다시 받으면 안 된다. 누군가 원본 DB를 과거 snapshot에서 복원해 이전 writer의 권한이 되살아나는 경우도 마찬가지다. 플랫폼은 그런 복원을 막을 수 없지만 알아채고 멈춰야 한다. `SourceFenceWatch.check`는 원본 쓰기 거부 의무의 최신 서명 관측을 기존 게이트 규칙으로 판정한다.
 

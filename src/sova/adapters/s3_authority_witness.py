@@ -30,10 +30,11 @@ import json
 
 from botocore.exceptions import ClientError
 
-from sova.domain.contracts import ContractError, canonical_json, digest, identifier
+from sova.domain.contracts import ContractError, canonical_json, digest, identifier, utc
 
 _GENESIS = "0" * 64
 _MODES = ("COMPLIANCE", "GOVERNANCE")
+_MAX_ENTRY_BYTES = 262144
 
 
 class S3ObjectLockAuthorityWitness:
@@ -64,54 +65,86 @@ class S3ObjectLockAuthorityWitness:
         digest(unit_digest)
         return f"authority-witness/{self.tenant_id}/{application_id}/{unit_digest}/"
 
-    def _chain(self, prefix):
-        """Verified entries, oldest first, as (bytes, entry); fails closed."""
-        versions, markers = [], 0
+    def _versions(self, prefix):
+        versions = {}
         pages = self.client.get_paginator("list_object_versions").paginate(
             Bucket=self.bucket, Prefix=prefix)
         for page in pages:
-            versions += page.get("Versions", ())
-            markers += len(page.get("DeleteMarkers", ()))
-            if len(versions) > self.max_entries:
-                raise ContractError("Authority witness longer than its bound")
-        if markers:
-            raise ContractError("Authority witness entry was hidden by a delete marker")
-        keys = [v["Key"] for v in versions]
-        if len(set(keys)) != len(keys):
-            raise ContractError("Authority witness entry was rewritten")
-        expected = [f"{prefix}{n:012d}.json" for n in range(1, len(keys) + 1)]
-        if sorted(keys) != expected:
-            raise ContractError("Authority witness sequence has a gap")
-        by_key = {v["Key"]: v["VersionId"] for v in versions}
-        chain, previous = [], _GENESIS
-        for n, key in enumerate(expected, start=1):
-            response = self.client.get_object(Bucket=self.bucket, Key=key,
-                                              VersionId=by_key[key])
-            body = response["Body"].read()
-            entry = json.loads(body)
-            if (entry.get("seq"), entry.get("prev"), entry.get("tenant_id")) != (
-                    n, previous, self.tenant_id):
-                raise ContractError("Authority witness chain is broken")
-            if response.get("ObjectLockMode") not in _MODES or not response.get(
-                    "ObjectLockRetainUntilDate"):
+            if page.get("DeleteMarkers"):
+                raise ContractError("Authority witness entry was hidden by a delete marker")
+            entries = page.get("Versions", ())
+            if not entries and page.get("IsTruncated"):
+                raise ContractError("Authority witness version listing did not advance")
+            for version in entries:
+                key, version_id = version.get("Key"), version.get("VersionId")
+                if (not isinstance(key, str) or not isinstance(version_id, str)
+                        or not version_id or version_id == "null"):
+                    raise ContractError("Authority witness entry missing its version")
+                if key in versions:
+                    raise ContractError("Authority witness entry was rewritten")
+                versions[key] = version_id
+                if len(versions) > self.max_entries:
+                    raise ContractError("Authority witness longer than its bound")
+        return versions
+
+    def _locked_body(self, key, version_id):
+        response = self.client.get_object(Bucket=self.bucket, Key=key, VersionId=version_id)
+        stream = response["Body"]
+        try:
+            mode, until = response.get("ObjectLockMode"), response.get("ObjectLockRetainUntilDate")
+            if mode not in _MODES or until is None:
                 raise ContractError("Authority witness entry is not locked")
-            chain.append((entry, response["ObjectLockRetainUntilDate"]))
+            if self.mode == "COMPLIANCE" and mode != self.mode:
+                raise ContractError("Authority witness requires compliance-mode retention")
+            if response.get("VersionId") != version_id:
+                raise ContractError("Authority witness returned a different version")
+            body = stream.read(_MAX_ENTRY_BYTES + 1)
+            if len(body) > _MAX_ENTRY_BYTES:
+                raise ContractError("Authority witness entry exceeds its size bound")
+            return body, utc(until)
+        finally:
+            stream.close()
+
+    def _chain(self, application_id, unit_digest):
+        """Verify every version and retain only the last verified record."""
+        prefix = self._prefix(application_id, unit_digest)
+        versions = self._versions(prefix)
+        previous, latest, until = _GENESIS, None, None
+        for number in range(1, len(versions) + 1):
+            key = f"{prefix}{number:012d}.json"
+            if key not in versions:
+                raise ContractError("Authority witness sequence has a gap")
+            body, until = self._locked_body(key, versions[key])
+            try:
+                entry = json.loads(body)
+                canonical = canonical_json(entry, limit=_MAX_ENTRY_BYTES).encode()
+            except (ValueError, RecursionError) as error:
+                raise ContractError("Authority witness entry is malformed") from error
+            if (canonical != body or type(entry.get("seq")) is not int
+                    or type(entry.get("record")) is not dict
+                    or (entry.get("seq"), entry.get("prev"), entry.get("tenant_id"),
+                        entry.get("application_id"), entry.get("unit_digest"))
+                    != (number, previous, self.tenant_id, application_id, unit_digest)):
+                raise ContractError("Authority witness chain is broken")
+            latest = entry["record"]
             previous = hashlib.sha256(body).hexdigest()
-        if chain and chain[-1][1] <= self.clock():
+        if until is not None and until <= self.clock():
             raise ContractError("Latest authority witness entry is no longer locked")
-        return chain, previous
+        return len(versions), previous, latest
 
     def append(self, application_id, unit_digest, action, document):
         prefix = self._prefix(application_id, unit_digest)
         identifier(action, "action", limit=512)
         if type(document) is not dict:
             raise ContractError("Authority record document required")
-        chain, previous = self._chain(prefix)
-        seq = len(chain) + 1
+        count, previous, _ = self._chain(application_id, unit_digest)
+        if count == self.max_entries:
+            raise ContractError("Authority witness longer than its bound")
+        seq = count + 1
         body = canonical_json({
             "tenant_id": self.tenant_id, "application_id": application_id,
             "unit_digest": unit_digest, "action": action, "record": document,
-            "seq": seq, "prev": previous}, limit=262144).encode()
+            "seq": seq, "prev": previous}, limit=_MAX_ENTRY_BYTES).encode()
         until = self.clock() + self.retention
         key = f"{prefix}{seq:012d}.json"
         try:
@@ -124,12 +157,15 @@ class S3ObjectLockAuthorityWitness:
             # Someone else appended this sequence number first: never overwrite.
             raise ContractError("Authority witness append refused") from error
         # Readback: the stored version carries the lock that was asked for.
-        head = self.client.head_object(Bucket=self.bucket, Key=key, VersionId=put["VersionId"])
-        if head.get("ObjectLockMode") != self.mode or head.get(
-                "ObjectLockRetainUntilDate") is None or head["ObjectLockRetainUntilDate"] < (
-                until - timedelta(seconds=1)):
+        version = put.get("VersionId")
+        if not isinstance(version, str) or not version or version == "null":
+            raise ContractError("Authority witness append missing its version")
+        head = self.client.head_object(Bucket=self.bucket, Key=key, VersionId=version)
+        locked_until = head.get("ObjectLockRetainUntilDate")
+        if (head.get("VersionId") != version or head.get("ObjectLockMode") != self.mode
+                or locked_until is None or utc(locked_until) < until - timedelta(seconds=1)):
             raise ContractError("Authority witness entry stored without its lock")
 
     def latest(self, application_id, unit_digest):
-        chain, _ = self._chain(self._prefix(application_id, unit_digest))
-        return chain[-1][0]["record"] if chain else None
+        _, _, latest = self._chain(application_id, unit_digest)
+        return latest
