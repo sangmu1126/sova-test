@@ -23,6 +23,10 @@ it("projects registered Prometheus counters and hides them after expiry", () => 
         deployment_digest: "a".repeat(64),
         status: "observed",
         counts: [{ http_status: 200, sampled_count: 1 }],
+        alerts: {
+          evaluation: "observed",
+          active: [{ name: "SovaSampledHealthErrors", state: "firing" }],
+        },
       },
     ],
   };
@@ -35,10 +39,20 @@ it("projects registered Prometheus counters and hides them after expiry", () => 
   );
   expect(afterExpiry).toContain("유효 기간 만료");
   expect(afterExpiry).not.toContain("200 · 1건");
+  expect(afterExpiry).not.toContain("HTTP 5xx 증가");
+  expect(
+    renderToStaticMarkup(createElement(PrometheusSamples, { data, tick: at })),
+  ).toContain("상태 확인 HTTP 5xx 증가 · 발생");
   expect(() =>
     checkPrometheusSamples({
       ...valid,
       workloads: [...valid.workloads, ...valid.workloads],
+    }),
+  ).toThrow();
+  expect(() =>
+    checkPrometheusSamples({
+      ...valid,
+      workloads: [{ ...valid.workloads[0], alerts: { ...valid.workloads[0].alerts, evaluation: "unverified" } }],
     }),
   ).toThrow();
 });

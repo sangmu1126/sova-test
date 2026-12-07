@@ -1,9 +1,18 @@
+const alertNames = {
+  SovaSampledHealthErrors: "상태 확인 HTTP 5xx 증가",
+  SovaHealthTelemetryAbsent: "상태 확인 지표 미수신",
+} as const;
+
 type Workload = {
   environment_id: string;
   resource_id: string;
   deployment_digest: string;
   status: "observed" | "empty" | "expired" | "unavailable";
   counts: { http_status: number; sampled_count: number }[];
+  alerts?: {
+    evaluation: "observed" | "unverified";
+    active: { name: keyof typeof alertNames; state: "pending" | "firing" }[];
+  };
 };
 
 export type PrometheusSamplesFrame = {
@@ -44,6 +53,7 @@ export function checkPrometheusSamples(raw: unknown): PrometheusSamplesFrame {
         !["observed", "empty", "expired", "unavailable"].includes(row.status) ||
         !Array.isArray(row.counts) ||
         row.counts.length > 16 ||
+        (row.alerts !== undefined && !validAlerts(row.alerts)) ||
         (row.status === "observed") !== row.counts.length > 0 ||
         new Set(row.counts.map((count) => count?.http_status)).size !==
           row.counts.length ||
@@ -64,6 +74,24 @@ export function checkPrometheusSamples(raw: unknown): PrometheusSamplesFrame {
   return frame;
 }
 
+function validAlerts(alerts: NonNullable<Workload["alerts"]>): boolean {
+  return (
+    !!alerts &&
+    ["observed", "unverified"].includes(alerts.evaluation) &&
+    Array.isArray(alerts.active) &&
+    alerts.active.length <= 2 &&
+    (alerts.evaluation === "observed" || alerts.active.length === 0) &&
+    new Set(alerts.active.map((item) => item?.name)).size === alerts.active.length &&
+    alerts.active.every(
+      (item) =>
+        item &&
+        typeof item.name === "string" &&
+        Object.hasOwn(alertNames, item.name) &&
+        ["pending", "firing"].includes(item.state),
+    )
+  );
+}
+
 export function PrometheusSamples({
   data,
   tick,
@@ -81,6 +109,7 @@ export function PrometheusSamples({
             <th>환경</th>
             <th>워크로드</th>
             <th>상태 코드별 누적 표본</th>
+            <th>경보 상태</th>
           </tr>
         </thead>
         <tbody>
@@ -101,6 +130,19 @@ export function PrometheusSamples({
                     : row.status === "empty"
                       ? "유효한 표본 없음"
                       : "조회 미확인"}
+              </td>
+              <td>
+                {!current || row.status === "expired"
+                  ? "유효 기간 만료"
+                  : row.alerts?.evaluation !== "observed"
+                    ? "경보 평가 미확인"
+                    : row.alerts.active.length === 0
+                      ? "현재 경보 없음"
+                      : row.alerts.active
+                          .map(({ name, state }) =>
+                            `${alertNames[name]} · ${state === "firing" ? "발생" : "확인 중"}`,
+                          )
+                          .join(", ")}
               </td>
             </tr>
           ))}

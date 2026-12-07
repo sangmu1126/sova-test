@@ -30,7 +30,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def certificates(root):
+def certificates(root, *, extra_names=()):
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
@@ -62,7 +62,7 @@ def certificates(root):
     )
     root.mkdir(mode=0o700)
     (root / "ca.pem").write_bytes(ca.public_bytes(serialization.Encoding.PEM))
-    for name in ("collector", "backend", "producer", "metrics-collector", "observer"):
+    for name in ("collector", "backend", "producer", "metrics-collector", "observer", *extra_names):
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         cert = (
             x509.CertificateBuilder()
@@ -97,6 +97,7 @@ def certificates(root):
                         x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
                         *([x509.DNSName("collector.sova.internal")] if name == "metrics-collector" else []),
                         *([x509.DNSName("observer.sova.internal")] if name == "observer" else []),
+                        *([x509.DNSName(name + ".sova.internal")] if name in extra_names else []),
                     ]
                 ),
                 critical=False,

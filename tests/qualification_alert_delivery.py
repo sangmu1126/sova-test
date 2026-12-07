@@ -1,0 +1,219 @@
+"""Exercise native Prometheus and Alertmanager on a disposable internal network."""
+
+import argparse
+from contextlib import ExitStack
+from datetime import UTC, datetime, timedelta
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+from urllib.parse import urlencode
+from uuid import uuid4
+
+from sova.service.prometheus_alert_rules import alert_rules
+from sova.service.prometheus_samples import SAMPLED_HEALTH_METRIC, _observe, _query, sampled_health_labels
+from sova.domain.contracts import ResourceScope
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CONFIG = ROOT / "deploy/observability/metrics"
+
+
+def docker(*args, check=True, stdin=None):
+    return subprocess.run(["docker", *args], input=stdin, capture_output=True, text=True, check=check, timeout=30)
+
+
+def mount(source, path, *, readonly=True):
+    return ["--mount", f"type=bind,src={source},dst={path}" + (",readonly" if readonly else "")]
+
+
+def otlp_payload(path, revision):
+    from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import ExportMetricsServiceRequest
+    from opentelemetry.proto.metrics.v1.metrics_pb2 import AGGREGATION_TEMPORALITY_CUMULATIVE
+
+    request = ExportMetricsServiceRequest()
+    workload = request.resource_metrics.add()
+    for label, value in sampled_health_labels(ResourceScope("tenant-qualification", "orders", "source", "app"),
+                                               revision).items():
+        if label.startswith("sova_"):
+            workload.resource.attributes.add(key=label.replace("_", ".")).value.string_value = value
+    series = workload.scope_metrics.add().metrics.add(name=SAMPLED_HEALTH_METRIC.removesuffix("_total"))
+    series.sum.aggregation_temporality = AGGREGATION_TEMPORALITY_CUMULATIVE
+    series.sum.is_monotonic = True
+    now = time.time_ns()
+    for status, before, after in (("200", 10, 11), ("503", 0, 4)):
+        for offset, value in ((90, before), (80, after)):
+            point = series.sum.data_points.add(start_time_unix_nano=now - 100_000_000_000,
+                                              time_unix_nano=now - offset * 1_000_000_000, as_int=value)
+            point.attributes.add(key="http.route").value.string_value = "/health"
+            point.attributes.add(key="http.response.status_code").value.string_value = status
+    path.write_bytes(request.SerializeToString())
+
+
+SEND = """
+import http.client, ssl, sys, urllib.error, urllib.request
+ctx = ssl.create_default_context(cafile='/tls/ca.pem')
+if sys.argv[2] == 'cert':
+    ctx.load_cert_chain('/tls/metrics-collector.pem', '/tls/metrics-collector.key')
+client = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx))
+data = open('/exchange/metrics.pb', 'rb').read() if sys.argv[3] == 'otlp' else (b'{}' if sys.argv[3] == 'json' else None)
+req = urllib.request.Request(sys.argv[1], data, headers={'Content-Type':'application/x-protobuf' if sys.argv[3] == 'otlp' else 'application/json'})
+try:
+    with client.open(req, timeout=3) as response:
+        print(response.read(32769).decode() if sys.argv[3] == 'query' else response.status)
+except urllib.error.HTTPError as exc:
+    print(exc.code)
+except (urllib.error.URLError, ssl.SSLError, http.client.RemoteDisconnected, TimeoutError):
+    print('tls_or_transport_denied')
+"""
+
+
+def main():
+    sys.path.insert(0, str(ROOT / "tests/integration"))
+    from test_otel_collector_runtime import certificates
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--artifacts", required=True, type=Path)
+    for label in ("prometheus", "alertmanager", "python"):
+        parser.add_argument("--" + label, required=True)
+    args = parser.parse_args()
+    for image in (args.prometheus, args.alertmanager, args.python):
+        if not re.fullmatch(r"(?:[a-z0-9./_-]+@)?sha256:[0-9a-f]{64}", image):
+            parser.error("Exactly pinned local test images are required")
+    args.artifacts.mkdir(mode=0o700)
+    out = args.artifacts.resolve()
+    owner = "sova-alert-" + uuid4().hex[:12]
+    result = {"images": {key: getattr(args, key) for key in ("prometheus", "alertmanager", "python")},
+              "shared_environment_used": False, "qualification_issued": False}
+    uid = f"{os.getuid()}:{os.getgid()}"
+
+    try:
+        with TemporaryDirectory(prefix="sova-alert-") as directory, ExitStack() as cleanup:
+            private = Path(directory)
+            tls = private / "tls"
+            certificates(tls, extra_names=("alertmanager", "alertmanager-client", "prometheus", "receiver"))
+            config = private / "config"
+            config.mkdir(mode=0o700)
+            exchange = private / "exchange"
+            exchange.mkdir(mode=0o700)
+            (config / "url").write_text("https://receiver.sova.internal:9443/alerts\n")
+            now = datetime.now(UTC)
+            revision = "a" * 64
+            reg = {"version": 1, "tenant_id": "tenant-qualification", "bindings": [
+                {"application_id": "orders", "environment_id": "source", "resource_id": "app",
+                 "deployment_digest": revision, "valid_until": (now + timedelta(minutes=5)).isoformat()}]}
+            rules = alert_rules(reg, now=now)
+            (config / "prometheus.yml").write_text((CONFIG / "prometheus.yml").read_text() + "\n" +
+                                                   (CONFIG / "prometheus-alerting.yml").read_text())
+            (config / "rules.json").write_text(json.dumps(rules))
+            result["rules_sha256"] = hashlib.sha256((config / "rules.json").read_bytes()).hexdigest()
+
+            docker("network", "create", "--internal", "--label", "sova.qualification=" + owner, owner)
+            cleanup.callback(docker, "network", "rm", owner)
+
+            def run(role, image, command, mounts, *, flags=()):
+                name = owner + "-" + role
+                alias = role + ".sova.internal"
+                result[role] = name
+
+                def remove():
+                    existing = docker("inspect", "--format", '{{index .Config.Labels "sova.qualification"}}', name,
+                                      check=False)
+                    if existing.returncode != 0:
+                        return
+                    if existing.stdout.strip() != owner:
+                        raise RuntimeError("Refusing to remove an unowned alert container")
+                    logs = docker("logs", name, check=False)
+                    (out / (role + ".log")).write_text(logs.stdout + logs.stderr)
+                    docker("rm", "-f", name)
+                cleanup.callback(remove)
+                docker("run", "-d", "--pull", "never", "--name", name, "--label", "sova.qualification=" + owner,
+                       "--network", owner, "--network-alias", alias, "--user", uid,
+                       "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--pids-limit", "64",
+                       "--memory", "384m", "--cpus", "0.6", *mounts, *flags, image, *command)
+                return name
+
+            def files(mapping):
+                return [arg for source, destination in mapping.items() for arg in mount(source, destination)]
+
+            receiver = run("receiver", args.python, ["/scripts/receiver.py"], files({
+                ROOT / "tests/qualification_alert_receiver.py": "/scripts/receiver.py",
+                **{tls / name: "/tls/" + name for name in ("ca.pem", "receiver.pem", "receiver.key",
+                                                             "metrics-collector.pem", "metrics-collector.key")},
+            }) + mount(out, "/proof", readonly=False) + mount(exchange, "/exchange"), flags=("--entrypoint", "python3"))
+            run("alertmanager", args.alertmanager, ["--config.file=/config/alertmanager.yml", "--storage.path=/state",
+                "--web.config.file=/config/web.yml", "--cluster.listen-address="], files({
+                CONFIG / "alertmanager.yml": "/config/alertmanager.yml",
+                CONFIG / "alertmanager-web.yml": "/config/web.yml", config / "url": "/secrets/workload-alert-webhook-url",
+                tls / "alertmanager.pem": "/tls/alertmanager-server.pem", tls / "alertmanager.key": "/tls/alertmanager-server.key",
+                tls / "alertmanager-client.pem": "/tls/alertmanager-client.pem",
+                tls / "alertmanager-client.key": "/tls/alertmanager-client.key",
+            }) + mount(tls / "ca.pem", "/tls/receiver-ca.pem") + mount(tls / "ca.pem", "/tls/prometheus-ca.pem"),
+                flags=("--tmpfs", f"/state:rw,nosuid,noexec,size=16m,uid={os.getuid()},gid={os.getgid()},mode=0700"))
+            run("prometheus", args.prometheus, ["--config.file=/config/prometheus.yml", "--storage.tsdb.path=/state",
+                "--web.config.file=/config/web.yml", "--web.enable-otlp-receiver", "--storage.tsdb.retention.size=32MB"], files({
+                CONFIG / "web.yml": "/config/web.yml", config / "prometheus.yml": "/config/prometheus.yml",
+                config / "rules.json": "/rules/workload-health.json", tls / "ca.pem": "/tls/ca.pem",
+                tls / "prometheus.pem": "/tls/prometheus-client.pem", tls / "prometheus.key": "/tls/prometheus-client.key",
+            }) + mount(tls / "ca.pem", "/tls/alertmanager-ca.pem") + mount(tls / "prometheus.pem", "/tls/backend.pem")
+                + mount(tls / "prometheus.key", "/tls/backend.key"),
+                flags=("--tmpfs", f"/state:rw,nosuid,noexec,size=64m,uid={os.getuid()},gid={os.getgid()},mode=0700"))
+
+            def send(host, port, path, mode, *, cert=True):
+                return docker("exec", receiver, "python3", "-c", SEND,
+                              f"https://{host}.sova.internal:{port}/{path}", "cert" if cert else "anonymous", mode).stdout.strip()
+
+            start = time.monotonic()
+            deadline = start + 40
+            while send("prometheus", 9090, "-/ready", "get") != "200":
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Private Prometheus readiness timed out")
+                time.sleep(.25)
+            result["unauthenticated_receiver"] = send("receiver", 9443, "alerts", "json", cert=False)
+            result["wrong_receiver_identity"] = send("receiver", 9443, "alerts", "json")
+            result["wrong_alertmanager_identity"] = send("alertmanager", 9093, "-/ready", "get")
+            assert result["unauthenticated_receiver"] == result["wrong_alertmanager_identity"] == "tls_or_transport_denied"
+            assert result["wrong_receiver_identity"] == "403"
+            otlp_payload(exchange / "metrics.pb", revision)
+            assert send("prometheus", 9090, "api/v1/otlp/v1/metrics", "otlp") == "200"
+            deadline = time.monotonic() + 100
+            evidence = out / "notifications.jsonl"
+            labels = sampled_health_labels(ResourceScope("tenant-qualification", "orders", "source", "app"), revision)
+            saw_pending, saw_firing = False, False
+            while time.monotonic() < deadline:
+                try:
+                    records = [json.loads(line) for line in evidence.read_text().splitlines()]
+                except (FileNotFoundError, ValueError):
+                    records = []
+                at = time.time()
+                output = send("prometheus", 9090, "api/v1/query?" + urlencode({"query": _query(labels), "time": at}), "query")
+                _, projected = _observe(json.loads(output), labels, at)
+                selected = next((item["state"] for item in projected["active"] if item["name"] == "SovaSampledHealthErrors"), None)
+                saw_pending |= selected == "pending"
+                saw_firing |= selected == "firing"
+                relevant = [(row["status"], row["http_status"]) for row in records if row["alert"] == "SovaSampledHealthErrors"]
+                if relevant[:3] == [("firing", 503), ("firing", 204), ("resolved", 204)]:
+                    result["delivery"] = relevant
+                    result["scoped_api_firing_seen"] = saw_firing
+                    result["scoped_api_pending_seen"] = saw_pending
+                    result["scoped_api_after_resolution"] = projected
+                    assert saw_firing and projected["evaluation"] == "observed" and selected is None
+                    break
+                time.sleep(2)
+            else:
+                raise RuntimeError(f"Missing firing, repeated delivery or resolution: {relevant}")
+    finally:
+        result["network_removed"] = docker("network", "inspect", owner, check=False).returncode != 0
+        result["containers_removed"] = all(docker("inspect", result[role], check=False).returncode != 0
+            for role in ("prometheus", "alertmanager", "receiver") if role in result)
+        (out / "qualification.json").write_text(json.dumps(result, indent=2) + "\n")
+    assert result["network_removed"] and result["containers_removed"]
+
+
+if __name__ == "__main__":
+    main()

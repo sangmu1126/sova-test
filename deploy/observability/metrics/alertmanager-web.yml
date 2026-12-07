@@ -1,0 +1,8 @@
+tls_server_config:
+  cert_file: /tls/alertmanager-server.pem
+  key_file: /tls/alertmanager-server.key
+  min_version: TLS12
+  client_auth_type: RequireAndVerifyClientCert
+  client_ca_file: /tls/prometheus-ca.pem
+  client_allowed_sans:
+    - prometheus.sova.internal

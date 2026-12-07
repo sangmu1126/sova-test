@@ -1,0 +1,16 @@
+# This excerpt is merged with prometheus.yml when alert delivery is enabled.
+rule_files:
+  - /rules/workload-health.json
+alerting:
+  alertmanagers:
+    - scheme: https
+      api_version: v2
+      timeout: 3s
+      tls_config:
+        ca_file: /tls/alertmanager-ca.pem
+        cert_file: /tls/prometheus-client.pem
+        key_file: /tls/prometheus-client.key
+        min_version: TLS12
+        server_name: alertmanager.sova.internal
+      static_configs:
+        - targets: ["alertmanager.sova.internal:9093"]

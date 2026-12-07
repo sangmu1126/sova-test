@@ -1,0 +1,37 @@
+# Provide a dedicated Alertmanager instance per notification trust boundary.
+route:
+  receiver: no-delivery
+  group_by:
+    - alertname
+    - sova_tenant_id
+    - sova_application_id
+    - sova_environment_id
+    - sova_resource_id
+    - sova_deployment_digest
+  group_wait: 5s
+  group_interval: 15s
+  repeat_interval: 4h
+  routes:
+    - receiver: private-workload-alerts
+      matchers:
+        - 'alertname=~"SovaSampledHealthErrors|SovaHealthTelemetryAbsent"'
+        - 'sova_tenant_id!=""'
+        - 'sova_application_id!=""'
+        - 'sova_environment_id!=""'
+        - 'sova_resource_id!=""'
+        - 'sova_deployment_digest=~"[0-9a-f]{64}"'
+receivers:
+  - name: no-delivery
+  - name: private-workload-alerts
+    webhook_configs:
+      - url_file: /secrets/workload-alert-webhook-url
+        send_resolved: true
+        timeout: 3s
+        max_alerts: 1
+        http_config:
+          follow_redirects: false
+          tls_config:
+            ca_file: /tls/receiver-ca.pem
+            cert_file: /tls/alertmanager-client.pem
+            key_file: /tls/alertmanager-client.key
+            min_version: TLS12

@@ -4,13 +4,13 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from sova.domain.contracts import ContractError, ResourceScope
-from sova.service.prometheus_samples import _labels, _query, _series, read_prometheus_samples
+from sova.service.prometheus_samples import _observe, _query, _series, read_prometheus_samples, sampled_health_labels
 
 
 NOW = datetime(2026, 12, 7, tzinfo=UTC)
 SCOPE = ResourceScope("tenant", "application", "source", "gateway")
 REVISION = "a" * 64
-LABELS = _labels(SCOPE, REVISION)
+LABELS = sampled_health_labels(SCOPE, REVISION)
 
 
 def vector(*rows):
@@ -23,13 +23,27 @@ def sample(status="200", count="1"):
 
 
 def test_prometheus_query_is_fixed_scope_and_projects_only_counts():
-    assert _query(LABELS).count('sova_tenant_id="tenant"') == 2
-    assert _query(LABELS).count('http_route="/health"') == 2
+    assert _query(LABELS).count('sova_tenant_id="tenant"') == 6
+    assert _query(LABELS).count('http_route="/health"') == 6
     assert "time() - timestamp" in _query(LABELS)
     assert _series(vector(sample(), sample("502")), LABELS, NOW.timestamp()) == [
         {"http_status": 200, "sampled_count": 1}, {"http_status": 502, "sampled_count": 1},
     ]
     assert _series(vector(), LABELS, NOW.timestamp()) == []
+
+
+def test_health_alerts_cannot_be_reported_without_a_valid_evaluator_or_across_scope():
+    evaluator = {"metric": LABELS | {"__name__": "sova_health_alert_evaluation"}, "value": [NOW.timestamp(), "1"]}
+    firing = {"metric": LABELS | {"__name__": "ALERTS", "alertname": "SovaSampledHealthErrors", "alertstate": "firing"},
+              "value": [NOW.timestamp(), "1"]}
+    assert _observe(vector(sample(), firing), LABELS, NOW.timestamp())[1] == {"evaluation": "unverified", "active": []}
+    assert _observe(vector(sample(), evaluator, firing), LABELS, NOW.timestamp())[1] == {
+        "evaluation": "observed", "active": [{"name": "SovaSampledHealthErrors", "state": "firing"}],
+    }
+    assert _observe(vector(evaluator), LABELS, NOW.timestamp())[1] == {"evaluation": "observed", "active": []}
+    with pytest.raises(ContractError, match="scope"):
+        _observe(vector(evaluator, firing | {"metric": firing["metric"] | {"sova_resource_id": "foreign"}}),
+                 LABELS, NOW.timestamp())
 
 
 def test_scope_mismatch_and_duplicate_series_cannot_claim_counts():
