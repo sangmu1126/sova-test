@@ -7,9 +7,13 @@ alone never grant a lower gate. No schema creation or role grants happen here.
 from hashlib import sha256
 
 from psycopg.types.json import Jsonb
+from sova_security.adapters.documents import document_hash
+from sova_security.adapters.signed_evidence_codec import decode_envelope
 
+from sova.adapters.ed25519_evidence import Ed25519EvidenceVerifier
 from sova.adapters.migration_codec import decode_migration_program
 from sova.adapters.postgres_registrations import lock_service_contract
+from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
 from sova.application.migration_phases import (
     MigrationPhase,
     compile_migration_phase,
@@ -18,7 +22,7 @@ from sova.application.migration_phases import (
 from sova.domain.contracts import ContractError, digest, identifier
 from sova.domain.evidence import EvidenceRecord, VerificationResult, evaluate_gate
 from sova.domain.json_documents import json_document
-from sova.domain.migration_program import CLIENT_COMPLETION_VERIFIER, matches_program_observation
+from sova.domain.migration_program import CLIENT_COMPLETION_VERIFIER, matches_program_observation, program_run_digest
 from sova.ports.plans import RecordNotFound, RepositoryConflict
 
 
@@ -82,13 +86,13 @@ class PostgresMigrationProgramRepository:
         with self.lifecycle.transaction() as conn:
             return self._get_program(conn, application_id, program_digest)
 
-    def require_evidence(self, binding, evidence):
+    def require_evidence(self, binding, evidence, *, operation_id=None):
         """Authenticate the source/target program and current contract in one storage snapshot."""
         with self.lifecycle.transaction() as conn:
             conn.execute("SET LOCAL statement_timeout='2500ms'")
-            self._require_evidence(conn, binding, evidence)
+            return self._require_evidence(conn, binding, evidence, operation_id=operation_id)
 
-    def _require_evidence(self, conn, binding, evidence):
+    def _require_evidence(self, conn, binding, evidence, *, operation_id=None):
         if (type(evidence) is not tuple or len(evidence) > 4096
                 or any(not isinstance(record, EvidenceRecord) for record in evidence)):
             raise ContractError("Immutable migration evidence snapshot required")
@@ -118,15 +122,68 @@ class PostgresMigrationProgramRepository:
                     AND o.application_id=h.subject_id AND o.artifact_digest=x.artifact_digest
                     AND o.obligation_id=x.obligation_id""", (sorted(receipts_due), Jsonb(refs), self.tenant_id, app)).fetchall()
         program_sha256 = binding.program.fingerprint
-        if len(rows) != len(refs) or any(
-            sha256(artifact.encode()).hexdigest() != artifact_digest
-            or not matches_program_observation(
-                json_document(artifact, 65536), program_sha256, contract, obligation,
-                require_client_receipts=obligation in receipts_due, availability=availability,
-            )
-            for obligation, artifact_digest, contract, artifact, availability in rows
-        ):
+        if len(rows) != len(refs):
             raise ContractError("Migration evidence is not bound to the current program and service contract")
+        runs = []
+        for obligation, artifact_digest, contract, artifact, availability in rows:
+            document = json_document(artifact, 65536)
+            if (sha256(artifact.encode()).hexdigest() != artifact_digest
+                    or not matches_program_observation(
+                        document, program_sha256, contract, obligation,
+                        require_client_receipts=obligation in receipts_due, availability=availability,
+                    )):
+                raise ContractError("Migration evidence is not bound to the current program and service contract")
+            runs.append(document.get("run"))
+        run = runs[0]
+        if any(value != run for value in runs):
+            raise ContractError("Phase evidence mixes different migration runs")
+        if run is not None and operation_id is not None:
+            self._require_operation_run(conn, binding, operation_id, run)
+        return program_run_digest(run) if run is not None else None
+
+    def _require_operation_run(self, conn, binding, operation_id, run):
+        if binding.phase not in (MigrationPhase.CUTOVER, MigrationPhase.POSTCHECK):
+            return
+        if operation_id != run[f"{binding.phase}_operation_id"]:
+            raise ContractError("Phase operation differs from the signed migration run")
+        if binding.phase == MigrationPhase.POSTCHECK:
+            from sova.adapters.postgres_operations import PostgresOperationRepository
+
+            try:
+                _, cutover = self._get_phase_completion(
+                    conn, PostgresOperationRepository(self.lifecycle), binding.plan.application_id, run["cutover_operation_id"],
+                )
+            except RecordNotFound:
+                raise ContractError("The signed migration run has no verified cutover") from None
+            if (cutover.phase != MigrationPhase.CUTOVER or cutover.program_digest != binding.program.fingerprint
+                    or cutover.run_digest != program_run_digest(run)):
+                raise ContractError("The signed migration run has no matching cutover")
+
+    def _require_current_run_signatures(self, conn, application, evidence, accepted):
+        records = {item.evidence_id: item for item in evidence if item.evidence_id in accepted}
+        rows = conn.execute(
+            """SELECT evidence_id,issuer_id,key_id,digest,document
+               FROM sova_control.signed_security_evidence
+               WHERE tenant_id=%s AND application_id=%s AND evidence_id=ANY(%s::text[])""",
+            (self.tenant_id, application, sorted(accepted)),
+        ).fetchall()
+        if len(rows) != len(accepted):
+            raise ContractError("The run has missing signed evidence at completion")
+        scopes = {(row[1], row[2]) for row in rows}
+        registry = PostgresVerifierRegistry(self.lifecycle.connect, tenant_id=self.tenant_id, application_id=application)
+        for issuer_id, key_id in sorted(scopes):
+            token = document_hash({"tenant": self.tenant_id, "app": application, "issuer": issuer_id, "key": key_id})
+            conn.execute("SELECT pg_advisory_xact_lock_shared(hashtextextended(%s,0))", (token,))
+        trusts = {key: registry._latest(conn, *key) for key in scopes}
+        if any(trust is None for trust in trusts.values()):
+            raise ContractError("The run's verifier trust is missing at completion")
+        verify = Ed25519EvidenceVerifier(lambda issuer, key: trusts[(issuer, key)].trust)
+        now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+        for evidence_id, issuer_id, key_id, fingerprint, document in rows:
+            envelope = decode_envelope(document)
+            if (envelope.issuer_id, envelope.key_id, envelope.fingerprint) != (issuer_id, key_id, fingerprint):
+                raise ContractError("Stored run evidence differs from its index")
+            verify.verify(envelope, expected_record=records[evidence_id], now=now)
 
     @staticmethod
     def _compile(program, phase, plan, registry):
@@ -239,7 +296,9 @@ class PostgresMigrationProgramRepository:
             # The worker role needs only read access to the registration records.
             conn.execute("SET LOCAL statement_timeout='2500ms'")
             lock_service_contract(conn, self.tenant_id, plan.application_id, shared=True)
-            self._require_evidence(conn, binding, evidence)
+            run_digest = self._require_evidence(conn, binding, evidence, operation_id=lease.operation_id)
+            if completion.run_digest != run_digest:
+                raise ContractError("Phase completion differs from the authenticated run evidence")
             _, database_now = ownership.require_current(conn, lease)
             saved.approval.require_valid(plan, database_now)
             gate = binding.execution_gate(plan, database_now)
@@ -248,6 +307,9 @@ class PostgresMigrationProgramRepository:
             if not required or any(d.result != VerificationResult.PASS for d in required):
                 raise ContractError("Phase completion requires current passing evidence")
             accepted = {d.evidence_id for d in required}
+            if run_digest is not None:
+                self._require_current_run_signatures(conn, plan.application_id, evidence, accepted)
+                _, database_now = ownership.require_current(conn, lease)
             if completion.verified_until > min(
                 plan.valid_until, saved.approval.valid_until, lease.valid_until,
                 *(record.valid_until for record in evidence if record.evidence_id in accepted),
@@ -311,42 +373,44 @@ class PostgresMigrationProgramRepository:
             return finished, completion
 
     def get_phase_completion(self, operations, application_id, operation_id):
-        from sova.adapters.phase_completion_codec import decode_phase_completion
-        from sova.domain.workflows import OperationProfile, OperationStatus
-
         if operations.lifecycle is not self.lifecycle:
             raise ContractError("Same scoped operation repository required")
         with self.lifecycle.transaction() as conn:
-            row = conn.execute(
-                "SELECT digest,document FROM sova_control.migration_phase_completions WHERE tenant_id=%s AND application_id=%s AND operation_id=%s",
-                (self.tenant_id, application_id, operation_id),
-            ).fetchone()
-            if row is None:
-                raise RecordNotFound("Phase completion not found")
-            completion = decode_phase_completion(row[1])
-            operation = operations._get(conn, application_id, operation_id)
-            plan = self.lifecycle._get_plan(
-                conn, application_id, operation.request.plan_id
+            return self._get_phase_completion(conn, operations, application_id, operation_id)
+
+    def _get_phase_completion(self, conn, operations, application_id, operation_id):
+        from sova.adapters.phase_completion_codec import decode_phase_completion
+        from sova.domain.workflows import OperationProfile, OperationStatus
+
+        row = conn.execute(
+            "SELECT digest,document FROM sova_control.migration_phase_completions WHERE tenant_id=%s AND application_id=%s AND operation_id=%s",
+            (self.tenant_id, application_id, operation_id),
+        ).fetchone()
+        if row is None:
+            raise RecordNotFound("Phase completion not found")
+        completion = decode_phase_completion(row[1])
+        operation = operations._get(conn, application_id, operation_id)
+        plan = self.lifecycle._get_plan(conn, application_id, operation.request.plan_id)
+        binding = conn.execute(
+            "SELECT program_digest,phase FROM sova_control.migration_phase_bindings WHERE tenant_id=%s AND application_id=%s AND plan_id=%s",
+            (self.tenant_id, application_id, plan.plan_id),
+        ).fetchone()
+        if (
+            completion.fingerprint != row[0]
+            or (
+                completion.tenant_id,
+                completion.application_id,
+                completion.operation_id,
+                completion.plan_digest,
             )
-            binding = conn.execute(
-                "SELECT program_digest,phase FROM sova_control.migration_phase_bindings WHERE tenant_id=%s AND application_id=%s AND plan_id=%s",
-                (self.tenant_id, application_id, plan.plan_id),
-            ).fetchone()
-            if (
-                completion.fingerprint != row[0]
-                or (
-                    completion.tenant_id,
-                    completion.application_id,
-                    completion.operation_id,
-                    completion.plan_digest,
-                )
-                != (self.tenant_id, application_id, operation_id, plan.fingerprint)
-                or binding != (completion.program_digest, str(completion.phase))
-                or operation.state.profile != OperationProfile.MIGRATION_PHASE
-                or operation.state.status != OperationStatus.PHASE_VERIFIED
-            ):
-                raise ContractError("Historical phase completion integrity mismatch")
-            return operation, completion
+            != (self.tenant_id, application_id, operation_id, plan.fingerprint)
+            or completion.plan_digest != operation.request.plan_digest
+            or binding != (completion.program_digest, str(completion.phase))
+            or operation.state.profile != OperationProfile.MIGRATION_PHASE
+            or operation.state.status != OperationStatus.PHASE_VERIFIED
+        ):
+            raise ContractError("Historical phase completion integrity mismatch")
+        return operation, completion
 
     def save_binding(self, binding, *, action_registry, actor_id):
         identifier(actor_id, "phase publisher")

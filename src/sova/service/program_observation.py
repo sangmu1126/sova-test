@@ -7,19 +7,22 @@ from psycopg import Error as PostgresError
 from psycopg.types.json import Jsonb
 
 from sova.adapters.ed25519_evidence import Ed25519EvidenceVerifier
+from sova.adapters.postgres_evidence_observations import PostgresEvidenceObservations, observation_text
 from sova.adapters.postgres_governance import PostgresSecurityHolds
 from sova.adapters.postgres_migration_programs import PostgresMigrationProgramRepository
 from sova.adapters.postgres_operations import PostgresOperationRepository
+from sova.adapters.postgres_registrations import lock_service_contract
 from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
 from sova.domain.contracts import ContractError, digest, identifier, utc
 from sova.domain.evidence import Gate, VerificationResult
 from sova.domain.json_documents import json_document
 from sova.domain.migration_phases import MigrationPhase
 from sova.domain.migration_program import (
-    AREA_TITLES, CLIENT_COMPLETION_VERIFIER, MigrationArea, check_program_run, matches_program_observation,
+    AREA_TITLES, CLIENT_COMPLETION_VERIFIER, MigrationArea, check_program_run, matches_program_observation, program_run_digest,
     six_area_catalog,
 )
 from sova.ports.plans import RecordNotFound
+from sova_security.adapters.documents import document_hash
 from sova_security.adapters.signed_evidence_codec import decode_envelope
 
 
@@ -98,6 +101,50 @@ def _public_client_completion(artifact, availability):
     }
 
 
+def publish_program_observation(lifecycle, registrations, application, spec, envelope, artifact, actor):
+    issuers = check_program_observation_registration(spec)
+    record = envelope.evidence
+    if (record.scope.tenant_id, record.scope.application_id) != (lifecycle.tenant_id, application):
+        raise ContractError("Signed program observation crosses the registered application")
+    text = observation_text(artifact)
+    programs = PostgresMigrationProgramRepository(lifecycle)
+    observations = PostgresEvidenceObservations(lifecycle.connect, tenant_id=lifecycle.tenant_id)
+    registry = PostgresVerifierRegistry(lifecycle.connect, tenant_id=lifecycle.tenant_id, application_id=application)
+    trust_lock = document_hash({"tenant": lifecycle.tenant_id, "app": application,
+                                "issuer": envelope.issuer_id, "key": envelope.key_id})
+    with lifecycle.transaction() as conn:
+        conn.execute("SET LOCAL statement_timeout='2500ms'")
+        lock_service_contract(conn, lifecycle.tenant_id, application, shared=True)
+        conn.execute("SELECT pg_advisory_xact_lock_shared(hashtextextended(%s,0))", (trust_lock,))
+        current = registrations._current(conn, "service_contract", application)
+        if current is None or current.digest != spec["contract_sha256"]:
+            raise ContractError("The registered service contract no longer matches")
+        program = programs._get_program(conn, application, spec["program_sha256"])
+        item = next((r.obligation for r in program.requirements if r.obligation.obligation_id == record.obligation_id), None)
+        now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+        if (item is None or record.scope != item.scope or record.verifier_version != item.verifier_version
+                or issuers.get(item.verifier_version) != envelope.issuer_id or record.revisions != program.revisions
+                or not program.issued_at <= record.observed_at <= now < min(program.valid_until, record.valid_until)):
+            raise ContractError("Observation is outside the registered program channel")
+        persisted = _bound_artifact(record, item.obligation_id, text, spec, current.document["spec"]["availability"])
+        if persisted is None:
+            raise ContractError("The signed artifact does not match the registered program")
+        if item.verifier_version != CLIENT_COMPLETION_VERIFIER or record.result != VerificationResult.PASS:
+            summary = persisted["observation"]
+            if set(summary) != {"report_sha256"}:
+                raise ContractError("General observations carry only the independently retained report digest")
+            digest(summary["report_sha256"])
+        trust = registry._latest(conn, envelope.issuer_id, envelope.key_id)
+        if trust is None:
+            raise ContractError("Current verifier trust required for this observation")
+        Ed25519EvidenceVerifier(lambda *_: trust.trust).verify(envelope, expected_record=record, now=now)
+        if observations._insert_attested(conn, envelope, text):
+            lifecycle.audit(conn, lifecycle.tenant_id, application, record.evidence_id,
+                            "migration_observation_published", actor, 1)
+    return {"evidence_id": record.evidence_id, "artifact_sha256": record.artifact_digest,
+            "program_sha256": program.fingerprint, "authorizes_execution": False}
+
+
 def _envelopes(lifecycle, application, channels, spec, availability):
     if not channels:
         return (), {}
@@ -150,13 +197,14 @@ def _run_verification(programs, lifecycle, application, program, run, report, ob
         return dict(result, reason="client_completion_missing")
     operations = PostgresOperationRepository(lifecycle)
     receipts = {}
+    expected_run = program_run_digest(run)
     prior = program.issued_at
     for phase in (MigrationPhase.CUTOVER, MigrationPhase.POSTCHECK):
         try:
             operation, completion = programs.get_phase_completion(operations, application, run[f"{phase}_operation_id"])
             finished = operation.state.updated_at
             if (completion.phase != phase or completion.program_digest != program.fingerprint
-                    or operation.request.plan_digest != completion.plan_digest
+                    or completion.run_digest != expected_run
                     or not prior <= finished <= observed_at
                     or min(observation.observed_at for observation in completion.observations) < prior):
                 return dict(result, reason=f"{phase}_unverified")

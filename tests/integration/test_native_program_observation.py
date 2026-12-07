@@ -1,7 +1,8 @@
 """Native HTTP readiness from stored programs, current signatures and role grants."""
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ from oidc_fixture import AUDIENCE, ISSUER, Issuer
 from test_service_control_plane import service as service
 
 from sova.adapters.ed25519_evidence import Ed25519EvidenceSigner
-from sova.adapters.postgres_evidence_observations import PostgresEvidenceObservations
+from sova.adapters.postgres_evidence_observations import PostgresEvidenceObservations, observation_text
 from sova.adapters.postgres_execution import PostgresExecutionOwnership
 from sova.adapters.postgres_governance import PostgresSecurityHolds
 from sova.adapters.postgres_migration_programs import PostgresMigrationProgramRepository
@@ -26,11 +27,12 @@ from sova.adapters.postgres_signed_evidence import PostgresSignedEvidence
 from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
 from sova.adapters.registration import registry_codec
 from sova.application.migration_phases import MigrationPhase, PhaseAction, compile_migration_phase
-from sova.domain.contracts import ResourceScope
+from sova.domain.contracts import ContractError, ResourceScope
 from sova.domain.evidence import EvidenceRecord, Gate, RevisionSet, VerificationObligation, VerificationResult
 from sova.domain.governance import SecurityHold
 from sova.domain.migration_program import (
-    CLIENT_COMPLETION_VERIFIER, MigrationArea, ProgramRequirement, bind_program_observation, six_area_program,
+    CLIENT_COMPLETION_VERIFIER, MigrationArea, ProgramRequirement, bind_program_observation, program_run_digest,
+    six_area_program,
 )
 from sova.domain.signed_evidence import VerifierTrust
 from sova.domain.operations import OperationRequest
@@ -244,8 +246,6 @@ def test_native_readiness_checks_client_receipts_against_the_registered_budget(s
                 assert "proof" not in row
 
     # The same signed summary shape is required independently by phase storage.
-    from sova.domain.contracts import ContractError
-
     step = PlanStep("readback", target, "client-check", "observe", "{}", "registered")
     actions = (PhaseAction(step.adapter_id, step.action, MigrationPhase.POSTCHECK),)
     phase = compile_migration_phase(program, MigrationPhase.POSTCHECK, plan_id="postcheck", created_by="planner",
@@ -267,7 +267,7 @@ def test_native_readiness_verifies_one_run_and_its_completed_phases(service, now
     source = ResourceScope(tenant, app, "cloud-a", "orders")
     target = replace(source, environment_id="onprem")
     revisions = RevisionSet(*("b" * 64,) * 4)
-    expiry = now + timedelta(minutes=3)
+    expiry = now + timedelta(minutes=10)
     base = six_area_program(source, target, revisions, issued_at=now - timedelta(seconds=1), valid_until=expiry)
     client_obligation = VerificationObligation(
         "migration:client-receipts", target, Gate.POSTFLIGHT, CLIENT_COMPLETION_VERIFIER,
@@ -313,12 +313,27 @@ def test_native_readiness_verifies_one_run_and_its_completed_phases(service, now
 
     def publish(item, offset, reference):
         stamp = now - timedelta(microseconds=10 - offset)
-        details = summary if item == client_obligation else {"fixture_observation": item.obligation_id}
+        details = summary if item == client_obligation else {
+            "report_sha256": sha256(item.obligation_id.encode()).hexdigest(),
+        }
         artifact = bind_program_observation(program, registered.digest, item.obligation_id, details, run=reference)
-        fingerprint = observations.record(app, item.obligation_id, artifact)
+        fingerprint = sha256(observation_text(artifact).encode()).hexdigest()
         proof = EvidenceRecord(f"{item.obligation_id}-{offset}", item.obligation_id, target, revisions,
                                item.verifier_version, stamp, expiry, VerificationResult.PASS, "controlled-test", fingerprint)
-        signed.save_envelope(signer.sign(proof, issued_at=stamp))
+        envelope = signer.sign(proof, issued_at=stamp)
+        body = {"envelope": envelope.document, "artifact": artifact}
+        response = client.post(publish_url, headers=publisher, json=body)
+        if reference == run:
+            assert response.status_code == 201, response.text
+            assert response.json() == {"evidence_id": proof.evidence_id, "artifact_sha256": fingerprint,
+                                       "program_sha256": program.fingerprint, "authorizes_execution": False}
+        else:
+            assert response.status_code == 422
+            assert observations.get(app, fingerprint) is None
+            # Exercise the fail-closed reader with a newer legacy producer on
+            # the same channel, even though the native publisher rejects it.
+            assert observations.record(app, item.obligation_id, artifact) == fingerprint
+            signed.save_envelope(envelope)
         return proof
 
     spec = {"program_sha256": program.fingerprint, "contract_sha256": registered.digest,
@@ -328,7 +343,9 @@ def test_native_readiness_verifies_one_run_and_its_completed_phases(service, now
     issuer = Issuer()
     auth = BearerAuthenticator(issuer=ISSUER, audience=AUDIENCE, fetch_jwks=issuer.jwks)
     url = f"/v1/tenants/{tenant}/applications/{app}/migration-readiness"
+    publish_url = url.replace("migration-readiness", "migration-observations")
     headers = issuer.token(tenant, "auditor")
+    publisher = issuer.token(tenant, "attestor")
     with TestClient(create_app(plane, auth, operational_reads=reader)) as client:
         def read():
             response = client.get(url, headers=headers)
@@ -337,9 +354,33 @@ def test_native_readiness_verifies_one_run_and_its_completed_phases(service, now
             assert not report["execution_authorized"]
             return report["run_verification"]
 
+        assert client.post(publish_url, headers=headers, json={}).status_code == 403
         evidence = tuple(publish(it, 1, run) for it in obligations)
+        initial = evidence[0]
+        stored = observations.get(app, initial.artifact_digest)["observation"]
+        duplicate = {"envelope": signer.sign(initial, issued_at=initial.observed_at).document, "artifact": stored}
+        assert client.post(publish_url, headers=publisher, json=duplicate).status_code == 201
+        tampered = stored | {"observation": {"report_sha256": "f" * 64}}
+        assert client.post(publish_url, headers=publisher, json=duplicate | {"artifact": tampered}).status_code == 422
+        forged = duplicate["envelope"] | {"signature": "0" * 128}
+        assert client.post(publish_url, headers=publisher, json=duplicate | {"envelope": forged}).status_code == 422
+        changed_digest = sha256(observation_text(tampered).encode()).hexdigest()
+        conflicting = signer.sign(replace(initial, artifact_digest=changed_digest), issued_at=initial.observed_at)
+        assert client.post(publish_url, headers=publisher,
+                           json={"envelope": conflicting.document, "artifact": tampered}).status_code == 409
+        assert observations.get(app, changed_digest) is None
+        extra = stored | {"observation": {"report_sha256": "f" * 64, "entry": "unexpected example data"}}
+        extra_digest = sha256(observation_text(extra).encode()).hexdigest()
+        extra_proof = signer.sign(replace(initial, evidence_id="unexpected-data", artifact_digest=extra_digest),
+                                  issued_at=initial.observed_at)
+        assert client.post(publish_url, headers=publisher,
+                           json={"envelope": extra_proof.document, "artifact": extra}).status_code == 422
+        assert observations.get(app, extra_digest) is None
+        with lifecycle.transaction() as conn:
+            assert conn.execute("""SELECT count(*) FROM sova_control.lifecycle_audit
+                                   WHERE action='migration_observation_published'""").fetchone() == (25,)
         assert read()["reason"] == "cutover_unverified"
-        publish(obligations[0], 2, run | {"run_id": "foreign-run"})
+        other_run = publish(obligations[0], 2, run | {"run_id": "foreign-run"})
         assert read()["reason"] == "evidence_missing"
         publish(obligations[0], 3, run | {"postcheck_operation_id": "other-operation"})
         assert read()["reason"] == "evidence_missing"
@@ -347,15 +388,32 @@ def test_native_readiness_verifies_one_run_and_its_completed_phases(service, now
         assert read()["reason"] == "evidence_missing"
         latest = publish(obligations[0], 5, run)
         current = (latest, *evidence[1:])
+        cutover_binding, _ = phases[MigrationPhase.CUTOVER]
+        postcheck_binding, _ = phases[MigrationPhase.POSTCHECK]
+        with pytest.raises(ContractError, match="different migration runs"):
+            programs.require_evidence(cutover_binding, (other_run, *current[1:]),
+                                      operation_id=run["cutover_operation_id"])
+        with pytest.raises(ContractError, match="differs from the signed migration run"):
+            programs.require_evidence(cutover_binding, current, operation_id="other-cutover")
+        with pytest.raises(ContractError, match="no verified cutover"):
+            programs.require_evidence(postcheck_binding, current, operation_id=run["postcheck_operation_id"])
         receipts = {}
         for phase in (MigrationPhase.CUTOVER, MigrationPhase.POSTCHECK):
             services = programs, operations, PostgresExecutionOwnership(lifecycle)
             binding, actions = phases[phase]
             with lifecycle.transaction() as conn:
                 database_now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
-            engine = runner((programs, binding, actions, current), services, database_now)
+            def observed_now():
+                # Preserve causal ordering across the two already registered
+                # operations while using a fresh time for delayed readbacks.
+                return max(database_now, datetime.now(UTC) - timedelta(seconds=1))
+
+            engine = runner((programs, binding, actions, current), services, database_now, clock=observed_now,
+                            governance_guard=lambda *_: observed_now() + timedelta(seconds=45))
             ended = engine.run(app, run[f"{phase}_operation_id"], owner_id="worker", evidence=current,
                                adapter_factory=lambda *_: type(adapter)())
+            _, stored_phase = programs.get_phase_completion(operations, app, run[f"{phase}_operation_id"])
+            assert stored_phase.run_digest == program_run_digest(run) and stored_phase.document["schema_version"] == 2
             receipts[str(phase)] = ended["completion_digest"]
             if phase == MigrationPhase.CUTOVER:
                 assert read()["reason"] == "postcheck_unverified"

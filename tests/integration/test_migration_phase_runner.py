@@ -1,6 +1,6 @@
 """Durable phase orchestration; verifier authentication remains a test double."""
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from dataclasses import replace
 
 import pytest
@@ -60,7 +60,8 @@ def runner(saved, services, now, **changes):
         authenticate_approval=lambda *_: None,
         authenticate_evidence=lambda _: None,
         governance_guard=lambda *_: now + timedelta(minutes=1),
-        clock=lambda: now,
+        # Preserve the one-second database clock margin while real SQL work elapses.
+        clock=lambda: max(now, datetime.now(UTC) - timedelta(seconds=1)),
     )
     args.update(changes)
     return MigrationPhaseRunner(*services, **args)

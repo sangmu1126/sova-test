@@ -256,6 +256,22 @@ class ControlPlane:
         return read_program_observation(self._lifecycle(tenant), self._registrations(tenant),
                                         application_id, spec, clock=self.clock)
 
+    def publish_migration_observation(self, principal, application_id, reader, body):
+        from sova.service.program_observation import publish_program_observation
+
+        tenant = self._require(principal, Role.ATTESTOR)
+        application = identifier(application_id, "application_id")
+        spec = reader.program_registration(tenant, application) if reader is not None else None
+        if spec is None:
+            raise NotFound("Register the application migration program before publishing observations")
+        if type(body) is not dict or set(body) != {"envelope", "artifact"}:
+            raise ContractError("A signed envelope and its measured artifact are required")
+        envelope = decode_envelope(body["envelope"])
+        if (envelope.evidence.scope.tenant_id, envelope.evidence.scope.application_id) != (tenant, application):
+            raise Forbidden("Signed observation scope differs from the path")
+        return publish_program_observation(self._lifecycle(tenant), self._registrations(tenant), application,
+                                           spec, envelope, body["artifact"], principal.subject)
+
     def change_history(self, principal, application_id, after=""):
         from sova.service.change_history import read
 

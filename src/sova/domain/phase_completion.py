@@ -29,12 +29,15 @@ class PhaseCompletion:
     owner_id: str
     verified_until: datetime
     observations: tuple[EffectObservation, ...]
+    run_digest: str | None = None
 
     def __post_init__(self):
         for field in ("tenant_id", "application_id", "operation_id", "owner_id"):
             identifier(getattr(self, field), field)
         digest(self.plan_digest)
         digest(self.program_digest)
+        if self.run_digest is not None:
+            digest(self.run_digest)
         if (
             not isinstance(self.phase, MigrationPhase)
             or type(self.epoch) is not int
@@ -63,8 +66,8 @@ class PhaseCompletion:
 
     @property
     def document(self):
-        return {
-            "schema_version": 1,
+        document = {
+            "schema_version": 2 if self.run_digest is not None else 1,
             "tenant_id": self.tenant_id,
             "application_id": self.application_id,
             "operation_id": self.operation_id,
@@ -85,6 +88,9 @@ class PhaseCompletion:
                 for o in self.observations
             ],
         }
+        if self.run_digest is not None:
+            document["run_digest"] = self.run_digest
+        return document
 
     @property
     def fingerprint(self):

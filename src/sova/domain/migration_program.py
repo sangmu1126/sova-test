@@ -412,6 +412,10 @@ def check_program_run(run):
     return checked
 
 
+def program_run_digest(run):
+    return hashlib.sha256(canonical_json(check_program_run(run), limit=8192).encode()).hexdigest()
+
+
 def bind_program_observation(program, contract_sha256, obligation_id, observation, *, run=None):
     """Build the artifact an independent verifier stores and signs by digest."""
     if not isinstance(program, MigrationProgram) or type(observation) is not dict or not observation:

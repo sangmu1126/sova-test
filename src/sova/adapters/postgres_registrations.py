@@ -143,12 +143,15 @@ class PostgresRegistrations:
 
     def current(self, kind, subject_id):
         with self.transaction() as conn:
-            row = conn.execute(
-                """SELECT r.revision,r.digest,r.canonical,r.registered_by,r.registered_at
-                FROM sova_control.registration_heads h JOIN sova_control.registrations r
-                USING (tenant_id,kind,subject_id,revision)
-                WHERE h.tenant_id=%s AND h.kind=%s AND h.subject_id=%s""",
-                (self.tenant_id, kind, subject_id)).fetchone()
+            return self._current(conn, kind, subject_id)
+
+    def _current(self, conn, kind, subject_id):
+        row = conn.execute(
+            """SELECT r.revision,r.digest,r.canonical,r.registered_by,r.registered_at
+            FROM sova_control.registration_heads h JOIN sova_control.registrations r
+            USING (tenant_id,kind,subject_id,revision,digest)
+            WHERE h.tenant_id=%s AND h.kind=%s AND h.subject_id=%s""",
+            (self.tenant_id, kind, subject_id)).fetchone()
         return None if row is None else self._load(row, kind, subject_id)
 
     def history(self, kind, subject_id):

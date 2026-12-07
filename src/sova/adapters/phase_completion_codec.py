@@ -13,6 +13,9 @@ from sova.domain.phase_completion import PhaseCompletion
 
 
 def decode_phase_completion(value):
+    version = value.get("schema_version") if type(value) is dict else None
+    if type(version) is not int or version not in (1, 2):
+        raise ContractError("Invalid stored phase receipt schema")
     fields(
         value,
         (
@@ -27,12 +30,11 @@ def decode_phase_completion(value):
             "owner_id",
             "verified_until",
             "observations",
-        ),
+        ) + (("run_digest",) if version == 2 else ()),
     )
     canonical_json(value, limit=262144)
     if (
-        type(value["schema_version"]) is not int
-        or value["schema_version"] != 1
+        (version == 2 and type(value["run_digest"]) is not str)
         or type(value["observations"]) is not list
         or not 1 <= len(value["observations"]) <= 128
     ):
@@ -65,6 +67,7 @@ def decode_phase_completion(value):
             value["owner_id"],
             datetime.fromisoformat(value["verified_until"]),
             tuple(observations),
+            value.get("run_digest"),
         )
     except (ValueError, TypeError, KeyError) as exc:
         raise ContractError("Invalid stored phase receipt") from exc
