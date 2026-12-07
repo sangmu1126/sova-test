@@ -79,6 +79,33 @@ def test_stopping_is_idempotent_and_the_readback_reads_ecs():
     assert adapter.readback(command(), datetime.now(UTC)).status == EffectStatus.APPLIED
 
 
+@pytest.mark.parametrize("response", [
+    {"tasks": [], "failures": [{"reason": "MISSING"}]},
+    {"tasks": []},
+    {"tasks": [task("different", "STOPPED")]},
+    {"tasks": [task("known", "STOPPED") | {"group": "service:another"}]},
+])
+def test_unresolved_listed_task_prevents_a_stopped_verdict(response):
+    ecs = Ecs({"desiredCount": 0, "runningCount": 0, "pendingCount": 0}, [task("known", "STOPPED")])
+    ecs.describe_tasks = lambda **_: response
+    adapter = compute(ecs)
+    stopped, detail = adapter.observe()
+    assert not stopped and not detail["task_inventory_complete"]
+    assert detail["tasks_not_stopped"] is None
+    assert adapter.readback(command(), datetime.now(UTC)).status == EffectStatus.UNKNOWN
+    with pytest.raises(ContractError):
+        adapter.endpoints()
+
+
+def test_ecs_rechecks_the_service_after_a_complete_empty_task_inventory():
+    ecs = Ecs({"desiredCount": 0, "runningCount": 0, "pendingCount": 0}, [])
+    snapshots = iter([{"desiredCount": 0, "runningCount": 0, "pendingCount": 0},
+                      {"desiredCount": 1, "runningCount": 0, "pendingCount": 1}])
+    ecs.describe_services = lambda **_: {"services": [{"serviceName": "orders", **next(snapshots)}]}
+    stopped, detail = compute(ecs).observe()
+    assert not stopped and detail["task_inventory_complete"] and detail["desired"] == 1
+
+
 def test_unregistered_names_are_refused():
     with pytest.raises(ContractError):
         EcsServiceCompute("ecs", ecs=Ecs({}, []), ec2=Ec2(), cluster="c", service="bad name")

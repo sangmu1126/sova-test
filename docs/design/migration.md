@@ -66,3 +66,11 @@ Snapshot 정규화는 `postgres-lossless-v2`로 구분한다. NUMERIC은 decimal
 ### 메시지·세션·암호화 첨부 결합 시험
 
 독립 PostgreSQL 두 대에서 TLS 순·역방향 논리 복제로 상담 앱의 선언된 테이블 일곱 개를 대조했다. 첨부는 별도 저장소 간 이관 절차로 옮겼다. 목적지의 실제 Versity가 저장한 값이 OpenBao Transit 암호문임을 확인하고, 출발지 첨부 저장 경로가 없는 동안 기존 로그인으로 메시지·첨부를 읽고 목적지에 새 파일을 저장했다. 복귀 전에 목적지 쓰기를 차단하고 최종 데이터와 첨부 두 개를 비교했다. 원본에서 목적지 신규 첨부와 메시지를 읽었고, 복귀 뒤 새 메시지 ID가 겹치지 않았다. 업무 요청은 FastAPI 내부 HTTP 시험 클라이언트, 복귀 순서는 시험 전용 DB 관리 코드로 실행했다. 실행 기록과 자원 정리는 `local-dev-records/sova-consultation-encrypted-20261207/b`에 있다.
+
+### 클라우드 원본 중지 증거
+
+AWS ECS에서는 서비스가 중지 목표를 보고하더라도 나열된 모든 작업의 상태를 확인한다. 작업 상세의 항목별 실패, 누락, 다른 서비스의 응답, 조회 한도 초과는 미확인이다. 작업이 모두 종료된 경우에도 서비스의 목표·실행·대기 수를 한 번 더 읽는다. 쓰기 중지·작업 종료·상위 진입점의 독립 검증은 각각 별도 근거다. [ECS DescribeTasks](https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_DescribeTasks.html) · [ECS ListTasks](https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_ListTasks.html)
+
+Cloud Run에서는 수동 확장 수가 명시적으로 0이고 성공 조건과 현재 세대의 반영을 확인해야 한다. 설정이나 실제 읽기 응답에 태그 리비전이 있으면 확장 0 뒤에도 해당 주소에서 앱이 남을 수 있어 중지로 판정하지 않는다. 변경 시 리소스 ETag가 없으면 중지 요청을 보내지 않는다. [Cloud Run 수동 확장](https://docs.cloud.google.com/run/docs/configuring/services/manual-scaling)
+
+두 공급자 합성 API 응답 시험 50개에서 조회 누락, 중지 반영 중 재가동, 태그 우회 경로, 세대 및 ETag 누락을 확인했다. 적용 기준을 강화한 이후의 실제 클라우드 실행은 별도 수락 시험이다.

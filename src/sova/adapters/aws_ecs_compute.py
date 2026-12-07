@@ -25,6 +25,17 @@ from sova.domain.contracts import ContractError, EffectObservation, EffectStatus
 
 ACTIONS = frozenset({"stop_source_compute"})
 _NAME = re.compile(r"[A-Za-z0-9_-]{1,255}")
+_MAX_TASKS = 2000
+
+
+class IncompleteTaskInventory(ContractError):
+    """A listed task did not have a matching and current ECS description."""
+
+
+def _zero_tasks(service):
+    return (service.get("schedulingStrategy", "REPLICA") == "REPLICA"
+            and all(type(service.get(key)) is int and service[key] == 0
+                    for key in ("desiredCount", "runningCount", "pendingCount")))
 
 
 class EcsServiceCompute:
@@ -43,33 +54,59 @@ class EcsServiceCompute:
     def _service(self):
         found = self.ecs.describe_services(cluster=self.cluster, services=[self.service])
         services = [s for s in found.get("services", ()) if s.get("serviceName") == self.service]
-        if len(services) != 1:
+        if len(services) != 1 or found.get("failures"):
             raise ContractError("Registered ECS service not found")
         return services[0]
 
     def _tasks(self):
         """Every task of the service ECS still knows, with its last status."""
-        arns = []
+        arns = set()
         for desired in ("RUNNING", "STOPPED"):
             pages = self.ecs.get_paginator("list_tasks").paginate(
                 cluster=self.cluster, serviceName=self.service, desiredStatus=desired)
-            arns += [arn for page in pages for arn in page.get("taskArns", ())]
+            count = 0
+            for count, page in enumerate(pages, start=1):
+                listed = page.get("taskArns") if type(page) is dict else None
+                if (count > 20 or type(listed) is not list or len(listed) > 100
+                        or any(type(arn) is not str or not arn or len(arn) > 512 for arn in listed)):
+                    raise IncompleteTaskInventory("Bounded ECS task listing required")
+                arns.update(listed)
+                if len(arns) > _MAX_TASKS:
+                    raise IncompleteTaskInventory("ECS task inventory exceeds its verification limit")
+            if count == 0:
+                raise IncompleteTaskInventory("ECS did not return a task listing")
         tasks = []
-        for i in range(0, len(arns), 100):
-            tasks += self.ecs.describe_tasks(cluster=self.cluster,
-                                             tasks=arns[i:i + 100]).get("tasks", ())
+        ordered = sorted(arns)
+        for i in range(0, len(ordered), 100):
+            batch = ordered[i:i + 100]
+            response = self.ecs.describe_tasks(cluster=self.cluster, tasks=batch)
+            described = response.get("tasks") if type(response) is dict else None
+            if (type(described) is not list or response.get("failures") or len(described) != len(batch)
+                    or any(type(task) is not dict or type(task.get("lastStatus")) is not str
+                           or not task["lastStatus"] or type(task.get("taskArn")) is not str
+                           or task.get("group", "service:" + self.service) != "service:" + self.service
+                           for task in described)
+                    or {task["taskArn"] for task in described} != set(batch)):
+                raise IncompleteTaskInventory("ECS returned missing or mismatched task descriptions")
+            tasks.extend(described)
         return tasks
 
     def observe(self):
         service = self._service()
-        alive = sorted(t["taskArn"].rsplit("/", 1)[-1] for t in self._tasks()
-                       if t.get("lastStatus") != "STOPPED")
-        stopped = (service.get("desiredCount") == 0 and service.get("runningCount") == 0
-                   and service.get("pendingCount") == 0 and not alive)
+        try:
+            alive = sorted(t["taskArn"].rsplit("/", 1)[-1] for t in self._tasks() if t["lastStatus"] != "STOPPED")
+        except IncompleteTaskInventory:
+            alive = None
+        stopped = False
+        if alive == [] and _zero_tasks(service):
+            current = self._service()
+            stopped = _zero_tasks(current) and current.get("serviceArn") == service.get("serviceArn")
+            service = current
         return stopped, {"service": self.service, "status": service.get("status"),
                          "desired": service.get("desiredCount"),
                          "running": service.get("runningCount"),
-                         "pending": service.get("pendingCount"), "tasks_not_stopped": alive[:20]}
+                         "pending": service.get("pendingCount"), "task_inventory_complete": alive is not None,
+                         "tasks_not_stopped": alive[:20] if alive is not None else None}
 
     def endpoints(self):
         """Public IPv4 addresses of the service's running tasks."""
@@ -88,13 +125,21 @@ class EcsServiceCompute:
             raise ContractError("Unsupported compute action for this adapter")
 
     def apply(self, command):
-        if self._service().get("desiredCount") != 0:
+        self.validate(command)
+        service = self._service()
+        if service.get("schedulingStrategy", "REPLICA") != "REPLICA":
+            raise ContractError("Only a registered ECS replica service can be stopped using desired count")
+        desired = service.get("desiredCount")
+        if type(desired) is not int or desired < 0:
+            raise ContractError("ECS service desired count is unconfirmed")
+        if desired != 0:
             self.ecs.update_service(cluster=self.cluster, service=self.service, desiredCount=0)
         deadline = time.monotonic() + self.stop_wait_seconds
         while not self.observe()[0] and time.monotonic() < deadline:
             time.sleep(5)
 
     def readback(self, command, now):
+        self.validate(command)
         stopped, detail = self.observe()
         return EffectObservation(
             command.scope, command.fingerprint,
