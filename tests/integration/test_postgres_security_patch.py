@@ -31,6 +31,7 @@ from sova.domain.plans import PlanApproval
 from sova.domain.sandbox import SandboxRequest
 from sova.domain.sandbox_artifacts import HarborPatchRegistration, SandboxArtifact, artifact_obligations
 from sova.domain.verifier_registry import VerifierTrustChange
+from sova.ports.plans import RecordNotFound
 from sova.security.application.patch_execution import (
     PatchPlanExecutionService,
     PatchPostflightRequired,
@@ -70,7 +71,7 @@ def setup(postgres_bundle):
     return prepare_patch(postgres_bundle)
 
 
-def prepare_patch(postgres_bundle, *, harbor=False, deployed=None, operation_prefix=None):
+def prepare_patch(postgres_bundle, *, harbor=False, deployed=None, scan_source=None, operation_prefix=None):
     lifecycle, base_plan, _, _, _ = postgres_bundle
     scope = deployed.scope if deployed is not None else base_plan.steps[0].scope
     origin = datetime.now(UTC) - timedelta(seconds=5)
@@ -79,7 +80,7 @@ def prepare_patch(postgres_bundle, *, harbor=False, deployed=None, operation_pre
     approval_id = "approval" if operation_prefix is None else operation_prefix + "-approval"
     idempotency_key = "patch-idempotency" if operation_prefix is None else operation_prefix + "-idempotency"
     inputs, assessment, request, receipt = patch_bundle(
-        scope, origin, deployed=deployed,
+        scope, origin, deployed=deployed, scan_source=scan_source,
         request_id=None if operation_prefix is None else operation_prefix + "-rehearsal",
     )
     sandbox = candidate = None
@@ -324,9 +325,15 @@ def prepare_patch(postgres_bundle, *, harbor=False, deployed=None, operation_pre
         measured = deployed.observe(command) if deployed is not None else None
         resource_revision = measured.resource_version if measured is not None else "resource-v2"
         state["runtime_snapshot"] = measured
-        reassessment, after_assessment, after_inputs = patch_rescan(
-            inputs, assessment, request.proposal, current.artifacts[0], clock(), resource_revision=resource_revision,
-        )
+        if scan_source is None:
+            reassessment, after_assessment, after_inputs = patch_rescan(
+                inputs, assessment, request.proposal, current.artifacts[0], clock(), resource_revision=resource_revision,
+            )
+        else:
+            reassessment, after_assessment, after_inputs = scan_source.reassess(
+                inputs, assessment, request.proposal, current.artifacts[0], at=clock(), resource_revision=resource_revision,
+            )
+            state["actual_scan"] = after_inputs[1]
         for value in (*after_inputs, after_assessment, reassessment):
             artifacts.register(scope, value, actor_id=signer.issuer_id)
         state["reassessment"] = reassessment
@@ -564,6 +571,61 @@ def test_live_harbor_kubernetes_manifest_survives_the_stored_patch_approval(
     }
     path.with_name("approved-kind-restoration.json").write_text(json.dumps(summary, indent=2) + "\n")
     PostgresExecutionOwnership(lifecycle).release(restore_lease)
+
+
+def test_scanner_backed_kubernetes_remediation_and_vulnerable_rollback_refusal(
+        postgres_bundle, postgres_database, request):
+    root = os.environ.get("SOVA_TEST_LOCAL_SCANNED_RUNTIME")
+    if not root:
+        pytest.skip("Explicit offline scanner and run-owned kind qualification required")
+    assert os.environ.get("SOVA_TEST_CONTROL_POOL_PINNED") == "1"
+    from qualification_kind_scanner import LiveScannedDeployment
+    from qualification_pool import ControlPool
+
+    stack = ExitStack()
+    request.addfinalizer(stack.close)
+    pool = stack.enter_context(ControlPool(*postgres_database))
+    location = Path(root)
+    repository, base_plan, _, _, _ = postgres_bundle
+    lifecycle = PostgresLifecycleRepository(pool.connect, tenant_id=repository.tenant_id, clock=repository.clock)
+    deployment = LiveScannedDeployment(
+        assets=location, state_dir=location / "kind", scanner=os.environ["SOVA_TEST_LOCAL_TRIVY"],
+        tenant=repository.tenant_id, application=base_plan.application_id,
+        clock=lambda: datetime.now(UTC) - timedelta(seconds=1),
+    )
+    state, run, _, journal, _, lease, _ = prepare_patch(
+        (lifecycle, *postgres_bundle[1:]), deployed=deployment, scan_source=deployment,
+    )
+    with pytest.raises(RecordNotFound, match="Approval not found"):
+        run("denied-approval")
+    assert deployment.kube("-n", deployment.namespace, "get", "deployment", "api",
+                           "-o", "jsonpath={.spec.template.spec.containers[0].image}").endswith(deployment.old_digest)
+    assert deployment.health() == deployment.base_body
+    execution = run()
+    assert execution.effect.status == EffectStatus.APPLIED
+    assert journal.get(execution.effect.command) == execution.effect
+    assert state["runtime_snapshot"].observed_image_digests == (deployment.new_digest,)
+    assert state["runtime_snapshot"].rollout_ready
+    assert state["reassessment"].allowed and not state["actual_scan"].findings
+    with pytest.raises(ContractError, match="preceding image must still pass"):
+        deployment.restore_previous(execution.effect.command)
+    assert deployment.observe(execution.effect.command).observed_image_digests == (deployment.new_digest,)
+    assert deployment.health() == deployment.base_body
+    PostgresExecutionOwnership(lifecycle).release(lease)
+    result = {
+        "scope": "run-owned kind and TLS PostgreSQL",
+        "before": deployment.scans["current"], "candidate": deployment.scans["candidate"],
+        "runtime_manifest": deployment.new_digest,
+        "post_rollout_scan_sha256": state["actual_scan"].report_digest,
+        "post_rollout_scan_observed_at": state["actual_scan"].observed_at.isoformat(),
+        "post_rollout_findings": len(state["actual_scan"].findings),
+        "effective_approval_required": True, "vulnerable_rollback_refused": True,
+        "actual_http_bytes_verified": True,
+        "ancillary_rehearsal_inputs": "controlled fixture",
+        "production_qualification_issued": False,
+    }
+    (Path(os.environ["SOVA_TEST_QUALIFICATION_ARTIFACTS"]) / "scanner-backed-kind-remediation.json").write_text(
+        json.dumps(result, indent=2) + "\n")
 
 
 def test_authenticated_detection_hold_blocks_existing_patch_execution(setup):

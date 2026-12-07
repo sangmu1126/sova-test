@@ -40,6 +40,7 @@ def _run(*args, data=None, timeout=90):
 
 class LiveHarborDeployment:
     adapter_id = ADAPTER_ID
+    source_files = ("Dockerfile", "status-label.txt")
 
     def __init__(self, *, assets, state_dir, harbor_assets, tenant, application, clock):
         self.assets, self.clock = assets, clock
@@ -70,14 +71,24 @@ class LiveHarborDeployment:
         self.config_digest = deployment_configuration(self.base)
         self.resource_version = self.base["metadata"]["resourceVersion"]
         self.predecessor = None
-        def source(stage):
-            inputs = {"server.go": hashlib.sha256((assets / "server.go").read_bytes()).hexdigest(),
-                      **{name: hashlib.sha256((assets / stage / name).read_bytes()).hexdigest()
-                         for name in ("Dockerfile", "status-label.txt")}}
-            return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+        self.source_digest, self.candidate_source_digest = (self.source_identity(side) for side in ("current", "candidate"))
+        self.base_body = self.health()
+        if (self.base_body, self.base["spec"]["template"]["spec"]["containers"][0]["image"]) != (
+                (assets / "current/status-label.txt").read_text(), REPOSITORY + "@sha256:" + self.old_digest):
+            raise ContractError("Current deployed workload differs from registered fixture")
+        self.patch_bytes = self.expected_body = (assets / "candidate/status-label.txt").read_bytes()
+        self.load_rehearsal(harbor_assets)
 
-        self.source_digest, self.candidate_source_digest = source("current"), source("candidate")
-        self.patch_bytes = (assets / "candidate/status-label.txt").read_bytes()
+    def source_identity(self, side):
+        inputs = {"server.go": hashlib.sha256((self.assets / "server.go").read_bytes()).hexdigest(),
+                  **{name: hashlib.sha256((self.assets / side / name).read_bytes()).hexdigest()
+                     for name in self.source_files}}
+        return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+
+    def load_rehearsal(self, harbor_assets):
+        assets = self.assets
+        self.changed_path = "status-label.txt"
+        self.before_patch_bytes = self.base_body.encode()
         self.tests_digest = hashlib.sha256((harbor_assets / "verifier-image/test.sh").read_bytes()).hexdigest()
         self.egress_digest = hashlib.sha256((harbor_assets / "helper-binding.json").read_bytes()).hexdigest()
         self.runner_digest = (harbor_assets / "agent-image-bash.iid").read_text().strip().removeprefix("sha256:")
@@ -94,10 +105,6 @@ class LiveHarborDeployment:
         self.trial_digest = hashlib.sha256(self.trial_bytes).hexdigest()
         if (trial.parent / "artifacts/workspace/status-label.txt").read_bytes() != self.patch_bytes:
             raise ContractError("Fresh Harbor output differs from the candidate packaged bytes")
-        self.base_body = self.health()
-        if (self.base_body, self.base["spec"]["template"]["spec"]["containers"][0]["image"]) != (
-                (assets / "current/status-label.txt").read_text(), REPOSITORY + "@sha256:" + self.old_digest):
-            raise ContractError("Current deployed workload differs from registered fixture")
 
     def kube(self, *arguments, data=None, timeout=65):
         return _run("kubectl", "--kubeconfig", self.kubeconfig, "--context", self.context,
@@ -229,7 +236,7 @@ class LiveHarborDeployment:
                 or deployment["spec"]["template"]["spec"]["containers"][0]["image"] != self.registration.image
                 or deployment_configuration(deployment) != self.config_digest):
             raise ContractError("The previously approved effect is no longer active")
-        if self._require_clean_images()["current"]["result"] != "pass":
+        if self.review_previous_image()["result"] != "pass":
             raise ContractError("The preceding image must still pass the dependency scan")
         restore = copy(self)
         restore.base = deployment
@@ -238,7 +245,12 @@ class LiveHarborDeployment:
         restore.old_digest, restore.new_digest = self.new_digest, self.old_digest
         restore.source_digest, restore.candidate_source_digest = self.candidate_source_digest, self.source_digest
         restore.base_body, restore.patch_bytes = self.patch_bytes.decode(), self.base_body.encode()
+        restore.before_patch_bytes = self.patch_bytes
+        restore.expected_body = restore.patch_bytes
         return restore
+
+    def review_previous_image(self):
+        return self._require_clean_images()["current"]
 
     def observe(self, command):
         deadline = time.monotonic() + 50
@@ -246,8 +258,8 @@ class LiveHarborDeployment:
             try:
                 snapshot = self.reads.collect(command)
                 if snapshot.rollout_ready:
-                    if self.health().encode() != self.patch_bytes:
-                        raise ContractError("Independently read HTTP body differs from the verified Harbor output")
+                    if self.health().encode() != self.expected_body:
+                        raise ContractError("Independently read HTTP body differs from the verified response")
                     return snapshot
             except KubernetesRuntimeChanged:
                 pass

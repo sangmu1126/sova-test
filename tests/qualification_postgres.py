@@ -187,6 +187,9 @@ def main():
                         help="Pinned images for an owned application, Collector and alert delivery trial")
     parser.add_argument("--local-harbor-runtime", type=Path,
                         help="Private assets for a run-owned kind deployment and a fresh Harbor trial")
+    parser.add_argument("--local-scanned-runtime", type=Path,
+                        help="Private assets for a run-owned kind deployment with two real scanner observations")
+    parser.add_argument("--local-trivy", type=Path, help="Pinned offline scanner executable")
     parser.add_argument("--independent-business", "--intake-independent", dest="independent_business", action="store_true",
                         help="Use three disposable PostgreSQL servers for order admission or an API-driven failback")
     parser.add_argument("--independent-dispatchers", action="store_true",
@@ -233,6 +236,12 @@ def main():
         parser.error("An explicit local Harbor runtime directory requires the security-patch suite")
     if args.local_harbor_runtime and not args.pool_source:
         parser.error("Local Harbor runtime requires the pinned control database pool")
+    if args.local_scanned_runtime or args.local_trivy:
+        if (not args.local_scanned_runtime or not args.local_scanned_runtime.is_dir() or not args.local_trivy
+                or not args.local_trivy.is_file() or not args.pool_source or args.local_harbor_runtime
+                or args.suite != "security-patch"
+                or args.case_filter != "scanner_backed_kubernetes_remediation"):
+            parser.error("Scanner-backed remediation requires an owned runtime, pinned scanner and pool, and its exact case")
     if args.independent_business and args.suite not in {"intake", "service"}:
         parser.error("Independent business servers require the intake or service suite")
     if (args.independent_dispatchers or args.intake_admin_pool) and (
@@ -287,7 +296,8 @@ def main():
         parser.error("The service-process recovery trial requires its own disposable AWS run")
     if args.suite in ('pool', 'pool-lifecycle') and args.pool_source is None:
         parser.error('The pool suites require --pool-source')
-    if args.pool_source and args.suite not in ('pool', 'pool-lifecycle', 'arrivals', 'intake') and not args.local_harbor_runtime:
+    if (args.pool_source and args.suite not in ('pool', 'pool-lifecycle', 'arrivals', 'intake')
+            and not (args.local_harbor_runtime or args.local_scanned_runtime)):
         parser.error('The pool source is only used by pool suites, arrivals and live Harbor runtime')
     if args.pool_source and not (args.pool_source / 'psycopg_pool-3.3.3.dist-info/METADATA').is_file():
         parser.error('Pinned psycopg_pool 3.3.3 installation required')
@@ -404,12 +414,14 @@ def main():
                                  root / "src/sova/domain/sandbox_artifacts.py",
                                  root / "src/sova/service/control_plane.py", root / "src/sova/service/schema.py",
                                  root / "tests/security_patch_support.py"])
-        if args.local_harbor_runtime:
+        if args.local_harbor_runtime or args.local_scanned_runtime:
             measured_sources.extend([root / "tests/qualification_kind_harbor.py",
                                      root / "tests/qualification_pool.py",
                                      root / "src/sova/adapters/sandbox/trivy_image.py",
                                      root / "src/sova/adapters/kubernetes/image_patch.py",
                                      root / "src/sova/adapters/kubernetes/image_patch_runtime.py"])
+        if args.local_scanned_runtime:
+            measured_sources.append(root / "tests/qualification_kind_scanner.py")
     if args.suite == "protection":
         tests = ["tests/integration/test_live_postgres_protection_parity.py",
                  "tests/security/integration/test_postgres_protection_parity.py",
@@ -837,6 +849,10 @@ def main():
             if args.local_harbor_runtime:
                 env.update(SOVA_TEST_LOCAL_HARBOR_RUNTIME=str(args.local_harbor_runtime.resolve()),
                            DOCKER_CONTEXT=os.environ.get("DOCKER_CONTEXT", ""))
+            if args.local_scanned_runtime:
+                env.update(SOVA_TEST_LOCAL_SCANNED_RUNTIME=str(args.local_scanned_runtime.resolve()),
+                           SOVA_TEST_LOCAL_TRIVY=str(args.local_trivy.resolve()),
+                           DOCKER_CONTEXT=os.environ.get("DOCKER_CONTEXT", ""))
             if args.suite in ("pods", "pod-http"):
                 env.update(SOVA_TEST_QUALIFICATION_RUN=run,
                            SOVA_TEST_QUALIFICATION_DOCKER_NETWORK=network,
@@ -934,6 +950,16 @@ def main():
                             "bound_independent_dependency_scan")):
                         raise RuntimeError("Harbor trial did not prove its actual Kubernetes promotion")
                     report["local_harbor_runtime_sha256"] = hashlib.sha256(raw).hexdigest()
+                if code == 0 and args.local_scanned_runtime:
+                    raw = (args.artifacts / "scanner-backed-kind-remediation.json").read_bytes()
+                    observed = json.loads(raw)
+                    if (observed["before"]["counts"]["HIGH"] < 1 or observed["post_rollout_findings"] != 0
+                            or observed["production_qualification_issued"] is not False
+                            or not all(observed.get(key) is True for key in (
+                                "effective_approval_required", "vulnerable_rollback_refused", "actual_http_bytes_verified",
+                            ))):
+                        raise RuntimeError("Missing runtime qualification and rejected rollback")
+                    report["scanner_backed_remediation_sha256"] = hashlib.sha256(raw).hexdigest()
                 if code == 0 and args.local_object_witness:
                     result = ElementTree.parse(args.artifacts / "results.xml")
                     completed = [test.get("name") for test in result.findall(".//testcase")
