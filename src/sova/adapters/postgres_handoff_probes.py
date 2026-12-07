@@ -68,40 +68,38 @@ class PostgresHandoffProbes:
                 return False, "connection_refused"
             return False, "undecided:unreachable"
 
-    def _may_write(self, which, role):
-        """The server's view of ``role``: unit tables it may change, and whether
-        it can get a session (log in and connect, or one already open)."""
+    def _writer_views(self, which, roles):
+        """Read catalog grants and session existence for all tested writer roles."""
+        tables = [table for table, _ in self.tables]
         with self.admin_connect(self._db(which)) as conn:
-            found = conn.execute(
-                "SELECT r.rolcanlogin, has_database_privilege(r.oid, current_database(), "
-                "'CONNECT'), (SELECT count(*) FROM pg_stat_activity a WHERE "
-                "a.usename = r.rolname AND a.datname = current_database()) "
-                "FROM pg_roles r WHERE r.rolname = %s", (role,)).fetchone()
-            if found is None:
-                return {"may_write": False, "role_exists": False}
-            can_login, can_connect, sessions = found
-            writable = [table for table, _ in self.tables if conn.execute(
-                "SELECT coalesce(has_table_privilege(%s, to_regclass(%s), "
-                "'INSERT,UPDATE,DELETE,TRUNCATE'), false)",
-                (role, sql.Identifier(table).as_string(conn))).fetchone()[0]]
-        session = bool(can_login and can_connect) or sessions > 0
-        return {"may_write": bool(writable) and session, "writable_tables": writable,
-                "can_log_in": can_login, "can_connect": can_connect, "open_sessions": sessions}
-
-    def _denied(self, which, role):
-        wrote, attempt = self._try_write(which, role)
-        if attempt.startswith("undecided"):  # nor can the administrator ask the server
-            return False, {"attempt": attempt}
-        view = self._may_write(which, role)
-        denied = not wrote and attempt in ("write_privilege_denied", "connection_refused") \
-            and not view["may_write"]
-        return denied, {"attempt": attempt, **view}
+            rows = conn.execute(
+                """SELECT r.rolname, r.rolcanlogin, has_database_privilege(r.oid, current_database(), 'CONNECT'),
+                    (SELECT count(*) FROM pg_stat_activity a
+                     WHERE a.usename=r.rolname AND a.datname=current_database()),
+                    ARRAY(SELECT name FROM unnest(%s::text[], %s::text[]) WITH ORDINALITY AS t(name, ref, ordinal)
+                          CROSS JOIN LATERAL (SELECT to_regclass(ref)::oid AS relation) AS resolved
+                          WHERE has_table_privilege(r.oid, relation, 'INSERT,UPDATE,DELETE,TRUNCATE')
+                             OR has_any_column_privilege(r.oid, relation, 'INSERT,UPDATE')
+                          ORDER BY ordinal)
+                FROM pg_roles r WHERE r.rolname::text=ANY(%s::text[])""",
+                (tables, [sql.Identifier(table).as_string(conn) for table in tables], list(roles)),
+            ).fetchall()
+        views = {role: {"may_write": False, "role_exists": False} for role in roles}
+        for role, can_login, can_connect, sessions, writable in rows:
+            session = bool(can_login and can_connect) or sessions > 0
+            views[role] = {"may_write": bool(writable) and session, "writable_tables": writable,
+                           "can_log_in": can_login, "can_connect": can_connect, "open_sessions": sessions}
+        return views
 
     def write_denied(self, which):
-        outcomes = {role: self._denied(which, role) for role in self.writer_roles}
-        return all(d for d, _ in outcomes.values()), {
-            "probe": "write_denied", "database": self._db(which),
-            "outcomes": {role: detail for role, (_, detail) in outcomes.items()}}
+        attempts = {role: self._try_write(which, role) for role in self.writer_roles}
+        decidable = tuple(role for role, (_, attempt) in attempts.items() if not attempt.startswith("undecided"))
+        views = self._writer_views(which, decidable) if decidable else {}
+        denied = all(not wrote and attempt in ("write_privilege_denied", "connection_refused")
+                     and not views[role]["may_write"] for role, (wrote, attempt) in attempts.items())
+        return denied, {"probe": "write_denied", "database": self._db(which), "outcomes": {
+            role: {"attempt": attempt, **views.get(role, {})} for role, (_, attempt) in attempts.items()
+        }}
 
     def cold_start_without_source(self):
         """A fresh application session completes a write on the target while the

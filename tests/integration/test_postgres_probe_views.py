@@ -56,6 +56,19 @@ def test_an_unreachable_server_decides_nothing(business):
     assert not passed and observation["outcome"] == "undecided:unreachable"
 
 
+def test_column_write_grant_keeps_the_authority_gate_closed(business):
+    source, app = business["names"]["src"], business["app"]
+    with business["connect"](source) as admin:
+        admin.execute(sql.SQL("REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA public FROM {}")
+                      .format(sql.Identifier(app)))
+        admin.execute(sql.SQL("GRANT UPDATE (amount) ON orders TO {}").format(sql.Identifier(app)))
+    passed, observation = probes(business).write_denied("source")
+    outcome = observation["outcomes"][app]
+    assert not passed
+    assert outcome["attempt"] == "write_privilege_denied"
+    assert outcome["may_write"] and outcome["writable_tables"] == ["orders"]
+
+
 def test_another_tenants_database_is_refused_by_the_server(business):
     passed, observation = probes(business).cross_tenant_denied(business["names"]["other"])
     assert passed and observation == {"probe": "cross_tenant_denied",
