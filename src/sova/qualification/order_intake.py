@@ -33,10 +33,11 @@ _FIELDS = "acceptance_id,customer,idempotency_key,amount,state,receipt,served_by
 
 
 def open_intake(config, *, tenant, run):
-    if type(config) is not dict or set(config) - {"pool_connections"} != {"dsn_file", "capacity", "window_seconds"}:
+    if (type(config) is not dict or set(config) - {"pool_connections", "status_pool_connections"}
+            != {"dsn_file", "capacity", "window_seconds"}):
         raise ContractError("Private intake database configuration required")
-    pool_size = config.get("pool_connections", 0)
-    if type(pool_size) is not int or not 0 <= pool_size <= 8:
+    pool_size, status_size = (config.get(field, 0) for field in ("pool_connections", "status_pool_connections"))
+    if any(type(size) is not int or not 0 <= size <= 8 for size in (pool_size, status_size)):
         raise ContractError("Bounded intake connection pool required")
     parameters = conninfo_to_dict(private_text(config["dsn_file"], limit=8192).strip())
     required = {"dbname", "host", "port", "user", "sslmode", "sslrootcert"}
@@ -62,7 +63,7 @@ def open_intake(config, *, tenant, run):
 
     store = PostgresOrderIntake(connect, tenant=tenant, run=run, capacity=config["capacity"],
                                 window_seconds=config["window_seconds"])
-    if pool_size:
+    if pool_size or status_size:
         try:
             from psycopg_pool import ConnectionPool
         except ImportError as error:
@@ -79,11 +80,26 @@ def open_intake(config, *, tenant, run):
             finally:
                 conn.autocommit = False
 
-        pool = ConnectionPool(kwargs=parameters, min_size=pool_size, max_size=pool_size, open=False,
-                              timeout=.75, max_waiting=8, max_lifetime=45, reconnect_timeout=5,
-                              num_workers=min(pool_size, 2), configure=configure, reset=reset)
-        pool.open()
-        store.connect, store.pool = pool.connection, pool
+        def make_pool(size):
+            pool = ConnectionPool(kwargs=parameters, min_size=size, max_size=size, open=False,
+                                  timeout=.75, max_waiting=8, max_lifetime=45, reconnect_timeout=5,
+                                  num_workers=min(size, 2), configure=configure, reset=reset)
+            try:
+                pool.open()
+            except BaseException:
+                pool.close()
+                raise
+            return pool
+
+        try:
+            if pool_size:
+                store.pool = make_pool(pool_size)
+                store.connect = store.pool.connection
+            if status_size:
+                store.status_pool = make_pool(status_size)
+        except BaseException:
+            store.close()
+            raise
     return store
 
 
@@ -142,10 +158,20 @@ class PostgresOrderIntake:
         self.connect, self.scope = connect, (identifier(tenant), identifier(run))
         self.capacity, self.window = capacity, timedelta(seconds=window_seconds)
         self.pool = None
+        self.status_pool = None
 
     def close(self):
-        if self.pool is not None:
-            self.pool.close()
+        try:
+            if self.pool is not None:
+                self.pool.close()
+        finally:
+            if self.status_pool is not None:
+                self.status_pool.close()
+
+    def wait_ready(self):
+        for pool in (self.pool, self.status_pool):
+            if pool is not None:
+                pool.wait(5)
 
     @staticmethod
     def _clock(conn):
@@ -195,12 +221,13 @@ class PostgresOrderIntake:
     def status(self, acceptance_id, customer):
         if not isinstance(acceptance_id, UUID):
             raise ContractError("Valid acceptance ID required")
-        with self.connect() as conn:
-            now = self._clock(conn)
-            row = conn.execute("SELECT " + _FIELDS + " FROM sova_order_intake.orders "
+        connect = self.status_pool.connection if self.status_pool is not None else self.connect
+        with connect() as conn:
+            conn.execute("SET TRANSACTION READ ONLY; SET LOCAL statement_timeout='2000ms'; SET LOCAL TIME ZONE 'UTC'")
+            row = conn.execute("SELECT " + _FIELDS + ",clock_timestamp() FROM sova_order_intake.orders "
                 "WHERE tenant_id=%s AND run_id=%s AND acceptance_id=%s AND customer=%s",
                 (*self.scope, acceptance_id, identifier(customer))).fetchone()
-            return self._snapshot(row, now) if row else None
+            return self._snapshot(row[:-1], utc(row[-1])) if row else None
 
     def claim(self, *, lease_seconds=20):
         if type(lease_seconds) is not int or not 1 <= lease_seconds <= 60:

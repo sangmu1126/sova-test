@@ -107,8 +107,8 @@ def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, tra
 
     @asynccontextmanager
     async def lifespan(app):
-        if intake is not None and intake.pool is not None:
-            await run_in_threadpool(intake.pool.wait, 5)
+        if intake is not None:
+            await run_in_threadpool(intake.wait_ready)
         # Wait slots and active connections are separate bounds. Reopening a
         # route must not dispatch all waiting requests into the DB at once.
         connections = min(capacity, UPSTREAM_CONNECTIONS)

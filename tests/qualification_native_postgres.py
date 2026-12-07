@@ -199,6 +199,8 @@ def main(argv=None):
     )
     parser.add_argument("--artifacts", type=Path, required=True)
     parser.add_argument("--profile", choices=("moderate", "high"), default="high")
+    parser.add_argument("--split-status-pool", action="store_true",
+                        help="Reserve four admission and four status connections instead of sharing eight")
     args = parser.parse_args(argv)
     pg, security_source, pool_source = checked_inputs(args)
     output = args.artifacts.resolve()
@@ -215,6 +217,7 @@ def main(argv=None):
         "runtime": "three independent PostgreSQL processes sharing one host",
         "architecture": platform.machine(),
         "host_os": platform.system(),
+        "split_status_pool": args.split_status_pool,
         "cloud_resources_created": False,
         "qualification_issued": False,
         "started_at": datetime.now(UTC).isoformat(),
@@ -228,6 +231,7 @@ def main(argv=None):
     }
     sources = (
         "tests/qualification_native_postgres.py",
+        "tests/qualification_source_integrity.py",
         "tests/integration/test_order_intake.py",
         "tests/qualification_intake_client.py",
         "tests/handoff_drive.py",
@@ -285,6 +289,7 @@ def main(argv=None):
                 "SOVA_TEST_INTAKE_CONTROL_POOL": "1",
                 "SOVA_TEST_CONTROL_POOL_PINNED": "1",
                 "SOVA_TEST_INTAKE_STORE_POOL": "1",
+                "SOVA_TEST_SPLIT_STATUS_POOL": "1" if args.split_status_pool else "0",
                 "SOVA_TEST_INDEPENDENT_INTAKE_CLIENT": "1",
                 "SOVA_TEST_INTAKE_LOAD_PROFILE": args.profile,
             }
@@ -302,7 +307,7 @@ def main(argv=None):
                         "no:cacheprovider",
                         "tests/integration/test_order_intake.py",
                         "-k",
-                        "logical-independent-servers",
+                        "logical-independent-servers or status_pool_saturation",
                         "--junitxml=" + str(output / "results.xml"),
                     ]
                     report["pytest_exit_code"] = run_test(test, local, log)
@@ -330,6 +335,12 @@ def main(argv=None):
                 and proof["example_contract"]["all_client_completions_within_budget"]
             )
     finally:
+        from qualification_source_integrity import changed_sources
+
+        changes = changed_sources(repo, report["sources_sha256"])
+        report["source_changes_detected"] = changes
+        if changes:
+            report["met_example_budgets"] = False
         (output / "run.json").write_text(json.dumps(report, indent=2) + "\n")
     return 0 if report.get("met_example_budgets") else 1
 

@@ -52,7 +52,8 @@ def intake_roles(postgres_database, tmp_path):
     with psycopg.connect(dsn, autocommit=True) as admin:
         install_order_intake(admin)
 
-    def create(tenant, run, *, dispatch=False, capacity=50, window=120, pool_connections=0):
+    def create(tenant, run, *, dispatch=False, capacity=50, window=120, pool_connections=0,
+               status_pool_connections=0):
         role = "intake_" + uuid4().hex
         password = uuid4().hex
         with psycopg.connect(dsn, autocommit=True) as admin:
@@ -66,7 +67,7 @@ def intake_roles(postgres_database, tmp_path):
         parameters.pop("connect_timeout")
         path.write_text(make_conninfo(**parameters))
         store = open_intake({"dsn_file": str(path), "capacity": capacity, "window_seconds": window,
-                             "pool_connections": pool_connections},
+                             "pool_connections": pool_connections, "status_pool_connections": status_pool_connections},
                             tenant=tenant, run=run)
         stores.append(store)
         return store, role
@@ -103,6 +104,28 @@ def test_pooled_intake_checks_revocation_on_the_existing_session(intake_roles, p
         store.accept(OrderIntent("test", "customer-a", "after-revocation", "17.00"))
     with store.connect() as conn:
         assert conn.execute("SELECT pg_backend_pid()").fetchone()[0] == original
+
+
+def test_status_pool_saturation_does_not_consume_an_admission_connection(intake_roles, postgres_database):
+    pytest.importorskip("psycopg_pool")
+    from psycopg_pool import PoolTimeout
+
+    store, role = intake_roles("intake-separated", uuid4().hex, pool_connections=1, status_pool_connections=1)
+    store.wait_ready()
+    first = store.accept(OrderIntent("before", "customer-a", "before", "17.11"))
+    accepted = UUID(hex=first["acceptance_id"])
+    with store.status_pool.connection() as busy:
+        status_backend = busy.execute("SELECT pg_backend_pid()").fetchone()[0]
+        with pytest.raises(PoolTimeout):
+            store.status(accepted, "customer-a")
+        second = store.accept(OrderIntent("during", "customer-a", "during", "17.12"))
+        assert second["state"] == "accepted"
+        with store.connect() as writer:
+            assert writer.execute("SELECT pg_backend_pid()").fetchone()[0] != status_backend
+    assert store.status(accepted, "customer-a") == first
+    with psycopg.connect(postgres_database[0]) as admin:
+        admin.execute("DELETE FROM sova_order_intake.run_roles WHERE role_name=%s", (role,))
+    assert store.status(accepted, "customer-a") is None
 
 
 def test_role_bound_durable_intake_is_idempotent_and_capacity_limited(intake_roles, postgres_database):
@@ -281,8 +304,11 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
     count, interval = INTAKE_LOAD_PROFILES[profile]
     capacity, completion_window = count + 40, 240
     use_intake_pool = independent and os.environ.get("SOVA_TEST_INTAKE_STORE_POOL") == "1"
+    split_status = use_intake_pool and os.environ.get("SOVA_TEST_SPLIT_STATUS_POOL") == "1"
+    writer_connections = 4 if split_status else 8
     intake, _ = intake_roles(tenant, run, capacity=capacity, window=completion_window,
-                            pool_connections=8 if use_intake_pool else 0)
+                            pool_connections=writer_connections if use_intake_pool else 0,
+                            status_pool_connections=4 if split_status else 0)
     dispatch, dispatch_role = intake_roles(tenant, run, dispatch=True, capacity=capacity, window=completion_window)
     separate_dispatchers = independent and os.environ.get("SOVA_TEST_INDEPENDENT_DISPATCHERS") == "1"
     use_admin_pool = independent and os.environ.get("SOVA_TEST_INTAKE_ADMIN_POOL") == "1"
@@ -434,6 +460,8 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
                "offered_schedule_met": len(timings) == count and max_launch_delay <= interval * 1000,
                "intake_db_connections_opened": intake_stats.get("connections_num"),
                "intake_db_pool_requests": intake_stats.get("requests_num"),
+               "separate_status_pool": split_status,
+               "status_db_pool_requests": intake.status_pool.get_stats().get("requests_num") if split_status else None,
                "pooled_dispatch_processes": pooled_workers,
                "confirmed": len(settled), "independent_database_rows": len(rows),
                "matching_receipt_ids": settled == {key: order_id for key, (order_id, _) in rows.items()},
