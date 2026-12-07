@@ -28,6 +28,9 @@ from sova.domain.evidence import (
 )
 
 
+CLIENT_COMPLETION_VERIFIER = "resource-client-completion-budget-v1"
+
+
 class MigrationArea(StrEnum):
     MIGRATION = "migration"
     GOVERNANCE = "governance"
@@ -411,8 +414,9 @@ def bind_program_observation(program, contract_sha256, obligation_id, observatio
     }
 
 
-def matches_program_observation(document, program_sha256, contract_sha256, obligation_id):
-    return (
+def matches_program_observation(document, program_sha256, contract_sha256, obligation_id,
+                                *, require_client_receipts=False, availability=None):
+    bound = (
         type(document) is dict
         and set(document) == {"artifact_type", "program_sha256", "contract_sha256", "obligation_id", "observation"}
         and document["artifact_type"] == "migration_program_observation_v1"
@@ -422,6 +426,37 @@ def matches_program_observation(document, program_sha256, contract_sha256, oblig
         and type(document["observation"]) is dict
         and bool(document["observation"])
     )
+    return bound and (not require_client_receipts or _within_client_completion_budget(document["observation"], availability))
+
+
+def _within_client_completion_budget(observation, availability):
+    """A trusted verifier signs a bounded summary of independent client and database readbacks."""
+    if type(availability) is not dict or set(observation) != {
+        "method", "latency_budget_ref", "report_sha256", "scheduled", "first_attempt_accepted",
+        "client_confirmed", "database_reconciled", "maximum_completion_ms", "write_admission_pause_ms",
+    }:
+        return False
+    if (observation["method"] != "reconciled_client_receipts_v1"
+            or not availability.get("latency_budget_ref")
+            or observation["latency_budget_ref"] != availability["latency_budget_ref"]):
+        return False
+    try:
+        digest(observation["report_sha256"])
+    except ContractError:
+        return False
+    total = observation["scheduled"]
+    counts = (observation[key] for key in ("first_attempt_accepted", "client_confirmed", "database_reconciled"))
+    if type(total) is not int or not 1 <= total <= 1_000_000:
+        return False
+    if not all(type(count) is int and count == total for count in counts):
+        return False
+    for measurement, budget in (("maximum_completion_ms", "max_client_completion_wait_ms"),
+                                ("write_admission_pause_ms", "max_write_admission_pause_ms")):
+        value = observation[measurement]
+        limit = availability.get(budget)
+        if type(value) is not int or type(limit) is not int or not 0 <= value <= limit:
+            return False
+    return True
 
 
 def six_area_catalog():

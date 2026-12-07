@@ -10,9 +10,11 @@ from sova.adapters.ed25519_evidence import Ed25519EvidenceVerifier
 from sova.adapters.postgres_migration_programs import PostgresMigrationProgramRepository
 from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
 from sova.domain.contracts import ContractError, digest, identifier, utc
-from sova.domain.evidence import Gate
+from sova.domain.evidence import Gate, VerificationResult
 from sova.domain.json_documents import json_document
-from sova.domain.migration_program import AREA_TITLES, MigrationArea, matches_program_observation, six_area_catalog
+from sova.domain.migration_program import (
+    AREA_TITLES, CLIENT_COMPLETION_VERIFIER, MigrationArea, matches_program_observation, six_area_catalog,
+)
 from sova.ports.plans import RecordNotFound
 from sova_security.adapters.signed_evidence_codec import decode_envelope
 
@@ -64,16 +66,19 @@ def _channel_ref(obligation_id, scope, issuer):
     return {"id": obligation_id, "issuer": issuer, "channel": channel}
 
 
-def _bound_artifact(record, obligation_id, artifact, spec):
+def _bound_artifact(record, obligation_id, artifact, spec, availability):
     if obligation_id != record.obligation_id or type(artifact) is not str:
         return False
     if sha256(artifact.encode()).hexdigest() != record.artifact_digest:
         return False
+    require_receipts = (record.verifier_version == CLIENT_COMPLETION_VERIFIER
+                        and record.result == VerificationResult.PASS)
     return matches_program_observation(json_document(artifact, 65536), spec["program_sha256"],
-                                       spec["contract_sha256"], obligation_id)
+                                       spec["contract_sha256"], obligation_id,
+                                       require_client_receipts=require_receipts, availability=availability)
 
 
-def _envelopes(lifecycle, application, channels, spec):
+def _envelopes(lifecycle, application, channels, spec, availability):
     if not channels:
         return ()
     refs = [_channel_ref(key, scope, issuer) for key, (scope, issuer) in channels.items()]
@@ -103,7 +108,7 @@ def _envelopes(lifecycle, application, channels, spec):
                     and (record.obligation_id, record.evidence_id, envelope.key_id, envelope.fingerprint,
                          record.observed_at.isoformat())
                     == (obligation_id, evidence_id, key_id, fingerprint, at)
-                    and _bound_artifact(record, artifact_for, artifact, spec)):
+                    and _bound_artifact(record, artifact_for, artifact, spec, availability)):
                 result.append(envelope)
         except (ContractError, KeyError, TypeError, ValueError):
             continue
@@ -119,8 +124,10 @@ def read_program_observation(lifecycle, registrations, application, spec, *, clo
         program = PostgresMigrationProgramRepository(lifecycle).get_program(application, spec["program_sha256"])
         if not program.issued_at <= utc(clock()) < program.valid_until:
             return unavailable()
-        candidates = tuple(envelope for envelope in _envelopes(lifecycle, application, _channels(program, issuers), spec)
-                           if envelope.evidence.observed_at >= program.issued_at)
+        availability = before.document["spec"]["availability"]
+        candidates = tuple(envelope for envelope in _envelopes(
+            lifecycle, application, _channels(program, issuers), spec, availability
+        ) if envelope.evidence.observed_at >= program.issued_at)
         registry = PostgresVerifierRegistry(lifecycle.connect, tenant_id=lifecycle.tenant_id, application_id=application)
         # One read per key per snapshot. Verify each signed result with the
         # scope and method restrictions in that most recent trust revision.

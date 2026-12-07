@@ -18,7 +18,7 @@ from sova.application.migration_phases import (
 from sova.domain.contracts import ContractError, digest, identifier
 from sova.domain.evidence import EvidenceRecord, VerificationResult, evaluate_gate
 from sova.domain.json_documents import json_document
-from sova.domain.migration_program import matches_program_observation
+from sova.domain.migration_program import CLIENT_COMPLETION_VERIFIER, matches_program_observation
 from sova.ports.plans import RecordNotFound, RepositoryConflict
 
 
@@ -92,7 +92,7 @@ class PostgresMigrationProgramRepository:
         if (type(evidence) is not tuple or len(evidence) > 4096
                 or any(not isinstance(record, EvidenceRecord) for record in evidence)):
             raise ContractError("Immutable migration evidence snapshot required")
-        due = {item.obligation_id for item in binding.required_obligations(binding.plan)}
+        due = {item.obligation_id: item for item in binding.required_obligations(binding.plan)}
         if any(record.obligation_id in due and record.observed_at < binding.program.issued_at for record in evidence):
             raise ContractError("Migration evidence predates the current program")
         refs = [{"obligation_id": record.obligation_id, "artifact_digest": record.artifact_digest}
@@ -100,8 +100,15 @@ class PostgresMigrationProgramRepository:
         if not refs:
             # The execution gate still requires every due proof.
             return
+        receipts_due = {
+            record.obligation_id for record in evidence if record.obligation_id in due
+            and due[record.obligation_id].verifier_version == CLIENT_COMPLETION_VERIFIER
+            and record.result == VerificationResult.PASS
+        }
         app = binding.plan.application_id
-        rows = conn.execute("""SELECT x.obligation_id, x.artifact_digest, h.digest, o.document
+        rows = conn.execute("""SELECT x.obligation_id, x.artifact_digest, h.digest, o.document,
+                CASE WHEN x.obligation_id = ANY(%s::text[]) THEN
+                    r.canonical::jsonb #> '{spec,availability}' END
                 FROM jsonb_to_recordset(%s::jsonb) AS x(obligation_id text, artifact_digest text)
                 JOIN sova_control.registration_heads h ON h.tenant_id=%s AND h.subject_id=%s
                     AND h.kind='service_contract'
@@ -109,12 +116,15 @@ class PostgresMigrationProgramRepository:
                     AND r.kind=h.kind AND r.revision=h.revision AND r.digest=h.digest
                 JOIN sova_control.evidence_observations o ON o.tenant_id=h.tenant_id
                     AND o.application_id=h.subject_id AND o.artifact_digest=x.artifact_digest
-                    AND o.obligation_id=x.obligation_id""", (Jsonb(refs), self.tenant_id, app)).fetchall()
+                    AND o.obligation_id=x.obligation_id""", (sorted(receipts_due), Jsonb(refs), self.tenant_id, app)).fetchall()
         program_sha256 = binding.program.fingerprint
         if len(rows) != len(refs) or any(
             sha256(artifact.encode()).hexdigest() != artifact_digest
-            or not matches_program_observation(json_document(artifact, 65536), program_sha256, contract, obligation)
-            for obligation, artifact_digest, contract, artifact in rows
+            or not matches_program_observation(
+                json_document(artifact, 65536), program_sha256, contract, obligation,
+                require_client_receipts=obligation in receipts_due, availability=availability,
+            )
+            for obligation, artifact_digest, contract, artifact, availability in rows
         ):
             raise ContractError("Migration evidence is not bound to the current program and service contract")
 

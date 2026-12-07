@@ -23,8 +23,10 @@ from sova.adapters.postgres_signed_evidence import PostgresSignedEvidence
 from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
 from sova.adapters.registration import registry_codec
 from sova.domain.contracts import ResourceScope
-from sova.domain.evidence import EvidenceRecord, RevisionSet, VerificationResult
-from sova.domain.migration_program import bind_program_observation, six_area_program
+from sova.domain.evidence import EvidenceRecord, Gate, RevisionSet, VerificationObligation, VerificationResult
+from sova.domain.migration_program import (
+    CLIENT_COMPLETION_VERIFIER, MigrationArea, ProgramRequirement, bind_program_observation, six_area_program,
+)
 from sova.domain.signed_evidence import VerifierTrust
 from sova.domain.verifier_registry import VerifierTrustChange
 from sova.service.api import create_app
@@ -160,3 +162,82 @@ def test_native_readiness_authenticates_only_the_newest_observation(service, pos
         assert set(read().values()) == {"unknown"}
         spec["contract_sha256"] = "0" * 64
         assert client.get(url, headers=headers).json()["report"] is None
+
+
+
+def test_native_readiness_checks_client_receipts_against_the_registered_budget(service):
+    plane, tenant, app = service["plane"], service["tenant"], service["app"]
+    contract = service["world"]["contract"]
+    source = ResourceScope(tenant, app, "cloud-a", "orders")
+    target = replace(source, environment_id="onprem")
+    revision = RevisionSet(*("a" * 64,) * 4)
+    at = (plane.clock() - timedelta(seconds=2)).replace(microsecond=0)
+    expiry = at + timedelta(minutes=2)
+    base = six_area_program(source, target, revision, issued_at=at, valid_until=expiry)
+    item = VerificationObligation("migration:client-receipts", target, Gate.POSTFLIGHT, CLIENT_COMPLETION_VERIFIER)
+    program = replace(base, requirements=base.requirements + (
+        ProgramRequirement(MigrationArea.MIGRATION, item, "Independently reconciled client receipts"),
+    ))
+    lifecycle = PostgresLifecycleRepository(service["connect"], tenant_id=tenant)
+    pg_programs = PostgresMigrationProgramRepository(lifecycle)
+    pg_programs.save_program(program, actor_id="test-publisher")
+    saved = plane.register(service["people"][Role.REGISTRAR], registry_codec.kind_of(contract),
+                          registry_codec.subject_of(contract), registry_codec.encode(contract), expected_revision=0)
+    signer = Ed25519EvidenceSigner(Ed25519PrivateKey.generate(), issuer_id="client-observer", key_id="test-key")
+    trust = VerifierTrust(signer.issuer_id, signer.key_id, signer.public_key_hex, (target,),
+                         (item.verifier_version,), at - timedelta(seconds=1), expiry)
+    PostgresVerifierRegistry(service["connect"], tenant_id=tenant, application_id=app).publish(
+        VerifierTrustChange(tenant, app, 1, trust, "requester", "approver", "client measurement",
+                            at, expiry),
+    )
+    spec = {"program_sha256": program.fingerprint, "contract_sha256": saved.digest,
+            "issuers": {item.verifier_version: signer.issuer_id}}
+    reader = OperationalReadModels([{"tenant_id": tenant, "application_id": app, "health": None,
+                                     "cost": None, "migration_program": spec}])
+    issuer = Issuer()
+    auth = BearerAuthenticator(issuer=ISSUER, audience=AUDIENCE, fetch_jwks=issuer.jwks)
+    url = f"/v1/tenants/{tenant}/applications/{app}/migration-readiness"
+    observations = PostgresEvidenceObservations(service["connect"], tenant_id=tenant)
+    signed = PostgresSignedEvidence(service["connect"], tenant_id=tenant)
+    bounds = contract.document["spec"]["availability"]
+    projection = {
+        "method": "reconciled_client_receipts_v1", "latency_budget_ref": bounds["latency_budget_ref"],
+        "report_sha256": "e" * 64, "scheduled": 120, "first_attempt_accepted": 120, "client_confirmed": 120,
+        "database_reconciled": 120, "maximum_completion_ms": bounds["max_client_completion_wait_ms"],
+        "write_admission_pause_ms": bounds["max_write_admission_pause_ms"],
+    }
+    with TestClient(create_app(plane, auth, operational_reads=reader)) as client:
+        statuses = (
+            ({"observation": "route only"}, "unknown"),
+            (projection | {"client_confirmed": 119}, "unknown"),
+            (projection | {"maximum_completion_ms": bounds["max_client_completion_wait_ms"] + 1}, "unknown"),
+            (projection, "pass"),
+            (projection | {"latency_budget_ref": "different"}, "unknown"),
+        )
+        for index, (observed, expected) in enumerate(statuses):
+            stamp = at + timedelta(microseconds=index)
+            artifact = observations.record(app, item.obligation_id,
+                bind_program_observation(program, saved.digest, item.obligation_id, observed))
+            evidence = EvidenceRecord(f"client-case-{index}", item.obligation_id, target,
+                revision, item.verifier_version, stamp, expiry, VerificationResult.PASS, "client-receipts", artifact)
+            signed.save_envelope(signer.sign(evidence, issued_at=stamp))
+            response = client.get(url, headers=issuer.token(tenant, "auditor"))
+            report = response.json()["report"]
+            row = next(row for group in report["areas"] for row in group["requirements"] if row["id"] == item.obligation_id)
+            assert response.status_code == 200 and row["result"] == expected
+            assert not report["execution_authorized"]
+
+    # The same signed summary shape is required independently by phase storage.
+    from sova.application.migration_phases import MigrationPhase, PhaseAction, compile_migration_phase
+    from sova.domain.plans import PlanStep
+    from sova.domain.contracts import ContractError
+
+    step = PlanStep("readback", target, "client-check", "observe", "{}", "registered")
+    actions = (PhaseAction(step.adapter_id, step.action, MigrationPhase.POSTCHECK),)
+    phase = compile_migration_phase(program, MigrationPhase.POSTCHECK, plan_id="postcheck", created_by="planner",
+                                   steps=(step,), action_registry=actions, valid_until=expiry)
+    with pytest.raises(ContractError, match="current program and service contract"):
+        pg_programs.require_evidence(phase, (evidence,))
+    valid_artifact = observations.record(app, item.obligation_id,
+        bind_program_observation(program, saved.digest, item.obligation_id, projection))
+    pg_programs.require_evidence(phase, (replace(evidence, artifact_digest=valid_artifact),))
