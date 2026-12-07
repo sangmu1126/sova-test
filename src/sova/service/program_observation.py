@@ -1,0 +1,143 @@
+"""Read the six themes from the scoped program and currently trusted signatures."""
+
+from datetime import timedelta
+
+from psycopg import Error as PostgresError
+from psycopg.types.json import Jsonb
+
+from sova.adapters.ed25519_evidence import Ed25519EvidenceVerifier
+from sova.adapters.postgres_migration_programs import PostgresMigrationProgramRepository
+from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
+from sova.domain.contracts import ContractError, digest, identifier, utc
+from sova.domain.evidence import Gate
+from sova.domain.migration_program import AREA_TITLES, MigrationArea, six_area_catalog
+from sova.ports.plans import RecordNotFound
+from sova_security.adapters.signed_evidence_codec import decode_envelope
+
+
+def check_program_observation_registration(spec):
+    if type(spec) is not dict or set(spec) != {"program_sha256", "contract_sha256", "issuers"}:
+        raise ContractError("Exact operator-pinned program observation required")
+    digest(spec["program_sha256"])
+    digest(spec["contract_sha256"])
+    issuers = spec["issuers"]
+    if type(issuers) is not dict or not 1 <= len(issuers) <= 64:
+        raise ContractError("Bounded program verifier channels required")
+    return {identifier(verifier): identifier(issuer) for verifier, issuer in issuers.items()}
+
+
+def unavailable():
+    return {"status": "unavailable", "catalog": six_area_catalog(), "report": None}
+
+
+def _channels(program, issuers):
+    return {
+        ob.obligation_id: (ob.scope, issuers[ob.verifier_version])
+        for item in program.requirements
+        if (ob := item.obligation).verifier_version in issuers
+    }
+
+
+def _envelopes(lifecycle, application, channels):
+    if not channels:
+        return ()
+    refs = [
+        {"id": key, "env": scope.environment_id, "resource": scope.resource_id, "issuer": issuer}
+        for key, (scope, issuer) in channels.items()
+    ]
+    with lifecycle.transaction() as conn:
+        conn.execute("SET LOCAL statement_timeout='2500ms'")
+        rows = conn.execute(
+            """SELECT c.id, e.evidence_id, e.key_id, e.digest, e.document, e.observed
+            FROM jsonb_to_recordset(%s::jsonb) AS c(id text, env text, resource text, issuer text)
+            CROSS JOIN LATERAL (
+                SELECT evidence_id,key_id,digest,document,
+                       (document #>> '{evidence,observed_at}')::timestamptz AS observed
+                FROM sova_control.signed_security_evidence
+                WHERE tenant_id=%s AND application_id=%s AND issuer_id=c.issuer
+                  AND document #>> '{evidence,scope,environment_id}'=c.env
+                  AND document #>> '{evidence,scope,resource_id}'=c.resource
+                  AND document #>> '{evidence,obligation_id}'=c.id
+                ORDER BY observed DESC LIMIT 2
+            ) e ORDER BY c.id, e.observed DESC""",
+            (Jsonb(refs), lifecycle.tenant_id, application),
+        ).fetchall()
+    # Skip an ambiguous current observation instead of falling back to an old PASS.
+    latest, ambiguous = {}, set()
+    for obligation_id, evidence_id, key_id, fingerprint, document, observed_at in rows:
+        if obligation_id not in latest:
+            latest[obligation_id] = (observed_at, evidence_id, key_id, fingerprint, document)
+        elif observed_at == latest[obligation_id][0]:
+            ambiguous.add(obligation_id)
+    result = []
+    for obligation_id, row in latest.items():
+        if obligation_id in ambiguous:
+            continue
+        at, evidence_id, key_id, fingerprint, document = row
+        try:
+            envelope = decode_envelope(document)
+            record = envelope.evidence
+            if ((record.scope, envelope.issuer_id) == channels[obligation_id]
+                    and (record.obligation_id, record.evidence_id, envelope.key_id, envelope.fingerprint, record.observed_at)
+                    == (obligation_id, evidence_id, key_id, fingerprint, at)):
+                result.append(envelope)
+        except (ContractError, KeyError, TypeError, ValueError):
+            continue
+    return result
+
+
+def read_program_observation(lifecycle, registrations, application, spec, *, clock):
+    try:
+        issuers = check_program_observation_registration(spec)
+        before = registrations.current("service_contract", application)
+        if before is None or before.digest != spec["contract_sha256"]:
+            return unavailable()
+        program = PostgresMigrationProgramRepository(lifecycle).get_program(application, spec["program_sha256"])
+        if not program.issued_at <= utc(clock()) < program.valid_until:
+            return unavailable()
+        candidates = _envelopes(lifecycle, application, _channels(program, issuers))
+        registry = PostgresVerifierRegistry(lifecycle.connect, tenant_id=lifecycle.tenant_id, application_id=application)
+        # One read per key per snapshot. Verify each signed result with the
+        # scope and method restrictions in that most recent trust revision.
+        trusts = {}
+        now = utc(clock())
+        for key in {(envelope.issuer_id, envelope.key_id) for envelope in candidates}:
+            try:
+                trusts[key] = registry.latest(*key)
+            except (ContractError, RecordNotFound):
+                continue
+        after = registrations.current("service_contract", application)
+        if after is None or (before.digest, before.revision) != (after.digest, after.revision):
+            return unavailable()
+        if any(registry.latest(*key) != trust for key, trust in trusts.items()):
+            return unavailable()
+        finish = utc(clock())
+        if not now <= finish < program.valid_until:
+            return unavailable()
+        verified = []
+        verifier = Ed25519EvidenceVerifier(lambda issuer, key: trusts[(issuer, key)].trust)
+        for envelope in candidates:
+            if (envelope.issuer_id, envelope.key_id) in trusts:
+                try:
+                    verified.append(verifier.verify(envelope, expected_record=envelope.evidence, now=finish))
+                except ContractError:
+                    continue
+        # Cap the UI's lifetime at the first accepted evidence or trust expiry.
+        report = program.assess(tuple(verified), Gate.POSTFLIGHT, now=finish)
+        listed = {row["evidence_id"] for area in report["areas"] for row in area["requirements"]}
+        expiry = min(program.valid_until, now + timedelta(seconds=10),
+                     *(record.valid_until for record in verified if record.evidence_id in listed and finish < record.valid_until),
+                     *(change.trust.valid_until for change in trusts.values() if finish < change.trust.valid_until))
+        if finish >= expiry:
+            return unavailable()
+        catalog = [{
+            "id": str(area), "title": AREA_TITLES[area], "requirements": [
+                {"id": item.obligation.obligation_id, "objective": item.objective,
+                 "due_gate": int(item.obligation.due_gate), "verifier": item.obligation.verifier_version}
+                for item in program.requirements if item.area == area
+            ],
+        } for area in MigrationArea]
+        return {"status": "connected", "catalog": catalog, "report": report, "observed_at": finish.isoformat(),
+                "expires_at": expiry.isoformat(), "evidence_boundary": "registered_program_signed_observations"}
+    except (ContractError, RecordNotFound, PostgresError):
+        return unavailable()

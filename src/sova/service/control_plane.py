@@ -245,6 +245,17 @@ class ControlPlane:
                 "application_id": application_id, "health": None, "cost": None}], clock=self.clock)
         return reader.read(tenant, application_id)
 
+    def migration_readiness(self, principal, application_id, reader):
+        from sova.service.program_observation import read_program_observation, unavailable
+
+        tenant = self._require(principal, Role.AUDITOR)
+        identifier(application_id, "application_id")
+        spec = reader.program_registration(tenant, application_id) if reader is not None else None
+        if spec is None:
+            return unavailable()
+        return read_program_observation(self._lifecycle(tenant), self._registrations(tenant),
+                                        application_id, spec, clock=self.clock)
+
     def change_history(self, principal, application_id, after=""):
         from sova.service.change_history import read
 

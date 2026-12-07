@@ -25,6 +25,7 @@ from sova.service.destination_capabilities import (
 from sova.service.direct_cloud_reads import read_cross_cloud
 from sova.service.cost_comparison import check_cost_comparison_registration, read_cost_comparison
 from sova.service.onprem_cost import read_onprem_cost
+from sova.service.program_observation import check_program_observation_registration
 
 
 class OperationalReadModels:
@@ -41,7 +42,7 @@ class OperationalReadModels:
         for row in entries:
             required = {"tenant_id", "application_id", "health", "cost"}
             if type(row) is not dict or set(row) - {"cross_cloud", "destination_capabilities", "onprem_tco",
-                                                    "cost_comparison", "workload_health"} != required:
+                                                    "cost_comparison", "workload_health", "migration_program"} != required:
                 raise ContractError("Exact read-model registration fields required")
             key = tuple(identifier(row[k], k) for k in ("tenant_id", "application_id"))
             if key in self.entries:
@@ -105,6 +106,8 @@ class OperationalReadModels:
                 check_cost_comparison_registration(row["cost_comparison"])
             if row.get("workload_health") is not None:
                 self.telemetry[key] = self._health_bindings(key, row["workload_health"])
+            if row.get("migration_program") is not None:
+                check_program_observation_registration(row["migration_program"])
             self.entries[key] = row
 
     @staticmethod
@@ -166,6 +169,9 @@ class OperationalReadModels:
     def _load(path):
         raw = private_text(path, limit=1048576)
         return json_document(raw, 1048576), hashlib.sha256(raw.encode()).hexdigest()
+
+    def program_registration(self, tenant, application):
+        return self.entries.get((identifier(tenant), identifier(application)), {}).get("migration_program")
 
     def read(self, tenant, application):
         key = (identifier(tenant), identifier(application))

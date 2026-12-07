@@ -171,6 +171,7 @@ def main():
                         help="MQ-02, service, runtime API, or worker process/fault qualification checks")
     parser.add_argument("--local-model-config", "--local-vllm-config", dest="local_model_config", type=Path,
                         help="Private route configuration for a run-owned loopback model endpoint")
+    parser.add_argument("--case-filter", help="Select a named case within the suite; the run records the selection")
     parser.add_argument("--aws-recovery-artifacts", type=Path,
                         help="Opt in to one disposable personal AWS host failure using a new private directory")
     parser.add_argument("--aws-recovery-lose-promotion-reply", action="store_true",
@@ -185,6 +186,9 @@ def main():
     parser.add_argument("--browser-node", type=Path)
     parser.add_argument("--keycloak-image", help="Exact cached Keycloak image ID, required only for journey")
     args = parser.parse_args()
+    if args.case_filter and (args.suite not in {"arrivals", "telemetry", "service"}
+                             or not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", args.case_filter)):
+        parser.error("Case filtering requires one test or profile name in arrivals, telemetry or service")
     if args.local_model_config and (args.suite != "ai" or not args.local_model_config.is_file()):
         parser.error("A local model configuration file requires the AI suite")
     browser_options = (args.browser_tools, args.browser_executable, args.browser_node)
@@ -230,7 +234,7 @@ def main():
     container, network = "sova-" + run, "sova-network-" + run
     report = {"run_id": run, "image_id": args.image, "shared_environment_used": False,
               "qualification_issued": False, "network_created": False, "container_created": False,
-              "suite": args.suite, "http_mode": args.http_mode}
+              "suite": args.suite, "http_mode": args.http_mode, "case_filter": args.case_filter}
     # The worker regression fixtures leave their many tiny databases for the
     # run-owned container to dispose of. Account for template DBs and WAL, not
     # only business rows; never reset a shared database to make room.
@@ -294,6 +298,7 @@ def main():
                       "tests/integration/test_postgres_real_handoff.py",
                       "tests/integration/test_postgres_change_feed.py",
                       "tests/security/integration/test_postgres_verifier_registry.py"))
+                      "tests/integration/test_native_program_observation.py",
         measured_sources.extend([*sorted((root / "src/sova/service").glob("*.py")),
                                  root / "tests/qualification_service.py",
                                  root / "tests/contract_world.py", root / "tests/control_plane_support.py",
@@ -655,6 +660,7 @@ def main():
                     recovery = json.loads(raw)
                     failover = recovery.get("failover", {})
                     if (not all(recovery.get(key) is True for key in (
+                                       *(["-k", args.case_filter, "--tb=short"] if args.case_filter else []),
                                 "aws_cleanup_verified", "sqs_cleanup_verified", "sqs_roles_cleanup_verified",
                                 "sqs_roles_isolated",
                             )) or recovery.get("sqs_runtime_permission_denials") != 3
