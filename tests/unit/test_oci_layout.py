@@ -8,6 +8,7 @@ from sova.adapters.sandbox.harbor import review_exported_harbor_candidate
 from sova.domain.contracts import ContractError, ResourceScope
 from sova.domain.sandbox import SandboxRequest
 from sova.adapters.sandbox.oci_image import image_identity
+from sova.adapters.sandbox.trivy_image import verify_scratch_go_scan
 
 
 @pytest.fixture
@@ -22,7 +23,8 @@ def layout(tmp_path):
         return {"mediaType": "application/vnd.oci.image." + kind, "size": len(encoded), "digest": "sha256:" + digest}
 
     layer = write("layer.v1.tar+gzip", b"fixture-layer-content")
-    config = write("config.v1+json", {"os": "linux", "architecture": "arm64"})
+    config = write("config.v1+json", {"os": "linux", "architecture": "arm64",
+        "rootfs": {"type": "layers", "diff_ids": ["sha256:" + "1" * 64]}})
     manifest = write("manifest.v1+json", {"schemaVersion": 2, "config": config, "layers": [layer]})
     (tmp_path / "oci-layout").write_text('{"imageLayoutVersion":"1.0.0"}')
     (tmp_path / "index.json").write_text(json.dumps({"schemaVersion": 2, "manifests": [manifest]}))
@@ -73,3 +75,37 @@ def test_harbor_candidate_cannot_use_the_container_config_as_its_image_digest(tm
     assert report.image_digest == manifest["digest"][7:]
     with pytest.raises(ContractError, match="OCI manifest differs"):
         review_exported_harbor_candidate(request, candidate_image_digest=config["digest"][7:], **inputs)
+
+
+@pytest.mark.parametrize("case", ["good", "finding", "different-layer", "no-stdlib", "different-image", "expired-db"])
+def test_trivy_scan_is_current_and_covers_the_exact_oci_binary(tmp_path, layout, now, case):
+    manifest, config, _ = layout
+    metadata = {"ImageID": config["digest"], "DiffIDs": ["sha256:" + "1" * 64]}
+    stdlib = {"Name": "stdlib", "Version": "v1.27.4"}
+    doc = {"SchemaVersion": 2, "CreatedAt": now.isoformat(), "Trivy": {"Version": "0.76.2"},
+           "ArtifactType": "container_image", "Metadata": metadata, "Results": [{"Target": "server",
+                            "Class": "lang-pkgs", "Type": "gobinary", "Packages": [stdlib]}]}
+    expires = now + timedelta(days=1) if case != "expired-db" else now
+    db = {"Version": 2, "UpdatedAt": (now - timedelta(hours=1)).isoformat(), "NextUpdate": expires.isoformat()}
+    if case == "finding":
+        doc["Results"][0]["Vulnerabilities"] = [{"Severity": "HIGH"}]
+    if case == "no-stdlib":
+        stdlib["Name"] = "irrelevant"
+    if case == "different-layer":
+        metadata["DiffIDs"] = ["sha256:" + "2" * 64]
+    if case == "different-image":
+        metadata["ImageID"] = "sha256:" + "3" * 64
+    report = json.dumps(doc).encode()
+    database = json.dumps(db).encode()
+    def verify():
+        return verify_scratch_go_scan(tmp_path, architecture="arm64", manifest_digest=manifest["digest"],
+            binary="server", go_version="v1.27.4", now=now, report=report,
+            report_digest=hashlib.sha256(report).hexdigest(), database_metadata=database,
+            database_digest=hashlib.sha256(database).hexdigest())
+    if case in ("good", "finding"):
+        result = verify()
+        assert result["result"] == ("pass" if case == "good" else "fail") and result["authorizes_execution"] is False
+        assert result["counts"]["HIGH"] == (1 if case == "finding" else 0)
+    else:
+        with pytest.raises(ContractError):
+            verify()

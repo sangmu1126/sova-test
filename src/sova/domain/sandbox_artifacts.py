@@ -14,6 +14,7 @@ from sova.domain.evidence import (
     EvidenceRecord,
     RevisionSet,
     VerificationObligation,
+    VerificationResult,
     evaluate_gate,
 )
 from sova.domain.sandbox import SandboxRequest
@@ -175,7 +176,9 @@ def assess_sandbox_artifact(
         tuple(item for item in evidence if item.observed_at >= artifact.created_at), revisions, now=now,
     )
     return {
-        "eligible_for_approval": decision.accepted,
+        "eligible_for_approval": decision.accepted and all(
+            item.result == VerificationResult.PASS for item in decision.decisions
+        ),
         "artifact_digest": artifact.fingerprint,
         "image_digest": artifact.image_digest,
         "execution_authorized": False,

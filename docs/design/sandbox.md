@@ -71,3 +71,9 @@ prompt injection, 악성 archive/path, fork·디스크·메모리 고갈, egress
 같은 제한된 변경 제안을 실제 격리 Harbor 작업에서 다시 실행했다. 결과 파일을 후보 이미지에 포함하고 OCI 레이아웃의 manifest·config·각 레이어 길이와 SHA-256을 독립 확인했다. 단일 Linux arm64 manifest만 이 시험에 등록했다. 승인에는 Harbor 산출물, 원본과 대상 digest 및 검증자의 유효한 서명을 결속했다.
 
 TLS PostgreSQL 등록·승인·효과 원장을 통해 전용 kind의 Deployment를 `ab93cfb9…`에서 `7ba508f7…`로 실제 변경했다. 별도 서비스 계정으로 Deployment·ReplicaSet·Pod를 읽고 실행 digest와 HTTP 응답 바이트가 후보에 일치하는 것을 확인했다. 첫 실행에서 Deployment 상태가 조회 도중 바뀌자 사후 확인을 보류했다. 다음 전용 실행은 변화가 감지된 스냅샷을 폐기하고 읽기만 다시 수행해 안정된 상태를 확인했다. 시험 중 취약점 위험 입력과 재스캔 결과는 합성값이었다. 고객 앱의 스캐너·롤백·배포 권한 인수는 별도다. 원문은 `local-dev-records/sova-harbor-kind-approval-20261207-{e,f}`에 있다. [OCI Manifest](https://github.com/opencontainers/image-spec/blob/v1.1.1/manifest.md)
+
+### 실제 OCI 검사와 승격에 사용한 근거
+
+후속 실행은 격리된 Trivy 0.76.2 프로세스로 변경 전후의 OCI 레이아웃 두 개를 검사했다. 당시 유효한 로컬 취약점 DB를 사용하고 예외 규칙과 외부 조회를 끈 상태였다. 각 이미지에서 실제 Go 실행 파일의 표준 라이브러리 한 개를 검사했으며 알려진 취약점은 0건이었다. 이 수치는 두 시험 이미지의 검사 범위에 해당한다.
+
+검증기는 이미지 manifest·config·rootfs 지문, 검사 보고서와 DB 메타데이터를 묶었다. 변경 전후 검사와 별도 검증자가 서명한 후보를 동일한 승인에 연결했다. TLS PostgreSQL에 실제 승인과 효과를 기록하고 전용 kind에서 새 digest와 HTTP 응답을 다시 확인했다. 입력은 계획된 시험 변경이며, 알려진 취약점에 대한 교정 확인과 고객 환경의 배포 권한은 운영 인수에서 검증한다. 검사 원본과 승격 관측은 `local-dev-records/sova-harbor-oci-20261207/offline-trivy-b`와 `local-dev-records/sova-harbor-kind-approval-20261207-g`에 있다.

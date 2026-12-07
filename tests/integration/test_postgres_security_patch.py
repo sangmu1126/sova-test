@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from contextlib import ExitStack
 from dataclasses import replace
 import json
+import hashlib
 import os
 from pathlib import Path
 
@@ -23,7 +24,7 @@ from sova.application.harbor_patch_admission import HarborPatchAdmission
 from sova.application.plans import ApprovedPlanExecutor
 from sova.application.sandbox_admission import SandboxArtifactAdmission
 from sova.application.stored_plans import StoredPlanExecutor
-from sova.domain.contracts import EffectObservation, EffectStatus, ContractError
+from sova.domain.contracts import EffectObservation, EffectStatus, ContractError, canonical_json
 from sova.domain.evidence import EvidenceRecord
 from sova.domain.operations import OperationRequest
 from sova.domain.plans import PlanApproval
@@ -163,6 +164,15 @@ def prepare_patch(postgres_bundle, *, harbor=False, deployed=None):
             obligation.verifier_version, observed, candidate.valid_until, R.PASS,
             "harbor-test-observation-" + str(i), artifact_digest)
             for i, obligation in enumerate(sandbox_obligations))
+        if deployed is not None:
+            combined = {"harbor_run_sha256": deployed.trial_digest, "trivy": deployed.scans}
+            manifest = canonical_json(combined, limit=32768)
+            deadline = min(candidate.valid_until, *(datetime.fromisoformat(review["valid_until"])
+                                                     for review in deployed.scans.values()))
+            proofs = tuple(replace(proof, artifact_digest=hashlib.sha256(manifest.encode()).hexdigest(), valid_until=deadline)
+                           if proof.verifier_version == "sandbox-independent-verifier-v1" else proof for proof in proofs)
+            evidence = Path(os.environ["SOVA_TEST_QUALIFICATION_ARTIFACTS"]) / "harbor-scan-binding.json"
+            evidence.write_text(manifest)
         state["harbor_registration"] = HarborPatchRegistration(request.fingerprint, sandbox, candidate, "9" * 64,
             tuple((test.verifier_version, signer.issuer_id) for test in sandbox_obligations), proposal_scope=request.proposal.scope)
         registrar = Principal("test-candidate-registrar", scope.tenant_id, frozenset({Role.REGISTRAR}))
@@ -497,6 +507,7 @@ def test_live_harbor_kubernetes_manifest_survives_the_stored_patch_approval(
     summary = {"hosted_scope": "run-owned kind and TLS PostgreSQL", "harbor_trial_sha256": live.trial_digest,
                "before_manifest_sha256": live.old_digest, "verified_installed_manifest_sha256": live.new_digest,
                "exact_http_bytes_confirmed": True, "signed_guard_admitted": True, "execution_recorded": True,
+               "bound_independent_dependency_scan": True,
                "risk_and_rescan_fixture": "synthetic", "production_qualification_issued": False}
     path = Path(os.environ["SOVA_TEST_QUALIFICATION_ARTIFACTS"]) / "harbor-kind-promotion.json"
     path.write_text(json.dumps(summary, indent=2) + "\n")

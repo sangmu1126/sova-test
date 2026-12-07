@@ -23,6 +23,7 @@ from sova.adapters.kubernetes.image_patch import (
 from sova.adapters.kubernetes.image_patch_runtime import KubernetesRuntimeChanged, KubernetesRuntimeCollector
 from sova.adapters.sandbox.harbor import review_exported_harbor_candidate
 from sova.adapters.sandbox.oci_image import image_identity
+from sova.adapters.sandbox.trivy_image import verify_scratch_go_scan
 from sova.domain.contracts import ContractError, ResourceScope
 from sova.domain.discovery import KubernetesReadRegistration
 
@@ -57,6 +58,7 @@ class LiveHarborDeployment:
         self.ssl = ssl.create_default_context(cadata=self.ca.decode("ascii"))
         self.namespace = "harbor-candidate-" + uuid4().hex[:8]
         self.old_digest, self.new_digest = self._import_images()
+        self.scans = self._require_clean_images()
         self._create_workload(application)
         uid = self.kube("get", "namespace", self.namespace, "-o", "jsonpath={.metadata.uid}").strip()
         self.reader = KubernetesReadRegistration(tenant, application, "local-kind", "local", self.endpoint,
@@ -127,6 +129,19 @@ class LiveHarborDeployment:
                 _run("docker", "exec", node, "ctr", "-n", "k8s.io", "images", "tag", declared, pinned)
             digests.append(digest.removeprefix("sha256:"))
         return tuple(digests)
+
+    def _require_clean_images(self):
+        scan_root = self.assets / "trivy-current"
+        pins = json.loads((scan_root / "pins.json").read_text())
+        reviews = {}
+        for side, manifest in (("current", self.old_digest), ("candidate", self.new_digest)):
+            reviews[side] = verify_scratch_go_scan(self.assets / (side + "-layout"), architecture="arm64",
+                manifest_digest="sha256:" + manifest, report=(scan_root / (side + ".json")).read_bytes(),
+                report_digest=pins[side], database_metadata=(scan_root / "db-metadata.json").read_bytes(),
+                database_digest=pins["database"], binary="server", go_version="v1.27.4", now=self.clock())
+            if reviews[side]["result"] != "pass":
+                raise ContractError("Actual image dependency scan must pass before promotion")
+        return reviews
 
     def _create_workload(self, application):
         self.kube("create", "namespace", self.namespace)

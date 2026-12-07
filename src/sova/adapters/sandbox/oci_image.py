@@ -105,10 +105,19 @@ def image_identity(path, *, architecture):
                 raise ContractError("OCI image layer bound exceeded")
             for layer in layers:
                 _blob(hashes, layer, _LAYERS, metadata=False)
+            rootfs = config.get("rootfs")
+            diff_ids = None
+            if rootfs is not None:
+                if (type(rootfs) is not dict or rootfs.get("type") != "layers"
+                        or type(rootfs.get("diff_ids")) is not list or len(rootfs["diff_ids"]) != len(layers)
+                        or any(type(value) is not str or not re.fullmatch(r"sha256:[a-f0-9]{64}", value)
+                               for value in rootfs["diff_ids"])):
+                    raise ContractError("OCI uncompressed layer configuration is invalid")
+                diff_ids = tuple(rootfs["diff_ids"])
     except (OSError, TypeError, UnicodeError):
         raise ContractError("Invalid or unavailable OCI image layout") from None
     return {"manifest_digest": selected["digest"], "config_digest": config_ref["digest"], "os": "linux",
-            "architecture": architecture, "layer_count": len(layers)}
+            "architecture": architecture, "layer_count": len(layers), "diff_ids": diff_ids}
 
 
 def main():

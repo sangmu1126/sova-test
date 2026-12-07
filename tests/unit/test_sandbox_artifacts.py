@@ -74,6 +74,16 @@ def test_verified_output_only_becomes_eligible_for_human_review(prepared, now):
     assert "deployed-image-digest-readback" in result["remaining"]
 
 
+def test_a_new_applicability_observation_cannot_replace_independent_egress_verification(prepared, now):
+    request, artifact, records = prepared
+    prior = next(record for record in records if record.verifier_version == "sandbox-egress-denial-v1")
+    waived = replace(prior, evidence_id="unverified-waiver", observed_at=now, result=VerificationResult.NOT_APPLICABLE,
+                     justification="egress was not checked", approved_by="claimed-approver")
+    report = assess((request, artifact, (*records, waived)), now)
+    assert not report["eligible_for_approval"]
+    assert any(row["evidence_id"] == "unverified-waiver" for row in report["results"])
+
+
 def harbor_review_fixture(now):
     return {
         "schema_version": 1, "task_checksum": "4" * 64, "exception_info": None,
