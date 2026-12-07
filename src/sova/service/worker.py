@@ -344,6 +344,14 @@ class HandoffWorker:
                 times = self._step_times(lifecycle, tenant, application_id, operation)
             passed, observation = execution.measure(obligations[oid], times)
             self._prove(tenant, application_id, plan, oid, passed, observation)
+        if op["kind"] == "record_activation_intent":
+            if times is None:
+                times = self._step_times(lifecycle, tenant, application_id, operation)
+            held = coordinator.hold_if_activation_budget_expired(
+                revision, plan, pause_observed_at=times.get("pause_admission"), actor_id=self.owner_id,
+            )
+            if held is not None:
+                return held, recovered, execution, True
         record = coordinator.advance_from_ledger(revision, plan, effect=effect,
                                                  actor_id=self.owner_id)
         return record, recovered, execution, record.state == HandoffState.SAFE_HOLD

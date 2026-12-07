@@ -70,13 +70,15 @@ def protection_for(tenant, app, now):
                             now + timedelta(minutes=5), baseline.fingerprint)
 
 
-def admitted(postgres_database, now, business, *, witness_dir, protected=False):
+def admitted(postgres_database, now, business, *, witness_dir, protected=False, pause_budget_ms=None):
     """A handoff admitted through the service, its evidence producer trusted."""
     dsn, role = postgres_database
     tenant = "tenant-" + uuid4().hex
     data = example_service_contract().document
     data["metadata"]["tenant_id"] = tenant
     without_transport_control(data)  # the local reference server has no TLS
+    if pause_budget_ms is not None:
+        data["spec"]["availability"]["max_write_admission_pause_ms"] = pause_budget_ms
     policy = None
     if protected:
         app = ServiceContract.from_document(data).service_id
@@ -166,6 +168,25 @@ def test_a_worker_takes_an_admitted_handoff_to_completion(postgres_database, now
     assert record.state == HandoffState.HANDOFF_COMPLETE, (record.reason, record.held_from)
     assert h["route"].get() == business["names"]["tgt"]
     assert (h["app"], h["unit"]) not in w.open_units(h["tenant"])  # done: nothing to take
+
+
+def test_worker_holds_before_target_activation_when_pause_budget_is_exhausted(
+        postgres_database, now, business, tmp_path):
+    h = admitted(postgres_database, now, business, witness_dir=tmp_path, pause_budget_ms=1)
+    w = worker(h, "worker-with-short-budget")
+    record = w.drive(h["tenant"], h["app"], h["unit"])
+    assert record.state == HandoffState.SAFE_HOLD and record.reason == "CONTRACT_BREACH"
+    assert record.fence_verified and not record.activation_possible
+    assert record.owner_environment == record.source_environment
+    assert h["route"].get() == business["names"]["src"]
+    lifecycle = PostgresLifecycleRepository(h["connect"], tenant_id=h["tenant"])
+    with lifecycle.transaction() as conn:
+        actions = {row[0] for row in conn.execute(
+            "SELECT command_document->>'action' FROM sova_control.effects WHERE application_id=%s",
+            (h["app"],),
+        )}
+    assert "pause_admission" in actions and "activate_target" not in actions and "commit_route" not in actions
+    assert (h["app"], h["unit"]) not in w.open_units(h["tenant"])
 
 
 def protection_attestations(h):
