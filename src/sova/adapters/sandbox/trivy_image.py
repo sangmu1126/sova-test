@@ -7,6 +7,7 @@ import re
 from sova.adapters.sandbox.oci_image import image_identity
 from sova.domain.contracts import ContractError, digest, utc
 from sova.domain.json_documents import json_document
+from sova_security.domain.assessment import AssetInventory, ScannerProfile, Severity, Vulnerability, VulnerabilityScan
 
 
 _REPORT_BYTES = 1048576
@@ -51,7 +52,11 @@ def verify_scratch_go_scan(image_layout, *, architecture, manifest_digest, repor
         packages = entry["Packages"]
         if ((entry["Target"], entry["Class"], entry["Type"]) != (binary, "lang-pkgs", "gobinary")
                 or type(packages) is not list or not 1 <= len(packages) <= 1024
-                or any(type(package) is not dict or not package.get("Name") or not package.get("Version") for package in packages)
+                or any(
+                    type(package) is not dict or any(type(package.get(field)) is not str or not package[field]
+                                                     for field in ("Name", "Version"))
+                    for package in packages
+                )
                 or [pkg["Version"] for pkg in packages if pkg["Name"] == "stdlib"] != [go_version]):
             raise ContractError("The registered Go binary and standard library must appear in the scan")
         vulnerabilities = entry.get("Vulnerabilities", [])
@@ -69,3 +74,43 @@ def verify_scratch_go_scan(image_layout, *, architecture, manifest_digest, repor
             "observed_at": collected.isoformat(), "valid_until": min(db_expires, collected + timedelta(minutes=15)).isoformat(),
             "binary": binary, "go_version": go_version, "package_count": len(packages), "counts": counts,
             "result": "pass" if not vulnerabilities else "fail", "authorizes_execution": False}
+
+
+def project_go_scan(image_layout, *, inventory, profile, database_content_sha256, **observation):
+    """Bind the scanner's concrete findings to a registered Go inventory.
+
+    The verifier separately authenticates the inventory collection, scanner
+    invocation and content digest of the database provided to that scanner.
+    This function does not expand the inventory's stated coverage.
+    """
+    if not isinstance(inventory, AssetInventory) or not isinstance(profile, ScannerProfile) or not profile.unfiltered:
+        raise ContractError("A registered unfiltered scanner and Go inventory are required")
+    verified = verify_scratch_go_scan(image_layout, **observation)
+    manifest = verified["manifest_digest"].removeprefix("sha256:")
+    if (inventory.image_digest != manifest
+            or profile.scanner_version != verified["scanner_version"]
+            or profile.database_digest != digest(database_content_sha256)):
+        raise ContractError("The Go scan differs from its registered image or scanner")
+    document = _document(observation["report"], verified["report_sha256"], _REPORT_BYTES)["Results"][0]
+    packages = {(pkg["Name"], pkg["Version"]) for pkg in document["Packages"]}
+    components = {(item.name, item.version): item for item in inventory.components}
+    if (len(packages) != verified["package_count"] or len(components) != len(inventory.components)
+            or packages != set(components)
+            or any(item.ecosystem != "go" for item in inventory.components)):
+        raise ContractError("Scanner package coverage differs from the registered Go inventory")
+    findings = []
+    try:
+        for value in document.get("Vulnerabilities", ()):
+            identity = value["PkgName"], value["InstalledVersion"]
+            component = components[identity]
+            findings.append(Vulnerability(value["VulnerabilityID"], component.component_id, component.version,
+                                          Severity(value["Severity"].lower()), value.get("FixedVersion") or None))
+    except (KeyError, TypeError, AttributeError, ValueError):
+        raise ContractError("Trivy findings do not match the registered packages") from None
+    observed = datetime.fromisoformat(verified["observed_at"])
+    expires = min(datetime.fromisoformat(verified["valid_until"]), inventory.valid_until)
+    if not inventory.observed_at <= observed < expires:
+        raise ContractError("Scanner and inventory validity do not overlap")
+    return VulnerabilityScan(inventory.scope, inventory.fingerprint, manifest, verified["report_sha256"],
+                             profile.scanner_id, profile.scanner_version, profile.database_digest,
+                             profile.fingerprint, inventory.coverage, tuple(findings), observed, expires)

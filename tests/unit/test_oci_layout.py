@@ -8,7 +8,8 @@ from sova.adapters.sandbox.harbor import review_exported_harbor_candidate
 from sova.domain.contracts import ContractError, ResourceScope
 from sova.domain.sandbox import SandboxRequest
 from sova.adapters.sandbox.oci_image import image_identity
-from sova.adapters.sandbox.trivy_image import verify_scratch_go_scan
+from sova.adapters.sandbox.trivy_image import project_go_scan, verify_scratch_go_scan
+from sova_security.domain.assessment import AssetInventory, Component, Coverage, ScannerProfile, Severity
 
 
 @pytest.fixture
@@ -109,3 +110,41 @@ def test_trivy_scan_is_current_and_covers_the_exact_oci_binary(tmp_path, layout,
     else:
         with pytest.raises(ContractError):
             verify()
+
+
+def test_scanner_advisories_require_registered_go_packages_and_keep_coverage(tmp_path, layout, now):
+    manifest, config, _ = layout
+    scope = ResourceScope("tenant", "app", "source", "go-binary")
+    until = now + timedelta(minutes=5)
+    inventory = AssetInventory(
+        scope, "revision-one", "1" * 64, manifest["digest"][7:], "2" * 64, "3" * 64, "collector", Coverage.PARTIAL,
+        (Component("standard-library", "stdlib", "v1.27.0", "go"),), now - timedelta(seconds=1), until,
+    )
+    profile = ScannerProfile("trivy", "0.76.2", "a" * 64, True, False, False, tuple(Severity))
+    finding = {"VulnerabilityID": "TEST-ADVISORY", "PkgName": "stdlib", "InstalledVersion": "v1.27.0",
+               "Severity": "HIGH", "FixedVersion": "1.27.4"}
+    row = {"Target": "server", "Class": "lang-pkgs", "Type": "gobinary",
+           "Packages": [{"Name": "stdlib", "Version": "v1.27.0"}], "Vulnerabilities": [finding]}
+    document = {"SchemaVersion": 2, "CreatedAt": now.isoformat(), "Trivy": {"Version": "0.76.2"},
+                "ArtifactType": "container_image", "Metadata": {
+                    "ImageID": config["digest"], "DiffIDs": ["sha256:" + "1" * 64],
+                }, "Results": [row]}
+    database = json.dumps({"Version": 2, "UpdatedAt": (now - timedelta(hours=1)).isoformat(),
+                           "NextUpdate": (now + timedelta(days=1)).isoformat()}).encode()
+
+    def project(*, database_content=profile.database_digest):
+        raw = json.dumps(document).encode()
+        return project_go_scan(tmp_path, inventory=inventory, profile=profile, database_content_sha256=database_content,
+            architecture="arm64", manifest_digest=manifest["digest"], binary="server", go_version="v1.27.0", now=now,
+            report=raw, report_digest=hashlib.sha256(raw).hexdigest(), database_metadata=database,
+            database_digest=hashlib.sha256(database).hexdigest())
+
+    scan = project()
+    assert scan.coverage == Coverage.PARTIAL and scan.valid_until == until
+    assert scan.findings[0].component_id == "standard-library"
+    assert scan.findings[0].advisory_id == "TEST-ADVISORY" and scan.findings[0].severity == Severity.HIGH
+    with pytest.raises(ContractError, match="registered image or scanner"):
+        project(database_content="b" * 64)
+    finding["InstalledVersion"] = "v1.27.4"
+    with pytest.raises(ContractError, match="findings do not match"):
+        project()
