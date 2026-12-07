@@ -1,6 +1,7 @@
 """Prove durable order acceptance and recovery with real TLS and PostgreSQL."""
 
 import asyncio
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from datetime import UTC, datetime, timedelta
@@ -25,7 +26,7 @@ from handoff_drive import local_budgets
 from handoff_support import admitted_handoff
 from postgres_business import Route, prepare as prepare_business
 from qualification_orders import application, serve
-from qualification_postgres import certificates
+from qualification_postgres import INTAKE_LOAD_PROFILES, certificates
 from test_order_http_handoff import http_business as http_business, migrate, prepare
 
 from sova.adapters.postgres_connections import ReusedConnections
@@ -46,10 +47,11 @@ pytestmark = [pytest.mark.postgres, pytest.mark.postgres_tls]
 def intake_roles(postgres_database, tmp_path):
     dsn, _ = postgres_database
     registered = []
+    stores = []
     with psycopg.connect(dsn, autocommit=True) as admin:
         install_order_intake(admin)
 
-    def create(tenant, run, *, dispatch=False, capacity=50, window=120):
+    def create(tenant, run, *, dispatch=False, capacity=50, window=120, pool_connections=0):
         role = "intake_" + uuid4().hex
         password = uuid4().hex
         with psycopg.connect(dsn, autocommit=True) as admin:
@@ -62,17 +64,44 @@ def intake_roles(postgres_database, tmp_path):
         parameters = conninfo_to_dict(dsn, user=role, password=password)
         parameters.pop("connect_timeout")
         path.write_text(make_conninfo(**parameters))
-        store = open_intake({"dsn_file": str(path), "capacity": capacity, "window_seconds": window},
+        store = open_intake({"dsn_file": str(path), "capacity": capacity, "window_seconds": window,
+                             "pool_connections": pool_connections},
                             tenant=tenant, run=run)
+        stores.append(store)
         return store, role
 
     yield create
+    for store in stores:
+        store.close()
     with psycopg.connect(dsn, autocommit=True) as admin:
         for role, tenant, run in registered:
             admin.execute("DELETE FROM sova_order_intake.orders WHERE tenant_id=%s AND run_id=%s", (tenant, run))
             admin.execute("DELETE FROM sova_order_intake.run_roles WHERE role_name=%s", (role,))
             for command in ("DROP OWNED BY {}", "DROP ROLE {}"):
                 admin.execute(sql.SQL(command).format(sql.Identifier(role)))
+
+
+def test_pooled_intake_checks_revocation_on_the_existing_session(intake_roles, postgres_database):
+    pytest.importorskip("psycopg_pool")
+    run = uuid4().hex
+    store, role = intake_roles("pool-security", run, pool_connections=1)
+    store.pool.wait(5)
+    first = store.accept(OrderIntent("test", "customer-a", "before-revocation", "17.00"))
+    with store.connect() as conn:
+        original, tls = conn.execute(
+            "SELECT pg_backend_pid(),(SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid())"
+        ).fetchone()
+        assert tls
+        conn.execute("SELECT set_config('sova.pool_probe', 'reset-me', false)")
+    with store.connect() as conn:
+        assert conn.execute("SELECT pg_backend_pid(),current_setting('sova.pool_probe', true)").fetchone() == (original, "")
+    with psycopg.connect(postgres_database[0]) as admin:
+        admin.execute("DELETE FROM sova_order_intake.run_roles WHERE role_name=%s", (role,))
+    assert store.status(UUID(hex=first["acceptance_id"]), "customer-a") is None
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        store.accept(OrderIntent("test", "customer-a", "after-revocation", "17.00"))
+    with store.connect() as conn:
+        assert conn.execute("SELECT pg_backend_pid()").fetchone()[0] == original
 
 
 def test_role_bound_durable_intake_is_idempotent_and_capacity_limited(intake_roles, postgres_database):
@@ -247,12 +276,12 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
     route = Route(b["names"]["src"])
     tenant, run = handoff["tenant"], uuid4().hex
     scope = {"tenant_id": tenant, "run_id": run}
-    from qualification_postgres import INTAKE_LOAD_PROFILES
-
     profile = os.environ.get("SOVA_TEST_INTAKE_LOAD_PROFILE", "baseline")
     count, interval = INTAKE_LOAD_PROFILES[profile]
     capacity, completion_window = count + 40, 240
-    intake, _ = intake_roles(tenant, run, capacity=capacity, window=completion_window)
+    use_intake_pool = independent and os.environ.get("SOVA_TEST_INTAKE_STORE_POOL") == "1"
+    intake, _ = intake_roles(tenant, run, capacity=capacity, window=completion_window,
+                            pool_connections=8 if use_intake_pool else 0)
     dispatch, dispatch_role = intake_roles(tenant, run, dispatch=True, capacity=capacity, window=completion_window)
     separate_dispatchers = independent and os.environ.get("SOVA_TEST_INDEPENDENT_DISPATCHERS") == "1"
     use_admin_pool = independent and os.environ.get("SOVA_TEST_INTAKE_ADMIN_POOL") == "1"
@@ -367,6 +396,7 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
 
     app = application(b, route, scope, service_token, database_sides=states)
     processes = []
+    worker_logs = []
     with ExitStack() as stack:
         origin = stack.enter_context(serve(app, certificate=cert, key=key))
         gateway = order_gateway(origin, ca_file=ca, bearer_token=service_token, tenant=tenant, run=run,
@@ -382,9 +412,12 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
                 config_path.touch(mode=0o600)
                 config_path.write_text(json.dumps({
                     "origin": origin, "ca_file": ca, "token_file": str(token_path), "tenant": tenant, "run": run,
-                    "intake": {"dsn_file": str(tmp_path / role), "capacity": capacity, "window_seconds": completion_window},
+                    "intake": {"dsn_file": str(tmp_path / role), "capacity": capacity,
+                               "window_seconds": completion_window, "pool_connections": 1 if use_intake_pool else 0},
                 }))
-                log = stack.enter_context((tmp_path / f"worker-{number}.log").open("w"))
+                worker_log = tmp_path / f"worker-{number}.log"
+                worker_logs.append(worker_log)
+                log = stack.enter_context(worker_log.open("w"))
                 proc = subprocess.Popen(
                     [sys.executable, "-m", "sova.qualification.order_intake_worker", "--config", str(config_path)],
                     stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
@@ -406,10 +439,20 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
     waits = [timings[key]["completion_wait_ms"] for key in settled]
     first_valid = sum(item["attempt_statuses"][0] in (200, 202) for item in timings.values())
     max_launch_delay = max((item["launch_delay_ms"] for item in timings.values()), default=None)
+    rejected_attempts = Counter(str(code) if code is not None else "transport"
+                                for item in timings.values() for code in item["attempt_statuses"] if code not in (200, 202))
+    pooled_workers = sum(
+        any(line.startswith("{") and json.loads(line).get("pooled_confirmation") is True
+            for line in path.read_text().splitlines()) for path in worker_logs
+    )
+    intake_stats = intake.pool.get_stats() if intake.pool is not None else {}
     summary = {"scheduled": count, "accepted": sum(item["accepted"] for item in timings.values()),
                "load_profile": profile, "offered_interval_ms": round(interval * 1000),
                "maximum_schedule_delay_ms": max_launch_delay,
                "offered_schedule_met": len(timings) == count and max_launch_delay <= interval * 1000,
+               "intake_db_connections_opened": intake_stats.get("connections_num"),
+               "intake_db_pool_requests": intake_stats.get("requests_num"),
+               "pooled_dispatch_processes": pooled_workers,
                "confirmed": len(settled), "independent_database_rows": len(rows),
                "matching_receipt_ids": settled == {key: order_id for key, (order_id, _) in rows.items()},
                "matching_committed_amounts": all(amount == Decimal("12.34") for _, amount in rows.values()),
@@ -421,6 +464,7 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
                "handoff_steps": {name: stamp.isoformat() for name, stamp in observed.items() if isinstance(stamp, datetime)},
                "acknowledgment_latency_ms": [item["elapsed_ms"] for item in timings.values() if item["accepted"]],
                "first_attempt_accepted": first_valid,
+               "submission_refusals_by_status": dict(rejected_attempts),
                "order_submission_retries": sum(len(item["attempt_statuses"]) - 1 for item in timings.values()),
                "unavailable_status_polls": sum(item.get("unavailable_status_polls", 0) for item in timings.values()),
                "client_completion_wait_ms": waits,

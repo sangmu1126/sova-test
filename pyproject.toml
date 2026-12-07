@@ -11,6 +11,7 @@ dependencies = ["sova-security==0.11.1"]
 
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3.2,<4"]
+intake-pool = ["psycopg_pool==3.3.3"]
 security = ["cryptography>=46,<51"]
 aws = ["boto3>=1.35,<2"]
 gcp = ["google-auth>=2.30,<3", "requests>=2.32,<3"]

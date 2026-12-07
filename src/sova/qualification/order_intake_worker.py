@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+from contextlib import closing
 import json
 import re
 import ssl
@@ -64,24 +65,31 @@ class OrderIntakeDispatcher:
 async def run(config, *, once):
     if type(config) is not dict or set(config) != {"origin", "ca_file", "token_file", "tenant", "run", "intake"}:
         raise ValueError("Exact dispatcher configuration required")
-    store = open_intake(config["intake"], tenant=config["tenant"], run=config["run"])
     context = ssl.create_default_context(cafile=config["ca_file"])
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     token = private_text(config["token_file"], limit=256).strip()
-    async with httpx.AsyncClient(verify=context, trust_env=False, follow_redirects=False,
-                                 limits=httpx.Limits(max_connections=1, max_keepalive_connections=1)) as client:
-        dispatcher = OrderIntakeDispatcher(store, config["origin"], bearer_token=token, client=client)
-        while True:
-            try:
-                outcome = await dispatcher.tick()
-            except PostgresError:
-                outcome = "store_unavailable"
-            if once or outcome in ("review", "store_unavailable"):
-                print(json.dumps({"outcome": outcome or "idle"}), flush=True)
-            if once:
-                return 1 if outcome in ("review", "store_unavailable", "lease_lost") else 0
-            if outcome in (None, "store_unavailable", "lease_lost"):
-                await asyncio.sleep(1)
+    with closing(open_intake(config["intake"], tenant=config["tenant"], run=config["run"])) as store:
+        if store.pool is not None:
+            await asyncio.to_thread(store.pool.wait, 5)
+        async with httpx.AsyncClient(verify=context, trust_env=False, follow_redirects=False,
+                                     limits=httpx.Limits(max_connections=1, max_keepalive_connections=1)) as client:
+            dispatcher = OrderIntakeDispatcher(store, config["origin"], bearer_token=token, client=client)
+            pool_confirmed = False
+            while True:
+                try:
+                    outcome = await dispatcher.tick()
+                except PostgresError:
+                    outcome = "store_unavailable"
+                if not pool_confirmed and store.pool is not None and outcome == "confirmed":
+                    stats = store.pool.get_stats()
+                    print(json.dumps({"pooled_confirmation": True, "requests": stats["requests_num"]}), flush=True)
+                    pool_confirmed = True
+                if once or outcome in ("review", "store_unavailable"):
+                    print(json.dumps({"outcome": outcome or "idle"}), flush=True)
+                if once:
+                    return 1 if outcome in ("review", "store_unavailable", "lease_lost") else 0
+                if outcome in (None, "store_unavailable", "lease_lost"):
+                    await asyncio.sleep(1)
 
 
 def main():

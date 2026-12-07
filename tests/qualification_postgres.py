@@ -197,6 +197,8 @@ def main():
                         help="Reuse tenant-scoped control-plane sessions in addition to the handoff admin pool")
     parser.add_argument("--intake-load-profile", choices=INTAKE_LOAD_PROFILES,
                         help="Select a fixed offered load for the isolated logical order intake test")
+    parser.add_argument("--intake-store-pool", action="store_true",
+                        help="Use the pinned connection pool for independent durable acceptance and dispatch")
     parser.add_argument("--case-filter", help="Select a named case within the suite; the run records the selection")
     parser.add_argument("--aws-recovery-artifacts", type=Path,
                         help="Opt in to one disposable personal AWS host failure using a new private directory")
@@ -240,6 +242,8 @@ def main():
         parser.error("The control pool comparison requires the administrative pool")
     if args.intake_load_profile and not (args.independent_dispatchers and args.intake_control_pool):
         parser.error("Fixed-load comparison requires the independent workers and both connection pools")
+    if args.intake_store_pool and not (args.intake_load_profile and args.pool_source):
+        parser.error("Pooled intake requires an explicit load profile and the pinned pool source")
     witness_env = {}
     if args.local_object_witness:
         names = ("SOVA_TEST_S3_ENDPOINTS", "SOVA_TEST_S3_ROOT", "SOVA_TEST_S3_WRITERS")
@@ -279,7 +283,7 @@ def main():
         parser.error("The service-process recovery trial requires its own disposable AWS run")
     if args.suite in ('pool', 'pool-lifecycle') and args.pool_source is None:
         parser.error('The pool suites require --pool-source')
-    if args.pool_source and args.suite not in ('pool', 'pool-lifecycle', 'arrivals') and not args.local_harbor_runtime:
+    if args.pool_source and args.suite not in ('pool', 'pool-lifecycle', 'arrivals', 'intake') and not args.local_harbor_runtime:
         parser.error('The pool source is only used by pool suites, arrivals and live Harbor runtime')
     if args.pool_source and not (args.pool_source / 'psycopg_pool-3.3.3.dist-info/METADATA').is_file():
         parser.error('Pinned psycopg_pool 3.3.3 installation required')
@@ -297,6 +301,7 @@ def main():
               "suite": args.suite, "http_mode": args.http_mode, "case_filter": args.case_filter}
     if args.intake_load_profile:
         report["intake_load_profile"] = args.intake_load_profile
+        report["intake_store_pool"] = args.intake_store_pool
     # The worker regression fixtures leave their many tiny databases for the
     # run-owned container to dispose of. Account for template DBs and WAL, not
     # only business rows; never reset a shared database to make room.
@@ -819,6 +824,8 @@ def main():
                 env["SOVA_TEST_INTAKE_CONTROL_POOL"] = "1"
             if args.intake_load_profile:
                 env["SOVA_TEST_INTAKE_LOAD_PROFILE"] = args.intake_load_profile
+            if args.intake_store_pool:
+                env["SOVA_TEST_INTAKE_STORE_POOL"] = "1"
             if args.local_harbor_runtime:
                 env.update(SOVA_TEST_LOCAL_HARBOR_RUNTIME=str(args.local_harbor_runtime.resolve()),
                            DOCKER_CONTEXT=os.environ.get("DOCKER_CONTEXT", ""))
@@ -888,6 +895,11 @@ def main():
                                 or outcomes.get("offered_schedule_met") is not True
                             ):
                                 raise RuntimeError("The requested independent offered load was not exercised")
+                            if args.intake_store_pool and (
+                                outcomes.get("pooled_dispatch_processes") != 2
+                                or not 0 < outcomes.get("intake_db_connections_opened", 0) < outcomes.get("scheduled", 0)
+                            ):
+                                raise RuntimeError("The requested pooled intake and dispatch were not observed")
                             if (not all(outcomes.get(key) is True for key in required)
                                     or outcomes.get("handoff_state", outcomes.get("cutover_state")) != "HANDOFF_COMPLETE"):
                                 raise RuntimeError(f"Independent intake evidence failed checks: {filename}")

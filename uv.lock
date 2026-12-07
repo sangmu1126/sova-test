@@ -861,6 +861,18 @@ wheels = [
 ]
 
 [[package]]
+name = "psycopg-pool"
+version = "3.3.3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/74/5e/c0664b968b102ff68b811d999c728546c48d5c1eec03e3bbaf88c0cb4472/psycopg_pool-3.3.3.tar.gz", hash = "sha256:df87b5d9d0ad7db37f6cdad4fa8ce113d250f5997f6db38e9a99192fb67f9e1d", size = 32006, upload-time = "2026-09-22T15:53:24.947Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/5d/b4/452c6607a0f479465cd8a9b0d9956919fcb150050c1f83f9f11e6b8ee8dc/psycopg_pool-3.3.3-py3-none-any.whl", hash = "sha256:9b9cd6a4fcec47a410f7e82d408540e7f77b478509e91b44c1a5457a13e5ff37", size = 40304, upload-time = "2026-09-22T15:53:23.712Z" },
+]
+
+[[package]]
 name = "pyasn1"
 version = "0.6.5"
 source = { registry = "https://pypi.org/simple" }
@@ -1448,6 +1460,9 @@ gcp = [
     { name = "google-auth" },
     { name = "requests" },
 ]
+intake-pool = [
+    { name = "psycopg-pool" },
+]
 kafka = [
     { name = "confluent-kafka" },
     { name = "httpx" },
@@ -1530,6 +1545,7 @@ requires-dist = [
     { name = "psycopg", extras = ["binary"], marker = "extra == 'dev'", specifier = ">=3.2,<4" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'", specifier = ">=3.2,<4" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'service'", specifier = ">=3.2,<4" },
+    { name = "psycopg-pool", marker = "extra == 'intake-pool'", specifier = "==3.3.3" },
     { name = "pymongo", marker = "extra == 'dev'", specifier = ">=4.19,<5" },
     { name = "pymongo", marker = "extra == 'mongodb'", specifier = ">=4.19,<5" },
     { name = "pymysql", marker = "extra == 'dev'", specifier = ">=1.1,<2" },
@@ -1544,7 +1560,7 @@ requires-dist = [
     { name = "uvicorn", marker = "extra == 'service'", specifier = ">=0.30,<1" },
     { name = "websockets", marker = "extra == 'demo'", specifier = ">=13,<17" },
 ]
-provides-extras = ["postgres", "security", "aws", "gcp", "service", "s3", "mysql", "rabbitmq", "kafka", "redis", "mongodb", "keycloak", "preview", "observability", "demo", "dev"]
+provides-extras = ["postgres", "intake-pool", "security", "aws", "gcp", "service", "s3", "mysql", "rabbitmq", "kafka", "redis", "mongodb", "keycloak", "preview", "observability", "demo", "dev"]
 
 [package.metadata.requires-dev]
 ci = [{ name = "sova-security", extras = ["dev", "platform-test"], git = "https://github.com/sangmu1126/security.git?rev=27e6e85514a7cbb3e43d216464b72d9bd78f3fcf" }]
