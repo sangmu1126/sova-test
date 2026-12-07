@@ -257,7 +257,7 @@ def until(check, *, seconds, message):
     pytest.fail(message)
 
 
-def verify_agent_during_expiry(cipher, token, identity, content, ciphertext):
+def verify_agent_during_expiry(cipher, token, identity, content, ciphertext, *, check_objects=None):
     raw_seconds = os.environ.get("SOVA_TEST_AGENT_SOAK_SECONDS")
     if not raw_seconds:
         return
@@ -272,7 +272,8 @@ def verify_agent_during_expiry(cipher, token, identity, content, ciphertext):
 
     def record():
         result = {"state": state, "planned_seconds": seconds, "elapsed_seconds": int(time.monotonic() - began),
-                  "successful_rounds": rounds, "unavailable_rounds": unavailable, "credential_changes_observed": changes}
+                  "successful_rounds": rounds, "unavailable_rounds": unavailable, "credential_changes_observed": changes,
+                  "s3_attachment_rounds": check_objects is not None}
         temporary = path.with_suffix(".tmp")
         with temporary.open("x", encoding="utf-8") as output:
             os.fchmod(output.fileno(), 0o600)
@@ -290,6 +291,8 @@ def verify_agent_during_expiry(cipher, token, identity, content, ciphertext):
             try:
                 assert cipher.decrypt(identity, ciphertext) == content
                 assert cipher.decrypt(identity, cipher.encrypt(identity, content)) == content
+                if check_objects is not None:
+                    check_objects(rounds)
                 rounds += 1
             except ObjectUnavailable:
                 unavailable += 1
@@ -306,8 +309,10 @@ def verify_agent_during_expiry(cipher, token, identity, content, ciphertext):
     record()
 
 
-def test_native_agent_renews_and_reauthenticates_with_the_registered_leaf(transit, tmp_path):
-    endpoint, _, ca, ca_key, _, audit, admin, _ = transit
+@pytest.mark.parametrize("serve_attachments", [False, True], ids=["transit-only", "attachments"])
+def test_native_agent_renews_and_reauthenticates_with_the_registered_leaf(transit, tmp_path, request, serve_attachments):
+    endpoint, _, ca, ca_key, manual_token, audit, admin, _ = transit
+    attached = request.getfixturevalue("protected_store") if serve_attachments else None
     profile = Path(__file__).resolve().parents[2] / "examples/consultation/openbao-agent.hcl"
     original = client_credential(tmp_path / "first", common_name="consultation", ca=ca, ca_key=ca_key)
     rotated = client_credential(tmp_path / "second", common_name="consultation", ca=ca, ca_key=ca_key)
@@ -315,7 +320,12 @@ def test_native_agent_renews_and_reauthenticates_with_the_registered_leaf(transi
     cp.write_bytes(original[0].read_bytes())
     kp.touch(mode=0o600)
     kp.write_bytes(original[1].read_bytes())
-    token = tmp_path / "agent-sink.token"
+    token = manual_token if attached is not None else tmp_path / "agent-sink.token"
+    if attached is not None:
+        # Discard the bootstrap token before starting the Agent. The app uses the
+        # same configured path for all operations and only the Agent writes it.
+        assert admin("auth/token/revoke", {"token": token.read_text()})[0] == 204
+        token.unlink()
     config = tmp_path / "agent.hcl"
     rendered = profile.read_text()
     for default, path in {
@@ -352,6 +362,21 @@ def test_native_agent_renews_and_reauthenticates_with_the_registered_leaf(transi
                            mount=MOUNT, key=KEY, scope=SCOPE)
     content = b"registered native agent credential rotation"
     identity = str(uuid4())
+    key_version = 1
+
+    def check_objects(round_number):
+        nonlocal key_version
+        objects, root, bucket = attached
+        attachment = str(uuid4())
+        if round_number // 15 + 1 > key_version:
+            assert admin(f"{MOUNT}/keys/{KEY}/rotate", {})[0] in {200, 204}
+            key_version += 1
+        objects.put(attachment, content)
+        assert objects.get(identity) == objects.get(attachment) == content
+        if round_number in (0, 15):
+            with root.get_object(Bucket=bucket, Key=f"{PREFIX}/{attachment}")["Body"] as body:
+                data = body.read()
+            assert data.startswith(f"vault:v{key_version}:".encode()) and content not in data
 
     def token_value():
         return token.read_text().strip() if token.is_file() else ""
@@ -372,6 +397,9 @@ def test_native_agent_renews_and_reauthenticates_with_the_registered_leaf(transi
             assert token.stat().st_mode & 0o777 == 0o600
             ciphertext = cipher.encrypt(identity, content)
             assert cipher.decrypt(identity, ciphertext) == content
+            if attached is not None:
+                attached[0].put(identity, content)
+                assert attached[0].get(identity) == content
             info_status, info = admin("auth/token/lookup", {"token": first})
             assert info_status == 200 and set(info["data"]["policies"]) == {"attachment-app", "transit-renewal"}
             assert gateway_call(endpoint, ssl.create_default_context(cafile=str(ca)), f"{MOUNT}/keys/{KEY}", token=first)[0] == 403
@@ -381,6 +409,9 @@ def test_native_agent_renews_and_reauthenticates_with_the_registered_leaf(transi
             assert admin("auth/token/revoke", {"token": first})[0] == 204
             with pytest.raises(ObjectUnavailable, match="^transit_denied$"):
                 cipher.decrypt(identity, ciphertext)
+            if attached is not None:
+                with pytest.raises(ObjectUnavailable, match="^transit_denied$"):
+                    attached[0].get(identity)
             for destination, source in zip((cp, kp), rotated, strict=True):
                 staged = destination.with_suffix(".next")
                 staged.touch(mode=0o600)
@@ -392,7 +423,10 @@ def test_native_agent_renews_and_reauthenticates_with_the_registered_leaf(transi
                                 message="Replacement certificate did not produce a new credential")
             assert cipher.decrypt(identity, ciphertext) == content
             assert gateway_call(endpoint, ssl.create_default_context(cafile=str(ca)), f"{MOUNT}/keys/{KEY}", token=replacement)[0] == 403
-            verify_agent_during_expiry(cipher, token, identity, content, ciphertext)
+            if attached is not None:
+                assert attached[0].get(identity) == content
+            verify_agent_during_expiry(cipher, token, identity, content, ciphertext,
+                                       check_objects=check_objects if attached is not None else None)
             output.flush()
             log = (tmp_path / "native-agent.log").read_text()
             assert first not in log and replacement not in log
