@@ -35,7 +35,7 @@ class Receiver(BaseHTTPRequestHandler):
         except (AssertionError, KeyError, TypeError, ValueError):
             self.send_error(400)
             return
-        failed = not type(self).lost_reply and status == "firing"
+        failed = not type(self).lost_reply and status == "firing" and row["alert"] == "SovaSampledHealthErrors"
         type(self).lost_reply |= failed
         with Path("/proof/notifications.jsonl").open("a") as log:
             log.write(json.dumps(row | {"http_status": 503 if failed else 204}) + "\n")
