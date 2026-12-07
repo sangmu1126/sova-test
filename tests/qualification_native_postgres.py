@@ -1,4 +1,4 @@
-"""Qualify the independent intake through three native, fixture-owned TLS PostgreSQL servers."""
+"""Run selected Sova qualification suites against fixture-owned native TLS PostgreSQL."""
 
 from argparse import ArgumentParser
 from contextlib import ExitStack
@@ -16,11 +16,13 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
+from uuid import uuid4
 
 import psycopg
 from psycopg.conninfo import make_conninfo
 
-from qualification_postgres import ClockWatch, INTAKE_LOAD_PROFILES, certificates
+from qualification_postgres import ClockWatch, INTAKE_LOAD_PROFILES, certificates, remove_owned_workspace_identity
+from qualification_source_integrity import changed_sources
 
 repo = Path(__file__).resolve().parents[1]
 
@@ -165,7 +167,7 @@ def start(root, side, stack, *, pg, output, env, stopped, transport_denials):
 
 # The workload spawns dispatcher and client processes. Terminate the test's
 # private process group on timeout or interruption before stopping its DBs.
-def run_test(command, env, log):
+def run_test(command, env, log, *, timeout):
     with subprocess.Popen(
         command,
         env=env,
@@ -175,7 +177,7 @@ def run_test(command, env, log):
         start_new_session=True,
     ) as proc:
         try:
-            return proc.wait(timeout=270)
+            return proc.wait(timeout=timeout)
         finally:
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGTERM)
@@ -199,12 +201,43 @@ def main(argv=None):
     )
     parser.add_argument("--artifacts", type=Path, required=True)
     parser.add_argument("--profile", choices=("moderate", "high"), default="high")
+    parser.add_argument("--suite", choices=("intake", "authority", "journey"), default="intake")
     parser.add_argument("--split-status-pool", action="store_true",
                         help="Reserve four admission and four status connections instead of sharing eight")
     parser.add_argument("--parallel-intake-clients", action="store_true",
                         help="Split the same arrival schedule between two process-local event loops")
+    parser.add_argument("--journey-case", choices=("complete", "unknown", "failback"))
+    parser.add_argument("--browser-tools", type=Path)
+    parser.add_argument("--browser-executable", type=Path)
+    parser.add_argument("--browser-node", type=Path)
     args = parser.parse_args(argv)
     pg, security_source, pool_source = checked_inputs(args)
+    suite_env, identity_owner, suite_timeout = {}, None, 270
+    if args.suite == "intake":
+        file, selector = "test_order_intake.py", "logical-independent-servers or status_pool_saturation"
+    elif args.suite == "authority":
+        file, selector = "test_s3_authority_witness.py", None
+        keys = ("SOVA_TEST_S3_ENDPOINTS", "SOVA_TEST_S3_ROOT", "SOVA_TEST_S3_WRITERS")
+        suite_env = {key: os.environ.get(key, "") for key in keys}
+        if (not all(suite_env.values()) or not re.fullmatch(r"https?://127\.0\.0\.1:[0-9]{1,5}", suite_env[keys[0]])):
+            parser.error("Authority requires a single run-owned loopback object store")
+    else:
+        from qualification_workspace_oidc import OPTIMIZED_IMAGE
+
+        if (not args.journey_case or not args.browser_tools or not args.browser_node or not args.browser_executable
+                or not all(path.is_absolute() and path.is_file() for path in (
+                    args.browser_tools / "node_modules/playwright-core/index.mjs", args.browser_node, args.browser_executable))
+                or not (repo / "console/dist/workspace/index.html").is_file()
+                or os.environ.get("DOCKER_CONTEXT") != "desktop-linux"):
+            parser.error("Journey requires a case, built console, the local Docker context and exact Chromium/Playwright paths")
+        file, selector = "test_workspace_user_journey.py", args.journey_case
+        identity_owner = "workspace-journey-" + uuid4().hex
+        suite_timeout = 750
+        suite_env = {"DOCKER_CONTEXT": "desktop-linux", "SOVA_TEST_WORKSPACE_JOURNEY_OWNER": identity_owner,
+                     "SOVA_TEST_JOURNEY_KEYCLOAK_IMAGE": OPTIMIZED_IMAGE, "SOVA_TEST_JOURNEY_IDENTITY_SETUP": "realm-import",
+                     "SOVA_TEST_RECOVERY_BROWSER_TOOLS": str(args.browser_tools),
+                     "SOVA_TEST_RECOVERY_BROWSER_EXECUTABLE": str(args.browser_executable),
+                     "SOVA_TEST_RECOVERY_BROWSER_NODE": str(args.browser_node)}
     output = args.artifacts.resolve()
     output.mkdir(mode=0o700)
     os.umask(0o077)
@@ -216,7 +249,10 @@ def main(argv=None):
     env["PATH"] = str(pg) + ":" + env.get("PATH", "/usr/bin:/bin")
     stopped, transport_denials = {}, {}
     report = {
-        "runtime": "three independent PostgreSQL processes sharing one host",
+        "suite": args.suite,
+        "case": args.journey_case,
+        "runtime": "three independent PostgreSQL processes sharing one host" if args.suite == "intake"
+        else "one PostgreSQL server with isolated fixture databases on the host",
         "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip(),
         "architecture": platform.machine(),
         "host_os": platform.system(),
@@ -233,11 +269,22 @@ def main(argv=None):
         "stopped": stopped,
         "missing_client_certificate_denied": transport_denials,
     }
+    if identity_owner:
+        report["identity_owner"] = identity_owner
+        with args.browser_executable.open("rb") as executable:
+            report["browser_executable_sha256"] = file_digest(executable, "sha256").hexdigest()
+        report["browser_driver_lock_sha256"] = sha256((args.browser_tools / "package-lock.json").read_bytes()).hexdigest()
     sources = [repo / "tests" / path for path in (
         "qualification_native_postgres.py", "qualification_postgres.py", "qualification_source_integrity.py",
-        "integration/test_order_intake.py", "qualification_intake_client.py", "handoff_drive.py",
+        "integration/" + file, "qualification_intake_client.py", "handoff_drive.py",
     )]
     sources.extend(sorted(path for path in (repo / "src/sova").rglob("*") if path.suffix in {".py", ".sql"}))
+    if identity_owner:
+        sources.extend([repo / "tests" / path for path in (
+            "contract_world.py", "qualification_workspace_oidc.py", "qualification_imported_identity.py",
+            "qualification_runtime.py", "qualification_workspace_browser.mjs", "qualification_service.py", "qualification_worker.py",
+        )])
+        sources.extend(sorted(path for path in (repo / "console/dist").rglob("*") if path.is_file()))
     report["sources_sha256"] = {
         str(path.relative_to(repo)): sha256(path.read_bytes()).hexdigest() for path in sources
     }
@@ -252,6 +299,7 @@ def main(argv=None):
             ExitStack() as stack,
         ):
             root = Path(temp)
+            sides = ("control", "source", "target") if args.suite == "intake" else ("control",)
             servers = {
                 side: start(
                     root,
@@ -263,7 +311,7 @@ def main(argv=None):
                     stopped=stopped,
                     transport_denials=transport_denials,
                 )
-                for side in ("control", "source", "target")
+                for side in sides
             }
             local = env | {
                 "AWS_EC2_METADATA_DISABLED": "true",
@@ -278,20 +326,18 @@ def main(argv=None):
                     )
                 ),
                 "SOVA_TEST_POSTGRES_DSN": servers["control"],
-                "SOVA_TEST_ORDER_INDEPENDENT_SOURCE_DSN": servers["source"],
-                "SOVA_TEST_ORDER_INDEPENDENT_TARGET_DSN": servers["target"],
-                "SOVA_TEST_POSTGRES_REPLICATION_CONNINFO": servers["source"],
                 "SOVA_TEST_QUALIFICATION_ARTIFACTS": str(output),
-                "SOVA_TEST_INDEPENDENT_DISPATCHERS": "1",
-                "SOVA_TEST_INTAKE_ADMIN_POOL": "1",
-                "SOVA_TEST_INTAKE_CONTROL_POOL": "1",
-                "SOVA_TEST_CONTROL_POOL_PINNED": "1",
-                "SOVA_TEST_INTAKE_STORE_POOL": "1",
-                "SOVA_TEST_SPLIT_STATUS_POOL": "1" if args.split_status_pool else "0",
-                "SOVA_TEST_INDEPENDENT_INTAKE_CLIENT": "1",
-                "SOVA_TEST_PARALLEL_INTAKE_CLIENTS": "1" if args.parallel_intake_clients else "0",
-                "SOVA_TEST_INTAKE_LOAD_PROFILE": args.profile,
-            }
+            } | suite_env
+            if args.suite == "intake":
+                local.update(SOVA_TEST_ORDER_INDEPENDENT_SOURCE_DSN=servers["source"],
+                             SOVA_TEST_ORDER_INDEPENDENT_TARGET_DSN=servers["target"],
+                             SOVA_TEST_POSTGRES_REPLICATION_CONNINFO=servers["source"],
+                             SOVA_TEST_INDEPENDENT_DISPATCHERS="1", SOVA_TEST_INTAKE_ADMIN_POOL="1",
+                             SOVA_TEST_INTAKE_CONTROL_POOL="1", SOVA_TEST_CONTROL_POOL_PINNED="1",
+                             SOVA_TEST_INTAKE_STORE_POOL="1", SOVA_TEST_INDEPENDENT_INTAKE_CLIENT="1",
+                             SOVA_TEST_SPLIT_STATUS_POOL="1" if args.split_status_pool else "0",
+                             SOVA_TEST_PARALLEL_INTAKE_CLIENTS="1" if args.parallel_intake_clients else "0",
+                             SOVA_TEST_INTAKE_LOAD_PROFILE=args.profile)
             monitor = ClockWatch(servers["control"])
             monitor.start()
             try:
@@ -304,15 +350,23 @@ def main(argv=None):
                         "--tb=short",
                         "-p",
                         "no:cacheprovider",
-                        "tests/integration/test_order_intake.py",
-                        "-k",
-                        "logical-independent-servers or status_pool_saturation",
+                        "tests/integration/" + file,
+                        *(["-k", selector] if selector else []),
                         "--junitxml=" + str(output / "results.xml"),
                     ]
-                    report["pytest_exit_code"] = run_test(test, local, log)
+                    report["pytest_exit_code"] = run_test(test, local, log, timeout=suite_timeout)
             finally:
                 report["clock_checks"] = monitor.stop()
         report["database_files_removed"] = not root.exists()
+        report["passed"] = (report["pytest_exit_code"] == 0 and report["clock_checks"]["passed"]
+                            and report["database_files_removed"] and stopped == transport_denials
+                            and set(stopped) == set(sides) and all(stopped.values()))
+        if identity_owner and report["passed"]:
+            journey = json.loads((output / f"workspace-user-journey-{args.journey_case}.json").read_text())
+            identity = json.loads((output / f"workspace-user-journey-{args.journey_case}-identity.json").read_text())
+            report["passed"] = (journey["browser"].get("plan_workload_map_visible") is True
+                                and identity["run_id"].startswith("sova-journey-oidc-")
+                                and identity["container_removed"] and identity["network_removed"])
         result = output / "durable-order-independent-arrivals.json"
         if result.is_file():
             raw = result.read_bytes()
@@ -335,14 +389,20 @@ def main(argv=None):
                 and proof["example_contract"]["all_client_completions_within_budget"]
             )
     finally:
-        from qualification_source_integrity import changed_sources
-
+        if identity_owner:
+            try:
+                report["orphaned_identity_removed"] = remove_owned_workspace_identity(identity_owner)
+            except (RuntimeError, ValueError, KeyError, subprocess.CalledProcessError):
+                report["identity_cleanup_failed"] = True
+                report["passed"] = False
         changes = changed_sources(repo, report["sources_sha256"])
         report["source_changes_detected"] = changes
         if changes:
             report["met_example_budgets"] = False
+            report["passed"] = False
         (output / "run.json").write_text(json.dumps(report, indent=2) + "\n")
-    return 0 if report.get("met_example_budgets") else 1
+    passed = report.get("met_example_budgets") if args.suite == "intake" else report.get("passed")
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
