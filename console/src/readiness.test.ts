@@ -70,6 +70,31 @@ it("does not accept a pass without an evidence reference", () => {
   f.report.areas[0].requirements[0].result = "pass";
   expect(() => readiness(f, now)).toThrow();
 });
+it("requires a current artifact digest from the registered verifier for native passes", () => {
+  const f = {
+    ...fixture(),
+    evidence_boundary: "registered_program_signed_observations",
+  };
+  const req = f.report.areas[0].requirements[0];
+  f.report.areas[0].fully_verified = true;
+  Object.assign(f.catalog[0].requirements[0], { verifier: "http-readback-v1" });
+  Object.assign(req, { result: "pass", evidence_id: "observation" });
+  expect(() => readiness(f, now)).toThrow();
+  const proof = {
+    artifact_digest: "b".repeat(64),
+    verifier: "http-readback-v1",
+    observed_at: new Date(now - 1000).toISOString(),
+    valid_until: new Date(now + 9000).toISOString(),
+  };
+  Object.assign(req, { proof });
+  expect(() => readiness(f, now)).not.toThrow();
+  Object.assign(req, { proof: { ...proof, verifier: "unknown-verifier" } });
+  expect(() => readiness(f, now)).toThrow();
+  Object.assign(req, {
+    proof: { ...proof, valid_until: new Date(now + 5000).toISOString() },
+  });
+  expect(() => readiness(f, now)).toThrow();
+});
 it("rejects a changed gate or execution authority claim", () => {
   const f = fixture();
   f.report.areas[0].requirements[0].due_gate = 8;

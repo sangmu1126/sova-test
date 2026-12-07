@@ -81,6 +81,7 @@ def test_real_pkce_browser_reads_native_history(postgres_database, http_business
             h.start_api()
             config = {"origin": h.origin, "idpOrigin": idp["origin"], "user": idp["users"]["planner"],
                       "application": h.app, "tenant": h.tenant, "event": event_id, "program": program.fingerprint,
+                      "artifactDigest": artifact_digest,
                       "tools": os.environ["SOVA_TEST_RECOVERY_BROWSER_TOOLS"],
                       "executable": os.environ["SOVA_TEST_RECOVERY_BROWSER_EXECUTABLE"],
                       "directory": str(visible)}
@@ -95,6 +96,7 @@ def test_real_pkce_browser_reads_native_history(postgres_database, http_business
             assert report["pkce"] >= 1 and report["token_exchanges"] >= 1
             assert report["history_http_status"] == 200 and report["private_app_absent"]
             assert report["readiness_http_status"] == 200 and report["signed_readiness_visible"]
+            assert report["artifact_digest_visible"]
             assert report["logout_cleared"] and report["persistent_tokens_absent"]
             report.update(aws_vm_migration=False, operational_qualification=False,
                           fixture_events=True, fixture_inventory=True,

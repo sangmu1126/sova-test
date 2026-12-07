@@ -8,6 +8,12 @@ export interface ReadinessRequirement {
   result?: "pass" | "fail" | "unknown" | "not_applicable";
   evidence_id?: string | null;
   reason?: string;
+  proof?: {
+    artifact_digest: string;
+    verifier: string;
+    observed_at: string;
+    valid_until: string;
+  };
 }
 export interface ReadinessArea {
   id: string;
@@ -81,6 +87,31 @@ function areas(value: unknown): value is ReadinessArea[] {
   }
   return true;
 }
+
+function currentProof(
+  req: ReadinessRequirement,
+  catalog: ReadinessRequirement | undefined,
+  observed: number,
+  expires: number,
+) {
+  const p = req.proof;
+  return (
+    object(p) &&
+    typeof req.evidence_id === "string" &&
+    !!req.evidence_id &&
+    typeof p.artifact_digest === "string" &&
+    /^[a-f0-9]{64}$/.test(p.artifact_digest) &&
+    typeof p.verifier === "string" &&
+    !!p.verifier &&
+    p.verifier === catalog?.verifier &&
+    typeof p.observed_at === "string" &&
+    Date.parse(p.observed_at) <= observed &&
+    typeof p.valid_until === "string" &&
+    Date.parse(p.valid_until) >= expires &&
+    Date.parse(p.valid_until) > observed
+  );
+}
+
 export function readiness(value: unknown, now = Date.now()): Readiness {
   if (
     !object(value) ||
@@ -92,6 +123,7 @@ export function readiness(value: unknown, now = Date.now()): Readiness {
     return value as unknown as Readiness;
   const r = value.report;
   if (
+    value.status !== "connected" ||
     !object(r) ||
     r.status !== "assessment-only" ||
     r.execution_authorized !== false ||
@@ -111,6 +143,7 @@ export function readiness(value: unknown, now = Date.now()): Readiness {
     Date.parse(value.observed_at) > now + 1000 ||
     now - Date.parse(value.observed_at) > 12000 ||
     !Number.isFinite(Date.parse(value.expires_at)) ||
+    Date.parse(value.expires_at) <= Date.parse(value.observed_at) ||
     now >= Date.parse(value.expires_at)
   )
     throw new ApiError("현재 이전 계획의 근거를 확인하지 못했습니다.");
@@ -118,6 +151,10 @@ export function readiness(value: unknown, now = Date.now()): Readiness {
     value.catalog.flatMap((a) => a.requirements.map((r) => [r.id, r] as const)),
   );
   const actual = r.areas.flatMap((a) => a.requirements);
+  const observed = Date.parse(value.observed_at);
+  const expires = Date.parse(value.expires_at);
+  const native =
+    value.evidence_boundary === "registered_program_signed_observations";
   if (
     actual.length !== expected.size ||
     actual.some(
@@ -128,7 +165,10 @@ export function readiness(value: unknown, now = Date.now()): Readiness {
           String(req.result),
         ) ||
         ((req.result === "pass" || req.result === "not_applicable") &&
-          (typeof req.evidence_id !== "string" || !req.evidence_id)),
+          (typeof req.evidence_id !== "string" || !req.evidence_id)) ||
+        ((req.proof !== undefined ||
+          (native && (req.result === "pass" || req.result === "fail"))) &&
+          !currentProof(req, expected.get(req.id), observed, expires)),
     ) ||
     r.carry_forward.some((id) => typeof id !== "string" || !expected.has(id)) ||
     r.areas.some(

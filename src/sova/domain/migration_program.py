@@ -411,6 +411,19 @@ def bind_program_observation(program, contract_sha256, obligation_id, observatio
     }
 
 
+def matches_program_observation(document, program_sha256, contract_sha256, obligation_id):
+    return (
+        type(document) is dict
+        and set(document) == {"artifact_type", "program_sha256", "contract_sha256", "obligation_id", "observation"}
+        and document["artifact_type"] == "migration_program_observation_v1"
+        and document["program_sha256"] == program_sha256
+        and document["contract_sha256"] == contract_sha256
+        and document["obligation_id"] == obligation_id
+        and type(document["observation"]) is dict
+        and bool(document["observation"])
+    )
+
+
 def six_area_catalog():
     """Public definitions, never environment facts or execution qualification."""
     return [

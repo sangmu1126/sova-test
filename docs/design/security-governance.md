@@ -50,3 +50,5 @@ Secret은 값 대신 참조를 기록하고 workload별 최소 접근·회전·�
 테넌트 범위와 원문 해시를 읽을 때 다시 확인한다. 최신 기록의 원문이 없거나 다른 출발지·계약·의무를 검증했으면 해당 항목을 미확인으로 표시한다. 그보다 오래된 통과 기록은 이 판정에 쓰지 않는다. 다른 변경이 없는 별도 의무의 판정은 유지한다. 콘솔은 관측 본문을 표시하지 않는다.
 
 TLS PostgreSQL에서 같은 목적지의 다른 출발지 관측, 계약·의무 불일치, 원문 없는 최신 서명, 서명자 회수, 정상 새 근거 재검증을 확인했다. Chromium·Keycloak 브라우저 시험 11개도 통과했다. 시험에는 통제된 관측 자료를 사용했다. `local-dev-records/sova-native-program-artifact-20261207-b`와 `local-dev-records/sova-native-program-artifact-browser-20261207-a`에 실행과 정리 기록을 보존했다.
+
+운영 콘솔에서 현재 확인된 검증 근거의 SHA-256, 검증기 버전, 관측 시각을 직접 확인할 수 있다. 등록 목록의 검증기와 다르거나 근거가 보고서보다 먼저 만료되면 해당 응답을 통과로 표시하지 않는다. TLS PostgreSQL과 Chromium·Keycloak을 사용한 시험 11개에서 원문 해시 표시, 다른 앱의 기록 비표시, 로그아웃 뒤 화면 정리를 확인했다. 기록과 화면은 `local-dev-records/sova-program-visible-proof-20261207-b`에 있다.

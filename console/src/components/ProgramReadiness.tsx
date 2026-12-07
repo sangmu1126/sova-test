@@ -124,9 +124,21 @@ export function ProgramReadiness({
                         <small>
                           G{req.due_gate} ·{" "}
                           {req.evidence_id || "연결된 검증 근거 없음"}
-                          {current && req.reason === "independent_exemption_unverified" &&
+                          {current &&
+                            req.reason === "independent_exemption_unverified" &&
                             " · 적용 제외 승인 확인 필요"}
                         </small>
+                        {current && req.proof && (
+                          <small>
+                            검증기 {req.proof.verifier} · 관측{" "}
+                            {new Date(req.proof.observed_at).toLocaleString(
+                              "ko-KR",
+                            )}
+                            <br />
+                            근거 SHA-256{" "}
+                            <code>{req.proof.artifact_digest}</code>
+                          </small>
+                        )}
                       </span>
                     </li>
                   ))}

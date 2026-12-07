@@ -46,12 +46,15 @@ try {
   const readinessResponse = await readiness;
   const observation = await readinessResponse.json();
   if (readinessResponse.status() !== 200 || observation.report?.program_digest !== c.program ||
-      observation.report.execution_authorized !== false) throw new Error("Native program not bound");
+      observation.report.execution_authorized !== false ||
+      !observation.report.areas.flatMap(area => area.requirements).some(row => row.proof?.artifact_digest === c.artifactDigest))
+    throw new Error("Native program or artifact not bound");
   const region = page.getByRole("region", { name: "여섯 영역 검증 의무" });
   await region.getByText(/^1 \/ \d+ 검증 통과$/).waitFor();
   await region.locator("article").filter({ has: page.getByRole("heading", { name: "앱·데이터 이전과 복구" }) })
     .locator("summary").click();
   await region.getByText(/browser-target-http-proof/).waitFor();
+  await region.getByText(c.artifactDigest, { exact: true }).waitFor();
   const storage = await page.evaluate(() => [...Object.entries(localStorage), ...Object.entries(sessionStorage)]);
   if (storage.some(([k, v]) => /access_token|refresh_token|id_token/.test(v) || k.startsWith("oidc.user:"))) throw new Error("Persistent token");
   if (errors) throw new Error("Browser error");
@@ -61,7 +64,7 @@ try {
   await page.getByRole("button", { name: "로그인", exact: true }).waitFor();
   if (await page.getByText(c.event, { exact: true }).count()) throw new Error("History remained after logout");
   console.log(JSON.stringify({ pkce, token_exchanges: tokenExchanges, history_http_status: response.status(),
-    readiness_http_status: readinessResponse.status(), signed_readiness_visible: true,
+    readiness_http_status: readinessResponse.status(), signed_readiness_visible: true, artifact_digest_visible: true,
     private_app_absent: true, persistent_tokens_absent: true, logout_cleared: true, page_errors: errors }));
 } catch {
   await writeFile(join(c.directory, "failure.json"), JSON.stringify({ phase, errors }), { mode: 0o600 });

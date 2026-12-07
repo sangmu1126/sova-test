@@ -12,7 +12,7 @@ from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
 from sova.domain.contracts import ContractError, digest, identifier, utc
 from sova.domain.evidence import Gate
 from sova.domain.json_documents import json_document
-from sova.domain.migration_program import AREA_TITLES, MigrationArea, six_area_catalog
+from sova.domain.migration_program import AREA_TITLES, MigrationArea, matches_program_observation, six_area_catalog
 from sova.ports.plans import RecordNotFound
 from sova_security.adapters.signed_evidence_codec import decode_envelope
 
@@ -69,19 +69,8 @@ def _bound_artifact(record, obligation_id, artifact, spec):
         return False
     if sha256(artifact.encode()).hexdigest() != record.artifact_digest:
         return False
-    document = json_document(artifact, 65536)
-    if type(document) is not dict or set(document) != {
-        "artifact_type", "program_sha256", "contract_sha256", "obligation_id", "observation"
-    }:
-        return False
-    return (
-        document["artifact_type"] == "migration_program_observation_v1"
-        and document["program_sha256"] == spec["program_sha256"]
-        and document["contract_sha256"] == spec["contract_sha256"]
-        and document["obligation_id"] == obligation_id
-        and type(document["observation"]) is dict
-        and bool(document["observation"])
-    )
+    return matches_program_observation(json_document(artifact, 65536), spec["program_sha256"],
+                                       spec["contract_sha256"], obligation_id)
 
 
 def _envelopes(lifecycle, application, channels, spec):
@@ -160,9 +149,20 @@ def read_program_observation(lifecycle, registrations, application, spec, *, clo
                     continue
         # Cap the UI's lifetime at the first accepted evidence or trust expiry.
         report = program.assess(tuple(verified), Gate.POSTFLIGHT, now=finish)
-        listed = {row["evidence_id"] for area in report["areas"] for row in area["requirements"]}
+        listed = {record.evidence_id: record for record in verified if record.observed_at <= finish < record.valid_until}
+        proof_expirations = []
+        for area in report["areas"]:
+            for row in area["requirements"]:
+                if (record := listed.get(row["evidence_id"])) is not None:
+                    row["proof"] = {
+                        "artifact_digest": record.artifact_digest,
+                        "verifier": record.verifier_version,
+                        "observed_at": record.observed_at.isoformat(),
+                        "valid_until": record.valid_until.isoformat(),
+                    }
+                    proof_expirations.append(record.valid_until)
         expiry = min(program.valid_until, now + timedelta(seconds=10),
-                     *(record.valid_until for record in verified if record.evidence_id in listed and finish < record.valid_until),
+                     *proof_expirations,
                      *(change.trust.valid_until for change in trusts.values() if finish < change.trust.valid_until))
         if finish >= expiry:
             return unavailable()
