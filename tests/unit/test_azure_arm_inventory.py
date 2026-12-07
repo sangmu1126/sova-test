@@ -10,7 +10,8 @@ import httpx
 import pytest
 
 from sova.adapters.azure_arm_inventory import (
-    API_VERSION, ARM_SCOPE, FOUNDRY_ACCOUNT_KIND, AzureArmBinding, AzureArmInventory, AzureResourceKind,
+    API_VERSION, ARM_SCOPE, DIAGNOSTIC_API_VERSION, DIAGNOSTIC_KIND, FOUNDRY_ACCOUNT_KIND,
+    AzureArmBinding, AzureArmInventory, AzureResourceKind,
 )
 from sova.domain.contracts import ContractError, ResourceScope, canonical_json
 
@@ -73,7 +74,9 @@ def test_projects_only_registered_azure_declarations(azure_scope, now, kind):
                   "template": {"containers": [{"image": "registry.azurecr.io/app@sha256:" + "a" * 64}]},
                   "backup": {"backupRetentionDays": 10}, "authConfig": {"passwordAuth": "Disabled"},
                   "network": {"publicNetworkAccess": "Disabled"}, "supportsHttpsTrafficOnly": True,
-                  "allowBlobPublicAccess": False, "allowSharedKeyAccess": False, "minimumTlsVersion": "TLS1_2"}
+                  "allowBlobPublicAccess": False, "allowSharedKeyAccess": False, "minimumTlsVersion": "TLS1_2",
+                  "enableRbacAuthorization": True, "enablePurgeProtection": False,
+                  "accessPolicies": [{"secret": "private-credential"}]}
     authority = []
     port, fetched, requests = reader(binding, now, properties=properties,
                                    authorize=lambda actor, subject: authority.append((actor, subject)))
@@ -91,9 +94,63 @@ def test_projects_only_registered_azure_declarations(azure_scope, now, kind):
     elif kind is AzureResourceKind.POSTGRESQL:
         assert report["declarations"]["password_authentication"] == "Disabled"
         assert report["declarations"]["geo_redundant_backup"] is None
+    elif kind is AzureResourceKind.KEY_VAULT:
+        assert report["declarations"]["data_plane_rbac"] is True
+        assert report["declarations"]["purge_protection"] is False
+        assert report["declarations"]["soft_delete"] is None
     else:
         assert report["declarations"]["public_blob_access"] is False
         assert report["declarations"]["network_default_action"] is None
+
+
+@pytest.mark.parametrize("mode", ["current", "other-workspace", "wrong-parent", "disallowed-before-child", "malformed"])
+def test_key_vault_diagnostic_scope_and_redaction(azure_scope, now, mode):
+    workspace = f"/subscriptions/{SUBSCRIPTION}/resourceGroups/{GROUP}/providers/Microsoft.OperationalInsights/workspaces/private-logs"
+    binding = replace(azure_scope(AzureResourceKind.KEY_VAULT), diagnostic_name="audit-export", diagnostic_workspace_id=workspace)
+    paths = []
+    authority = []
+
+    def authorize(*_):
+        authority.append(True)
+        return not (mode == "disallowed-before-child" and len(authority) == 3)
+
+    async def get(request):
+        assert request.method == "GET" and request.url.host == "management.azure.com"
+        paths.append((request.url.path, request.url.params["api-version"]))
+        if request.url.path == binding.resource_id:
+            return httpx.Response(200, stream=Body(json.dumps({"id": binding.resource_id, "type": str(binding.kind),
+                "location": "East US", "properties": {"publicNetworkAccess": "Disabled", "enableSoftDelete": True,
+                    "softDeleteRetentionInDays": 45, "enablePurgeProtection": True, "networkAcls": {
+                        "defaultAction": "Deny", "bypass": "None", "ipRules": ["private-addresses"]}}}).encode()))
+        assert request.url.path == binding.diagnostic_id
+        returned_id = binding.diagnostic_id if mode != "wrong-parent" else binding.diagnostic_id.replace(binding.name, "different-vault")
+        properties = {"workspaceId": workspace if mode != "other-workspace" else workspace + "-wrong",
+                      "logs": [{"category": "AuditEvent", "enabled": "true" if mode == "malformed" else True}],
+                      "storageAccountId": "private-archive"}
+        return httpx.Response(200, stream=Body(json.dumps({"id": returned_id, "type": DIAGNOSTIC_KIND,
+                                                          "properties": properties}).encode()))
+
+    credential = SimpleNamespace(get_token=lambda scope: SimpleNamespace(token="s" * 32, expires_on=int(now.timestamp()) + 600))
+    port = AzureArmInventory(credential=credential, authorize=authorize, clock=lambda: now, transport=httpx.MockTransport(get))
+    primary = (binding.resource_id, API_VERSION[binding.kind])
+    child = (binding.diagnostic_id, DIAGNOSTIC_API_VERSION)
+    if mode in {"wrong-parent", "disallowed-before-child"}:
+        with pytest.raises(ContractError):
+            port.collect("auditor", binding)
+        assert paths == ([primary] if mode == "disallowed-before-child" else [primary, child])
+        return
+    result = port.collect("auditor", binding)
+    assert paths == [primary, child]
+    assert result["declarations"]["soft_delete_retention_days"] == 45
+    assert result["declarations"]["diagnostics"] == {
+        "api_version": DIAGNOSTIC_API_VERSION,
+        "audit_event_enabled": None if mode == "malformed" else True,
+        "workspace_matches_registration": mode != "other-workspace",
+        "additional_destination_configured": True,
+        "delivery_verified": False,
+    }
+    assert not result["authorizes_execution"]
+    assert all(value not in repr(result) for value in ("private-logs", "private-archive", "private-addresses"))
 
 
 @pytest.mark.parametrize("mode", ["other-resource", "wrong-region", "redirect", "oversize"])
@@ -179,13 +236,20 @@ def test_foundry_rejects_unbound_responses_and_rechecks_before_child(foundry, no
     assert len(calls) == count
 
 
-def test_azure_cli_reads_only_the_pinned_private_registration(azure_scope, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("kind", [AzureResourceKind.STORAGE_ACCOUNT, AzureResourceKind.KEY_VAULT])
+def test_azure_cli_reads_only_the_pinned_private_registration(azure_scope, tmp_path, monkeypatch, capsys, kind):
     from sova.interfaces.cli import main
 
     now = datetime.now(UTC)
-    binding = replace(azure_scope(AzureResourceKind.STORAGE_ACCOUNT), valid_until=now + timedelta(minutes=2))
+    binding = replace(azure_scope(kind), valid_until=now + timedelta(minutes=2))
+    if kind is AzureResourceKind.KEY_VAULT:
+        workspace = f"/subscriptions/{SUBSCRIPTION}/resourceGroups/{GROUP}/providers/Microsoft.OperationalInsights/workspaces/target-logs"
+        binding = replace(binding, diagnostic_name="audit-export", diagnostic_workspace_id=workspace)
     doc = {"version": 1, **asdict(binding), "kind": str(binding.kind), "valid_until": binding.valid_until.isoformat()}
     del doc["account"]
+    diagnostic_name, diagnostic_workspace_id = doc.pop("diagnostic_name"), doc.pop("diagnostic_workspace_id")
+    if diagnostic_name:
+        doc["diagnostics"] = {"name": diagnostic_name, "workspace_resource_id": diagnostic_workspace_id}
     path, token = tmp_path / "azure.json", tmp_path / "arm-token.json"
     path.write_text(canonical_json(doc))
     token.write_text(json.dumps({"scope": ARM_SCOPE, "token": "s" * 32, "expires_on": int(now.timestamp()) + 60}))
@@ -196,7 +260,7 @@ def test_azure_cli_reads_only_the_pinned_private_registration(azure_scope, tmp_p
     async def response(_, actual, secret, _budget, _reauthorize):
         assert actual == binding and secret == "s" * 32
         called.append(actual)
-        return {"id": binding.resource_id, "type": str(binding.kind), "location": binding.region, "properties": {}}, None
+        return {"id": binding.resource_id, "type": str(binding.kind), "location": binding.region, "properties": {}}, None, None
 
     monkeypatch.setattr(AzureArmInventory, "_get", response)
     pin = hashlib.sha256(path.read_bytes()).hexdigest()

@@ -78,3 +78,11 @@ S3 선택은 명시적 환경 설정이며 bucket owner·동일 계정/리전의
 | Storage Account | 공개 네트워크·Blob·공유 키 허용, HTTPS 강제, 최소 TLS, 네트워크 기본 동작 |
 
 누락된 설정은 미확인으로 남긴다. 응답에서 시크릿·태그·실제 인증값·서비스 URL을 반환하지 않는다. 합성 응답으로 다른 경로·범위, 리디렉션, 초과 크기, 권한 회수를 거부하고 비밀 값이 결과에 포함되지 않는 것을 시험했다. Azure 리소스에 실제로 접속한 검증은 별도다. 운영 자격에는 테넌트 전용 읽기 역할, 실제 정상·거부 요청, 앱의 기능·데이터·복구 검증이 필요하다. 이 출력은 설정 관측이며 이전 실행 권한을 만들지 않는다. [Container Apps API](https://learn.microsoft.com/en-us/rest/api/resource-manager/containerapps/container-apps/get?view=rest-resource-manager-containerapps-2025-07-01) · [PostgreSQL API](https://learn.microsoft.com/en-us/rest/api/postgresql/servers?view=rest-postgresql-2024-08-01) · [Storage API](https://learn.microsoft.com/en-us/rest/api/storagerp/storage-accounts/get-properties?view=rest-storagerp-2025-08-01)
+
+### Key Vault의 시크릿·감사 기능 조사
+
+`discover-azure-arm`에 `Microsoft.KeyVault/vaults`를 등록하면 Azure의 조회 API에서 데이터 접근 RBAC, 공개 네트워크, 방화벽 기본 동작, 신뢰 서비스 예외, 삭제 보존·완전 삭제 보호 설정을 읽는다. 필드가 없거나 알 수 없는 값이면 미확인으로 남긴다. 데이터 API를 호출하거나 시크릿·키·접근 정책 본문을 반환하지 않는다. [Vaults Get](https://learn.microsoft.com/en-us/rest/api/keyvault/keyvault/vaults/get?view=rest-keyvault-keyvault-2024-11-01)
+
+감사 설정도 조사하려면 같은 등록에 `diagnostics.name`과 같은 구독의 `diagnostics.workspace_resource_id`를 넣는다. 등록된 Key Vault의 정확한 하위 설정을 GET으로 확인한다. `AuditEvent`나 해당 카테고리 그룹의 활성 여부, 지정한 Log Analytics 워크스페이스와의 일치 여부, 추가 전송 대상 존재 여부만 기록한다. 다른 테넌트에서 온 값이나 설정 조회만으로 감사 배달을 통과시키지 않는다. [Diagnostic Settings Get](https://learn.microsoft.com/en-us/rest/api/monitor/diagnostic-settings/get?view=rest-monitor-2021-05-01-preview) · [Key Vault 로그 카테고리](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/supported-logs/microsoft-keyvault-vaults-logs)
+
+합성 ARM 응답을 사용한 23개 시험에서 등록 파일 지문, 주소 바꿔치기 거부, 중간 권한 회수, 다른 워크스페이스 표시, 규칙·식별자 비노출을 확인했다. 운영 자격에는 실제 앱 권한의 허용·다른 앱 권한의 거부, 키 회전·복원, 실제 감사 이벤트가 지정 저장소에서 조회되는지 시험해야 한다.

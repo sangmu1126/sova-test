@@ -18,6 +18,7 @@ class AzureResourceKind(StrEnum):
     CONTAINER_APP = "Microsoft.App/containerApps"
     POSTGRESQL = "Microsoft.DBforPostgreSQL/flexibleServers"
     STORAGE_ACCOUNT = "Microsoft.Storage/storageAccounts"
+    KEY_VAULT = "Microsoft.KeyVault/vaults"
     FOUNDRY_DEPLOYMENT = "Microsoft.CognitiveServices/accounts/deployments"
 
 
@@ -25,15 +26,22 @@ API_VERSION = {
     AzureResourceKind.CONTAINER_APP: "2025-07-01",
     AzureResourceKind.POSTGRESQL: "2024-08-01",
     AzureResourceKind.STORAGE_ACCOUNT: "2025-08-01",
+    AzureResourceKind.KEY_VAULT: "2024-11-01",
     AzureResourceKind.FOUNDRY_DEPLOYMENT: "2025-06-01",
 }
 _NAMES = {
     AzureResourceKind.CONTAINER_APP: r"[a-z][a-z0-9-]{0,30}[a-z0-9]|[a-z]",
     AzureResourceKind.POSTGRESQL: r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]",
     AzureResourceKind.STORAGE_ACCOUNT: r"[a-z0-9]{3,24}",
+    AzureResourceKind.KEY_VAULT: r"(?![a-z0-9-]*--)[a-z][a-z0-9-]{1,22}[a-z0-9]",
     AzureResourceKind.FOUNDRY_DEPLOYMENT: r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]|[A-Za-z0-9]",
 }
 FOUNDRY_ACCOUNT_KIND = "Microsoft.CognitiveServices/accounts"
+DIAGNOSTIC_KIND = "Microsoft.Insights/diagnosticSettings"
+DIAGNOSTIC_API_VERSION = "2021-05-01-preview"
+_SUBSCRIPTION_ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+_WORKSPACE_ID = (rf"/subscriptions/{_SUBSCRIPTION_ID}/resourceGroups/[A-Za-z0-9_.()-]{{1,90}}"
+                 r"/providers/Microsoft\.OperationalInsights/workspaces/[A-Za-z0-9][A-Za-z0-9-]{2,61}[A-Za-z0-9]")
 _FOUNDRY_PROCESSING = {
     "GlobalStandard": "global", "GlobalProvisionedManaged": "global", "GlobalBatch": "global",
     "DataZoneStandard": "provider_data_zone", "DataZoneProvisionedManaged": "provider_data_zone",
@@ -71,11 +79,13 @@ class AzureArmBinding:
     region: str
     valid_until: datetime
     account: str | None = None
+    diagnostic_name: str | None = None
+    diagnostic_workspace_id: str | None = None
 
     def __post_init__(self):
         if (not isinstance(self.scope, ResourceScope) or not isinstance(self.kind, AzureResourceKind)
                 or type(self.subscription) is not str
-                or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", self.subscription)
+                or not re.fullmatch(_SUBSCRIPTION_ID, self.subscription)
                 or self.subscription.replace("-", "") == "0" * 32
                 or type(self.resource_group) is not str or not re.fullmatch(r"[A-Za-z0-9_.()-]{1,90}", self.resource_group)
                 or self.resource_group.endswith(".")
@@ -87,6 +97,12 @@ class AzureArmBinding:
                 raise ContractError("An exact Foundry parent account is required")
         elif self.account is not None:
             raise ContractError("An account name is allowed only for a Foundry deployment")
+        if self.diagnostic_name is not None or self.diagnostic_workspace_id is not None:
+            if (self.kind is not AzureResourceKind.KEY_VAULT
+                    or type(self.diagnostic_name) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", self.diagnostic_name)
+                    or type(self.diagnostic_workspace_id) is not str or not re.fullmatch(_WORKSPACE_ID, self.diagnostic_workspace_id, re.I)
+                    or self.diagnostic_workspace_id.split("/")[2].lower() != self.subscription):
+                raise ContractError("Key Vault diagnostics require an explicit name and same-subscription workspace")
         if self.scope.resource_id != self.resource_id:
             raise ContractError("Azure scope resource ID must match its registered ARM path")
         object.__setattr__(self, "valid_until", utc(self.valid_until))
@@ -100,6 +116,10 @@ class AzureArmBinding:
     @property
     def account_id(self):
         return f"/subscriptions/{self.subscription}/resourceGroups/{self.resource_group}/providers/{FOUNDRY_ACCOUNT_KIND}/{self.account}"
+
+    @property
+    def diagnostic_id(self):
+        return f"{self.resource_id}/providers/{DIAGNOSTIC_KIND}/{self.diagnostic_name}"
 
 
 def _mapping(value):
@@ -181,6 +201,18 @@ def _facts(kind, properties):
             "geo_redundant_backup": _enum(backup.get("geoRedundantBackup"), "Enabled", "Disabled"),
             "ha_mode": _enum(_mapping(properties.get("highAvailability")).get("mode"), "Disabled", "SameZone", "ZoneRedundant"),
         }
+    if kind is AzureResourceKind.KEY_VAULT:
+        days = properties.get("softDeleteRetentionInDays")
+        network = _mapping(properties.get("networkAcls"))
+        return {
+            "data_plane_rbac": _explicit_bool(properties.get("enableRbacAuthorization")),
+            "public_network_access": _enum(properties.get("publicNetworkAccess"), "Enabled", "Disabled", "SecuredByPerimeter"),
+            "network_default_action": _enum(network.get("defaultAction"), "Allow", "Deny"),
+            "trusted_service_bypass": _enum(network.get("bypass"), "AzureServices", "None"),
+            "soft_delete": _explicit_bool(properties.get("enableSoftDelete")),
+            "purge_protection": _explicit_bool(properties.get("enablePurgeProtection")),
+            "soft_delete_retention_days": days if type(days) is int and 7 <= days <= 90 else None,
+        }
     return {
         "public_network_access": _enum(properties.get("publicNetworkAccess"), "Enabled", "Disabled", "SecuredByPerimeter"),
         "https_only": _explicit_bool(properties.get("supportsHttpsTrafficOnly")),
@@ -188,6 +220,27 @@ def _facts(kind, properties):
         "shared_key_access": _explicit_bool(properties.get("allowSharedKeyAccess")),
         "minimum_tls": _enum(properties.get("minimumTlsVersion"), "TLS1_0", "TLS1_1", "TLS1_2"),
         "network_default_action": _enum(_mapping(properties.get("networkAcls")).get("defaultAction"), "Allow", "Deny"),
+    }
+
+
+def _diagnostic_facts(properties, binding):
+    logs = properties.get("logs")
+    selected = None
+    if type(logs) is list and len(logs) <= 64 and all(
+        type(item) is dict and type(item.get("enabled")) is bool
+        and any(type(item.get(key)) is str and item[key] for key in ("category", "categoryGroup")) for item in logs
+    ):
+        selected = any(item["enabled"] and (item.get("category") == "AuditEvent"
+                       or item.get("categoryGroup") in ("audit", "allLogs")) for item in logs)
+    workspace = properties.get("workspaceId")
+    return {
+        "api_version": DIAGNOSTIC_API_VERSION,
+        "audit_event_enabled": selected,
+        "workspace_matches_registration": (workspace.casefold() == binding.diagnostic_workspace_id.casefold()
+                                           if type(workspace) is str else None),
+        "additional_destination_configured": any(bool(properties.get(key)) for key in (
+            "storageAccountId", "eventHubAuthorizationRuleId", "serviceBusRuleId", "marketplacePartnerId")),
+        "delivery_verified": False,
     }
 
 
@@ -201,9 +254,9 @@ class AzureArmInventory:
     async def _get(self, binding, token, seconds, reauthorize):
         import httpx
 
-        async def get(client, path):
+        async def get(client, path, version=API_VERSION[binding.kind]):
             async with client.stream("GET", ARM_ORIGIN + path,
-                params={"api-version": API_VERSION[binding.kind]},
+                params={"api-version": version},
                 headers={"authorization": "Bearer " + token, "accept": "application/json", "accept-encoding": "identity"}) as response:
                 if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
                     raise ContractError("Registered Azure inventory request unavailable")
@@ -225,7 +278,14 @@ class AzureArmInventory:
                     if _enum(parent.get("kind"), "AIServices", "OpenAI") is None:
                         raise ContractError("Registered parent is not a Foundry model account")
                     reauthorize()
-                return await get(client, binding.resource_id), account
+                response = await get(client, binding.resource_id)
+                diagnostics = None
+                if binding.diagnostic_name is not None:
+                    _resource_properties(response, identity=binding.resource_id, kind=binding.kind, region=binding.region)
+                    reauthorize()
+                    settings = await get(client, binding.diagnostic_id, DIAGNOSTIC_API_VERSION)
+                    diagnostics = _resource_properties(settings, identity=binding.diagnostic_id, kind=DIAGNOSTIC_KIND)
+                return response, account, diagnostics
 
     def collect(self, actor, binding):
         import httpx
@@ -257,7 +317,7 @@ class AzureArmInventory:
 
         try:
             budget = min(12, expires - start.timestamp(), (binding.valid_until - start).total_seconds())
-            response, account = asyncio.run(self._get(binding, credential, budget, reauthorize))
+            response, account, diagnostics = asyncio.run(self._get(binding, credential, budget, reauthorize))
         except (httpx.HTTPError, OSError, UnicodeError):
             raise ContractError("Azure inventory could not be read within the authorized connection") from None
         finish = reauthorize()
@@ -271,4 +331,6 @@ class AzureArmInventory:
                   "assurance": "provider_configuration", "authorizes_execution": False,
                   "declarations": _foundry_facts(response, properties, account) if account is not None
                   else _facts(binding.kind, properties)}
+        if diagnostics is not None:
+            result["declarations"]["diagnostics"] = _diagnostic_facts(diagnostics, binding)
         return result | {"observation_sha256": hashlib.sha256(canonical_json(result).encode()).hexdigest()}
