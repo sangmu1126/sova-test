@@ -16,16 +16,16 @@ from sova.qualification.postgres_orders import observe_orders
 
 
 @contextmanager
-def serve(app, *, certificate=None, key=None):
+def serve(app, *, certificate=None, key=None, lifespan=False):
     """A real TCP listener on an OS-assigned loopback port, not TestClient."""
     if (certificate is None) != (key is None):
         raise ValueError("Both TLS certificate and key are required")
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     sock.listen(128)
-    server = uvicorn.Server(uvicorn.Config(app, log_level="critical", access_log=False, lifespan="off",
+    server = uvicorn.Server(uvicorn.Config(app, log_level="critical", access_log=False, lifespan="on" if lifespan else "off",
         ssl_certfile=str(certificate) if certificate else None, ssl_keyfile=str(key) if key else None,
-        proxy_headers=False))
+        proxy_headers=False, timeout_graceful_shutdown=5))
     thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
     thread.start()
     try:

@@ -19,7 +19,7 @@ from sova.adapters.postgres_offline_copy import PostgresOfflineCopyAdapter
 from sova.adapters.postgres_operations import PostgresOperationRepository
 from sova.application.effects import EffectExecutor, UncertainEffect
 from sova.application.execution_recovery import ExecutionRecovery
-from sova.domain.contracts import EffectStatus
+from sova.domain.contracts import ContractError, EffectStatus
 from sova.domain.evidence import VerificationResult
 from sova.domain.execution import QuiescenceProof, pending_digest
 from sova.domain.handoff_authority import EffectOutcome, HandoffState
@@ -188,8 +188,13 @@ def drive(h, revision, plan, *, adapter, probes, other_db, scratch_db, operation
                        artifact_digest=artifact_digest(observation),
                        obligation=next(o for o in plan.obligations if o.obligation_id == oid),
                        revisions=plan.revisions)
-        record = h["coordinator"].advance_from_ledger(revision, plan, effect=effect,
-                                                      actor_id="coordinator")
+        try:
+            record = h["coordinator"].advance_from_ledger(revision, plan, effect=effect,
+                                                          actor_id="coordinator")
+        except ContractError as exc:
+            failed = [key for key, _ in observed.get("failed", ())]
+            exc.add_note(f"Test handoff step: {op['kind']}. Measured failed obligation IDs: {failed!r}")
+            raise
         if record.state == HandoffState.SAFE_HOLD:
             break
     # This executor is done; ownership is released only with no unresolved effect.

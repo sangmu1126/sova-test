@@ -165,7 +165,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True, help="Full cached sha256 image ID; no tag or automatic pull")
     parser.add_argument("--security-source", type=Path, required=True)
-    parser.add_argument("--pool-source", type=Path, help="Private pinned psycopg_pool source for pool suite only")
+    parser.add_argument("--pool-source", type=Path, help="Pinned psycopg_pool source for pool suites or arrivals comparison")
     parser.add_argument("--artifacts", type=Path, required=True, help="New private output directory")
     parser.add_argument("--suite", choices=("requests", "arrivals", "ai", "protection", "telemetry", "security-patch", "service", "runtime", "worker", "startup", "pods", "pod-http", "authority", "bootstrap", "clocks", "backpressure", "restore", "timing", "profile", "pool", "pool-lifecycle", "settlement", "physical-recovery", "control-restore", "journey", "history"), default="requests",
                         help="MQ-02, service, runtime API, or worker process/fault qualification checks")
@@ -219,8 +219,10 @@ def main():
     if args.aws_recovery_service_process and (
             not args.aws_recovery_artifacts or args.aws_recovery_lose_promotion_reply):
         parser.error("The service-process recovery trial requires its own disposable AWS run")
-    if (args.suite in ('pool', 'pool-lifecycle')) != (args.pool_source is not None):
-        parser.error('Only the pool suites require --pool-source')
+    if args.suite in ('pool', 'pool-lifecycle') and args.pool_source is None:
+        parser.error('The pool suites require --pool-source')
+    if args.pool_source and args.suite not in ('pool', 'pool-lifecycle', 'arrivals'):
+        parser.error('The pool source is only used by pool suites and arrivals')
     if args.pool_source and not (args.pool_source / 'psycopg_pool-3.3.3.dist-info/METADATA').is_file():
         parser.error('Pinned psycopg_pool 3.3.3 installation required')
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", args.image):
@@ -261,7 +263,10 @@ def main():
              "tests/integration/test_order_http_handoff.py"]
     if args.suite == "arrivals":
         tests = ["tests/integration/test_order_arrivals.py"]
-        measured_sources.append(root / tests[-1])
+        measured_sources.extend([root / tests[-1], root / "tests/handoff_drive.py", root / "tests/handoff_support.py",
+                                 root / "tests/postgres_business.py", root / "tests/qualification_pool.py",
+                                 root / "src/sova/adapters/postgres_handoff_probes.py",
+                                 root / "src/sova/adapters/postgres_logical_replication.py"])
     if args.suite == "ai":
         tests = ["tests/integration/test_hosted_ai_text.py", "tests/security/unit/test_ai_residency.py"]
         measured_sources.extend([*(root / test for test in tests), root / "src/sova/adapters/ai_text_routes.py",
@@ -539,6 +544,15 @@ def main():
                        "chown postgres:postgres /run/sova-tls/*; "
                        "chmod 0600 /run/sova-tls/server-key.pem; "
                        'exec docker-entrypoint.sh "$@"')
+            if args.suite == "arrivals":
+                # The disposable cluster has both business databases. Exercise
+                # its replication sender over TLS, even on loopback.
+                for name in ("client.pem", "client-key.pem"):
+                    (tls / "server" / name).write_bytes((tls / name).read_bytes())
+                    (tls / "server" / name).chmod(0o600)
+                wrapper = wrapper.replace('exec docker-entrypoint.sh "$@"',
+                    'install -m 0600 -o postgres -g postgres /sova-input/client.pem '
+                    '/sova-input/client-key.pem /run/sova-tls/; exec docker-entrypoint.sh "$@"')
             def start_database(name, cluster_name, database, directory):
                 docker("run", "--detach", "--name", name, "--label", "sova.qualification=" + run,
                        "--network", network, "--publish", "127.0.0.1::5432", "--memory", f"{memory_mib}m", "--cpus", "1",
@@ -589,6 +603,11 @@ def main():
             env.update(PYTHONPATH=str(root / "src") + os.pathsep + str(args.security_source.resolve()),
                        AWS_EC2_METADATA_DISABLED="true", SOVA_TEST_POSTGRES_DSN=dsn,
                        SOVA_TEST_QUALIFICATION_ARTIFACTS=str(args.artifacts.resolve()))
+            if args.suite == "arrivals":
+                env["SOVA_TEST_POSTGRES_REPLICATION_CONNINFO"] = make_conninfo(
+                    host="localhost", hostaddr="127.0.0.1", user="postgres", connect_timeout=2,
+                    sslmode="verify-full", sslrootcert="/run/sova-tls/ca.pem",
+                    sslcert="/run/sova-tls/client.pem", sslkey="/run/sova-tls/client-key.pem")
             if args.suite in ("control-restore", "protection"):
                 restore_tls = tls / "restore"
                 restore_tls.mkdir(mode=0o700)
@@ -619,6 +638,7 @@ def main():
                     env["SOVA_TEST_PROMETHEUS_IMAGE"] = os.environ["SOVA_TEST_PROMETHEUS_IMAGE"]
             if args.pool_source:
                 env['PYTHONPATH'] += os.pathsep + str(args.pool_source.resolve())
+                env["SOVA_TEST_CONTROL_POOL_PINNED"] = "1"
             if args.aws_recovery_artifacts:
                 env["PYTHONPATH"] += os.pathsep + str(root / "infra/personal-journey")
                 env["SOVA_TEST_AWS_PG_FAILOVER_ARTIFACTS"] = str(args.aws_recovery_artifacts.resolve())

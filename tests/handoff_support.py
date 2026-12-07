@@ -51,7 +51,7 @@ def complete_feeds(feed, revision, plan):
 
 def admitted_handoff(postgres_database, now, *, witness_for=None, adjust=None,
                      strategy="offline-copy", nodes=("api-a", "api-b", "database"),
-                     identity_provider=None, alongside=None, approval_id="approval-1"):
+                     identity_provider=None, alongside=None, approval_id="approval-1", connection_factory=None):
     """A compiled, lowered, stored, approved and admitted synthetic handoff.
 
     ``alongside`` (an earlier result) adds this handoff to the same tenant and
@@ -62,8 +62,7 @@ def admitted_handoff(postgres_database, now, *, witness_for=None, adjust=None,
     tenant = shared.get("tenant") or "tenant-" + uuid4().hex
     now = shared.get("now") or now
 
-    def connect():
-        return psycopg.connect(dsn, user=role)
+    connect = connection_factory or (lambda: psycopg.connect(dsn, user=role))
 
     if alongside:
         data = json.loads(json.dumps(shared["contract_data"]))

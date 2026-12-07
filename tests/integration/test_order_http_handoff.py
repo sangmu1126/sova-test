@@ -69,13 +69,17 @@ def prepare(postgres_database, business, tmp_path):
     return h, journal, route
 
 
-def migrate(postgres_database, h, business, route, *, before=None, check_completed=True):
+def migrate(postgres_database, h, business, route, *, before=None, check_completed=True, cdc=False):
     adapter, probes = pieces(business, h["world"]["manifest"].adapter_id,
-                             source="src", target="tgt", route=route)
-    result, observed = drive(h, h["revision"], h["plan"], adapter=adapter, probes=probes,
-                             other_db=business["names"]["other"], scratch_db=business["names"]["scratch"],
-                             operation="http-order-handoff", approval_id="approval-1", before=before,
-                             placement=FixturePlacement(h["tenant"], h["app"], control_connect=h["connect"]))
+                             source="src", target="tgt", route=route, cdc=cdc)
+    try:
+        result, observed = drive(h, h["revision"], h["plan"], adapter=adapter, probes=probes,
+                                 other_db=business["names"]["other"], scratch_db=business["names"]["scratch"],
+                                 operation="http-order-handoff", approval_id="approval-1", before=before,
+                                 placement=FixturePlacement(h["tenant"], h["app"], control_connect=h["connect"]))
+    finally:
+        if cdc:
+            adapter.release_replication()
     if check_completed:
         assert result.state == HandoffState.HANDOFF_COMPLETE, observed
         assert route.get() == business["names"]["tgt"]
