@@ -316,7 +316,7 @@ def test_opted_in_worker_requires_current_and_causal_program_evidence(postgres_d
     with pytest.raises(ContractError, match="another run or workload"):
         build_completion_report(**(receipts | {"reference": replace(reference, run_id="foreign-run")}))
     missing, verdict, _ = build_completion_report(**(receipts | {"scheduled": 3}))
-    assert verdict == VerificationResult.UNKNOWN and missing["maximum_completion_ms"] is None
+    assert verdict == VerificationResult.UNKNOWN and set(missing) == {"report_sha256"}
     if parent := os.environ.get("SOVA_TEST_QUALIFICATION_ARTIFACTS"):
         private_file(Path(parent) / "independent-program-client-report.json", private_report.decode())
     profile = publish_program_proofs(h, include=lambda ob: ob.due_gate == Gate.POSTFLIGHT,
@@ -374,6 +374,9 @@ def test_opted_in_worker_requires_current_and_causal_program_evidence(postgres_d
     )
     assert report()["reason"] == "active_security_hold"
     assert cost_review(h["unit"])["reason"] == "qualified_handoff_required"
+    publish_program_proofs(h, include=lambda ob: ob.verifier_version == CLIENT_COMPLETION_VERIFIER,
+                           client_observation=(missing, VerificationResult.UNKNOWN))
+    assert report()["reason"] == "evidence_missing"
 
 
 def test_worker_holds_before_target_activation_when_pause_budget_is_exhausted(

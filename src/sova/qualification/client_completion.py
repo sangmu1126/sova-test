@@ -86,6 +86,8 @@ def build_completion_report(*, reference, plan, workload_profile_digest, schedul
         "write_admission_pause_ms": pause_ms,
     }
     if not database_readback["complete"] or not entirely_measured:
-        return evidence, VerificationResult.UNKNOWN, private_report
+        return {"report_sha256": evidence["report_sha256"]}, VerificationResult.UNKNOWN, private_report
     passed = measured["data_integrity"] == "SATISFIED" and _within_client_completion_budget(evidence, availability)
-    return evidence, VerificationResult.PASS if passed else VerificationResult.FAIL, private_report
+    if not passed:
+        return {"report_sha256": evidence["report_sha256"]}, VerificationResult.FAIL, private_report
+    return evidence, VerificationResult.PASS, private_report

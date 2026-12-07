@@ -8,6 +8,8 @@
 
 이 시험은 두 주문으로 연결 경로를 확인했다. 다른 영역의 보조 서명은 시험에서 통제한 입력이다. 별도의 고정 요율 부하는 [주문 부하 실측](pooled-intake-scale-2026-12-07.md)에 있다. 원문은 `local-dev-records/sova-client-completion-e2e-20261208-xMLyOT/service/independent-program-client-report.json`이고 SHA-256은 `3deb4296fdcf69b10a2632c34234125c724025eef0ab270bbf674d17c9a20b37`이다. 실제 TLS PostgreSQL 시계 검증과 시험 DB·임시 파일 정리를 확인했다.
 
+후속 독립 시험에서는 약속한 세 번째 주문의 영수증이 없는 경우를 실제 TLS PostgreSQL에 서명했다. 미확인 제출 형식은 비공개 보고서 지문만 내보낸다. 새 `UNKNOWN`이 이전 `PASS`를 대체했고 완료 화면의 자격 및 비용 배치 제안에 이전 판정이 재사용되지 않았다. 원문은 `local-dev-records/sova-client-receipt-revocation-20261208-D5f70m`에 있다.
+
 ## 운영 등록
 
 운영 읽기 설정의 `migration_program`에 아래 `run`을 등록한다. 작업 ID는 그 앱의 영속 실행 원장에서 확인한다. 설정에는 비밀을 넣지 않는다.
