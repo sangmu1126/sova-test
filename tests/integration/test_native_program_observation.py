@@ -43,12 +43,12 @@ def test_native_readiness_authenticates_only_the_newest_observation(service):
     PostgresMigrationProgramRepository(lifecycle).save_program(program, actor_id="test-publisher")
     saved = plane.register(service["people"][Role.REGISTRAR], registry_codec.kind_of(contract),
                            registry_codec.subject_of(contract), registry_codec.encode(contract), expected_revision=0)
-    migration, governance = program.requirements[0].obligation, next(
-        row.obligation for row in program.requirements if row.area == "governance"
-    )
+    migration = program.requirements[0].obligation
+    governance, destination = (next(row.obligation for row in program.requirements if row.area == area)
+                               for area in ("governance", "destination"))
     signer = Ed25519EvidenceSigner(Ed25519PrivateKey.generate(), issuer_id="qualified-observer", key_id="test-key")
     trust = VerifierTrust(signer.issuer_id, signer.key_id, signer.public_key_hex, (target,),
-                         (migration.verifier_version, governance.verifier_version),
+                         (migration.verifier_version, governance.verifier_version, destination.verifier_version),
                          at - timedelta(seconds=1), expiry + timedelta(minutes=1))
     registry = PostgresVerifierRegistry(service["connect"], tenant_id=tenant, application_id=app)
 
@@ -69,6 +69,7 @@ def test_native_readiness_authenticates_only_the_newest_observation(service):
 
     repository.save_envelope(signed(migration, "current-migration"))
     repository.save_envelope(signed(governance, "current-governance"))
+    repository.save_envelope(signed(destination, "historical-destination", observation=at - timedelta(seconds=1)))
     spec = {"program_sha256": program.fingerprint, "contract_sha256": saved.digest,
             "issuers": {key: signer.issuer_id for key in trust.allowed_verifiers}}
     reader = OperationalReadModels([{"tenant_id": tenant, "application_id": app, "health": None,
@@ -98,6 +99,7 @@ def test_native_readiness_authenticates_only_the_newest_observation(service):
 
         first = read()
         assert first[migration.obligation_id] == first[governance.obligation_id] == "pass"
+        assert first[destination.obligation_id] == "unknown"
         assert set(first.values()) == {"pass", "unknown"}
         repository.save_envelope(signed(migration, "changed-migration",
             observation=at + timedelta(seconds=1), revision=replace(revisions, configuration="f" * 64)))

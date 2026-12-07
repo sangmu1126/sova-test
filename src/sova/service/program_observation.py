@@ -95,7 +95,8 @@ def read_program_observation(lifecycle, registrations, application, spec, *, clo
         program = PostgresMigrationProgramRepository(lifecycle).get_program(application, spec["program_sha256"])
         if not program.issued_at <= utc(clock()) < program.valid_until:
             return unavailable()
-        candidates = _envelopes(lifecycle, application, _channels(program, issuers))
+        candidates = tuple(envelope for envelope in _envelopes(lifecycle, application, _channels(program, issuers))
+                           if envelope.evidence.observed_at >= program.issued_at)
         registry = PostgresVerifierRegistry(lifecycle.connect, tenant_id=lifecycle.tenant_id, application_id=application)
         # One read per key per snapshot. Verify each signed result with the
         # scope and method restrictions in that most recent trust revision.
