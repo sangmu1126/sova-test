@@ -173,8 +173,11 @@ def main():
     parser.add_argument("--local-model-config", "--local-vllm-config", dest="local_model_config", type=Path,
                         help="Private route configuration for a run-owned loopback model endpoint")
     parser.add_argument("--local-model-quality", action="store_true", help="Opt in to the local synthetic quality threshold")
+    parser.add_argument("--local-model-multilingual", action="store_true", help="Select the 54-case local multilingual quality profile")
     parser.add_argument("--local-object-witness", action="store_true",
                         help="Exercise Object Lock and authority restore against a disposable loopback store")
+    parser.add_argument("--local-alert-runtime", type=Path,
+                        help="Pinned images for an owned application, Collector and alert delivery trial")
     parser.add_argument("--local-harbor-runtime", type=Path,
                         help="Private assets for a run-owned kind deployment and a fresh Harbor trial")
     parser.add_argument("--independent-business", "--intake-independent", dest="independent_business", action="store_true",
@@ -201,6 +204,11 @@ def main():
         parser.error("A local model configuration file requires the AI suite")
     if args.local_model_quality and not args.local_model_config:
         parser.error("Model quality requires an explicitly registered local model")
+    if args.local_model_multilingual and not args.local_model_quality:
+        parser.error("Multilingual quality requires the explicit model quality trial")
+    if args.local_alert_runtime and (args.suite != "telemetry" or not args.local_alert_runtime.is_file()
+                                     or args.case_filter != "actual_database_login_failure_alerts"):
+        parser.error("Local alert delivery requires the dedicated telemetry case and image file")
     if args.local_harbor_runtime and (args.suite != "security-patch" or not args.local_harbor_runtime.is_dir()):
         parser.error("An explicit local Harbor runtime directory requires the security-patch suite")
     if args.local_harbor_runtime and not args.pool_source:
@@ -314,6 +322,8 @@ def main():
         tests = ["tests/unit/test_migration_program.py", "tests/integration/test_postgres_migration_programs.py",
                  "tests/integration/test_migration_phase_runner.py"]
         measured_sources.extend([*(root / test for test in tests), root / "tests/postgres_fixtures.py",
+                                 root / "src/sova/adapters/postgres_migration_programs.py",
+                                 root / "tests/ai_quality_samples.py",
                                  root / "src/sova/domain/migration_program.py",
                                  root / "src/sova/application/migration_readiness.py",
                                  root / "src/sova/application/migration_phase_runner.py",
@@ -335,6 +345,12 @@ def main():
                                  root / "deploy/observability/metrics/web.yml",
                                  root / "src/sova/adapters/sql/postgres_workload_telemetry_v1.sql",
                                  root / "src/sova/adapters/sql/postgres_workload_telemetry_v2.sql"])
+        if args.local_alert_runtime:
+            measured_sources.extend([root / "tests/qualification_alert_delivery.py",
+                                     root / "tests/qualification_alert_receiver.py",
+                                     *sorted((root / "examples/consultation").glob("*.py")),
+                                     *sorted((root / "deploy/observability/metrics").glob("*.yml")),
+                                     root / "deploy/observability/metrics/haproxy.cfg"])
     if args.suite == "security-patch":
         tests = ["tests/unit/test_sandbox_artifacts.py", "tests/integration/test_security_patch_execution.py",
                  "tests/integration/test_postgres_security_patch.py"]
@@ -764,6 +780,10 @@ def main():
                 env["SOVA_TEST_LOCAL_MODEL_CONFIG"] = str(args.local_model_config.resolve())
             if args.local_model_quality:
                 env["SOVA_TEST_LOCAL_MODEL_QUALITY"] = "1"
+            if args.local_model_multilingual:
+                env["SOVA_TEST_LOCAL_MODEL_MULTILINGUAL"] = "1"
+            if args.local_alert_runtime:
+                env["SOVA_TEST_LOCAL_ALERT_RUNTIME"] = str(args.local_alert_runtime.resolve())
             if args.local_harbor_runtime:
                 env.update(SOVA_TEST_LOCAL_HARBOR_RUNTIME=str(args.local_harbor_runtime.resolve()),
                            DOCKER_CONTEXT=os.environ.get("DOCKER_CONTEXT", ""))
@@ -784,6 +804,15 @@ def main():
                                        "--junitxml=" + str(args.artifacts.resolve() / "results.xml")],
                                       cwd=root, env=env, check=False).returncode
                 report["pytest_exit_code"] = code
+                if code == 0 and args.local_alert_runtime:
+                    artifact = args.artifacts / "application-alert-delivery/qualification.json"
+                    raw = artifact.read_bytes()
+                    result = json.loads(raw)
+                    if (result.get("source_samples") != "application-http-through-collector"
+                            or not all(result.get(key) is True for key in (
+                                "scoped_api_firing_seen", "containers_removed", "network_removed"))):
+                        raise RuntimeError("No application-bound notification and cleanup evidence")
+                    report["application_alert_evidence_sha256"] = hashlib.sha256(raw).hexdigest()
                 if code == 0 and args.independent_business and args.suite == "intake":
                     files = {
                         "durable-order-independent.json": ("three_distinct_servers", "logical_replication_tls",
