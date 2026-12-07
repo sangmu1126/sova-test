@@ -1,11 +1,11 @@
 """A single private kind Deployment for verifying a Harbor-built image's handoff."""
 
 import base64
+from copy import copy
 from datetime import datetime, timedelta
+from http.client import IncompleteRead
 import hashlib
 import json
-import os
-from pathlib import Path
 import re
 import ssl
 import subprocess
@@ -17,7 +17,7 @@ from uuid import uuid4
 import httpx
 
 from sova.adapters.kubernetes.image_patch import (
-    ADAPTER_ID, KubernetesImagePatchAdapter, KubernetesImagePatchHTTPS, KubernetesImagePatchRegistration,
+    ADAPTER_ID, MARKER, KubernetesImagePatchAdapter, KubernetesImagePatchHTTPS, KubernetesImagePatchRegistration,
     deployment_configuration,
 )
 from sova.adapters.kubernetes.image_patch_runtime import KubernetesRuntimeChanged, KubernetesRuntimeCollector
@@ -69,6 +69,7 @@ class LiveHarborDeployment:
             f"k8s://{self.namespace}/Deployment/api#{self.base['metadata']['uid']}")
         self.config_digest = deployment_configuration(self.base)
         self.resource_version = self.base["metadata"]["resourceVersion"]
+        self.predecessor = None
         def source(stage):
             inputs = {"server.go": hashlib.sha256((assets / "server.go").read_bytes()).hexdigest(),
                       **{name: hashlib.sha256((assets / stage / name).read_bytes()).hexdigest()
@@ -200,8 +201,9 @@ class LiveHarborDeployment:
         registration = KubernetesImagePatchRegistration(self.reader, self.scope, "api", self.base["metadata"]["uid"],
             "http", REPOSITORY, self.old_digest, self.config_digest, self.resource_version, 1, artifact,
             request.fingerprint, receipt.fingerprint, request.proposal.fingerprint, self.clock(),
-            min(self.reader.valid_until, receipt.valid_until))
+            min(self.reader.valid_until, receipt.valid_until), base_command_digest=self.predecessor)
         self.registration = registration
+        self.readback_transport_retries = 0
         args = {"current_registration": lambda: self.registration, "authenticate_registration": lambda seen: seen == registration,
                 "authorize": lambda command, _: command.scope == self.scope, "clock": self.clock}
         self.writes = KubernetesImagePatchAdapter(registration, transport=KubernetesImagePatchHTTPS(
@@ -219,16 +221,41 @@ class LiveHarborDeployment:
             verified_patch_digest=proposal.patch_artifact_digest, candidate_image_digest=self.new_digest,
             registered_at=self.registered_at, now=now)
 
+    def restore_previous(self, command):
+        deployment = self.reads.reader._deployment(command)
+        metadata = deployment["metadata"]
+        if (metadata["uid"] != self.base["metadata"]["uid"]
+                or metadata["annotations"].get(MARKER) != command.fingerprint
+                or deployment["spec"]["template"]["spec"]["containers"][0]["image"] != self.registration.image
+                or deployment_configuration(deployment) != self.config_digest):
+            raise ContractError("The previously approved effect is no longer active")
+        if self._require_clean_images()["current"]["result"] != "pass":
+            raise ContractError("The preceding image must still pass the dependency scan")
+        restore = copy(self)
+        restore.base = deployment
+        restore.predecessor = command.fingerprint
+        restore.resource_version = metadata["resourceVersion"]
+        restore.old_digest, restore.new_digest = self.new_digest, self.old_digest
+        restore.source_digest, restore.candidate_source_digest = self.candidate_source_digest, self.source_digest
+        restore.base_body, restore.patch_bytes = self.patch_bytes.decode(), self.base_body.encode()
+        return restore
+
     def observe(self, command):
         deadline = time.monotonic() + 50
         while time.monotonic() < deadline:
             try:
                 snapshot = self.reads.collect(command)
+                if snapshot.rollout_ready:
+                    if self.health().encode() != self.patch_bytes:
+                        raise ContractError("Independently read HTTP body differs from the verified Harbor output")
+                    return snapshot
             except KubernetesRuntimeChanged:
-                snapshot = None
-            if snapshot is not None and snapshot.rollout_ready:
-                if self.health().encode() != self.patch_bytes:
-                    raise ContractError("Independently read HTTP body differs from the verified Harbor output")
-                return snapshot
+                pass
+            except (httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError):
+                self.readback_transport_retries += 1
+            except ContractError as error:
+                if not isinstance(error.__cause__, (ConnectionError, TimeoutError, IncompleteRead)):
+                    raise
+                self.readback_transport_retries += 1
             time.sleep(.3)
         raise ContractError("Installed manifest was not independently ready before the deadline")

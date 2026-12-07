@@ -12,7 +12,7 @@ from sova_security.domain.assessment import assess_risk
 from sova_security.domain.patch_reassessment import reassess_patch
 
 
-def patch_bundle(scope, now, *, deployed=None):
+def patch_bundle(scope, now, *, deployed=None, request_id=None):
     data = json.loads(
         (
             Path(__file__).parent / "fixtures/security/synthetic-patch-v1.json"
@@ -73,6 +73,7 @@ def patch_bundle(scope, now, *, deployed=None):
                              for test in requirements)
     request = replace(
         request,
+        request_id=request.request_id if request_id is None else request_id,
         proposal=proposal,
         profile=profile,
         requirements=requirements,

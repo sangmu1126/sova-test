@@ -830,6 +830,17 @@ def main():
                         raise RuntimeError("No application-bound notification and cleanup evidence")
                     key = "attachment_alert_evidence_sha256" if attachment else "application_alert_evidence_sha256"
                     report[key] = hashlib.sha256(raw).hexdigest()
+                if code == 0 and args.local_harbor_runtime:
+                    artifact = args.artifacts / "approved-kind-restoration.json"
+                    raw = artifact.read_bytes()
+                    restored = json.loads(raw)
+                    if (restored.get("production_qualification_issued") is not False
+                            or not all(restored.get(key) is True for key in (
+                                "independent_approval_required", "previous_effect_retained",
+                                "restored_http_bytes_confirmed", "verified_previous_image_scan",
+                            ))):
+                        raise RuntimeError("Missing independently approved restoration evidence")
+                    report["kind_restoration_evidence_sha256"] = hashlib.sha256(raw).hexdigest()
                 if code == 0 and args.independent_business and args.suite == "intake":
                     files = {
                         "durable-order-independent.json": ("three_distinct_servers", "logical_replication_tls",

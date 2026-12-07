@@ -70,11 +70,18 @@ def setup(postgres_bundle):
     return prepare_patch(postgres_bundle)
 
 
-def prepare_patch(postgres_bundle, *, harbor=False, deployed=None):
+def prepare_patch(postgres_bundle, *, harbor=False, deployed=None, operation_prefix=None):
     lifecycle, base_plan, _, _, _ = postgres_bundle
     scope = deployed.scope if deployed is not None else base_plan.steps[0].scope
     origin = datetime.now(UTC) - timedelta(seconds=5)
-    inputs, assessment, request, receipt = patch_bundle(scope, origin, deployed=deployed)
+    plan_id = "patch-plan" if operation_prefix is None else operation_prefix + "-plan"
+    operation_id = "patch-operation" if operation_prefix is None else operation_prefix + "-operation"
+    approval_id = "approval" if operation_prefix is None else operation_prefix + "-approval"
+    idempotency_key = "patch-idempotency" if operation_prefix is None else operation_prefix + "-idempotency"
+    inputs, assessment, request, receipt = patch_bundle(
+        scope, origin, deployed=deployed,
+        request_id=None if operation_prefix is None else operation_prefix + "-rehearsal",
+    )
     sandbox = candidate = None
     if harbor:
         profile = request.profile
@@ -229,7 +236,7 @@ def prepare_patch(postgres_bundle, *, harbor=False, deployed=None):
         decision,
         inventories=(inputs[0],),
         adapters=adapters,
-        plan_id="patch-plan",
+        plan_id=plan_id,
         created_by="operator",
         now=clock(),
     )
@@ -238,25 +245,25 @@ def prepare_patch(postgres_bundle, *, harbor=False, deployed=None):
     approval = PlanApproval(
         plan.fingerprint, "independent-approver", plan.purpose, plan.valid_until
     )
-    lifecycle.save_approval(scope.application_id, plan.plan_id, "approval", approval)
+    lifecycle.save_approval(scope.application_id, plan.plan_id, approval_id, approval)
     operations = PostgresOperationRepository(lifecycle)
     operations.submit(
         OperationRequest(
             scope.tenant_id,
             scope.application_id,
-            "patch-operation",
+            operation_id,
             plan.plan_id,
             plan.fingerprint,
-            "approval",
+            approval_id,
             1,
             "operator",
-            "patch-idempotency",
+            idempotency_key,
         )
     )
     ownership = PostgresExecutionOwnership(lifecycle)
     # This fixture calls the executor directly and has no worker heartbeat. The
     # signed request and approval still have their original independent expiry.
-    lease = ownership.acquire(scope.application_id, "patch-operation", "patch-worker", lease_seconds=180)
+    lease = ownership.acquire(scope.application_id, operation_id, "patch-worker", lease_seconds=180)
     journal = PostgresEffectJournal(ownership, lease)
 
     def binding_for(_):
@@ -370,12 +377,12 @@ def prepare_patch(postgres_bundle, *, harbor=False, deployed=None):
 
     adapter = Adapter() if deployed is None else deployed.register(binding.artifacts[0], request, receipt)
 
-    def run():
+    def run(approval_override=None):
         return service.execute_step(
             "operator",
             scope.application_id,
             plan.plan_id,
-            "approval",
+            approval_id if approval_override is None else approval_override,
             "patch-1",
             operation_id=lease.operation_id,
             epoch=lease.epoch,
@@ -496,7 +503,8 @@ def test_live_harbor_kubernetes_manifest_survives_the_stored_patch_approval(
     live = LiveHarborDeployment(assets=assets, state_dir=assets / "kind", harbor_assets=originals,
         tenant=repository.tenant_id, application=base_plan.application_id,
         clock=lambda: datetime.now(UTC) - timedelta(seconds=1))
-    state, run, _, journal, _, _, _ = prepare_patch((lifecycle, *postgres_bundle[1:]), harbor=True, deployed=live)
+    pg_bundle = (lifecycle, *postgres_bundle[1:])
+    state, run, _, journal, plan, lease, _ = prepare_patch(pg_bundle, harbor=True, deployed=live)
     result = run()
     assert result.effect.status == EffectStatus.APPLIED
     assert journal.get(result.effect.command) == result.effect
@@ -511,6 +519,51 @@ def test_live_harbor_kubernetes_manifest_survives_the_stored_patch_approval(
                "risk_and_rescan_fixture": "synthetic", "production_qualification_issued": False}
     path = Path(os.environ["SOVA_TEST_QUALIFICATION_ARTIFACTS"]) / "harbor-kind-promotion.json"
     path.write_text(json.dumps(summary, indent=2) + "\n")
+    from uuid import uuid4
+
+    PostgresExecutionOwnership(lifecycle).release(lease)
+    previous_command = result.effect.command
+    restore = live.restore_previous(previous_command)
+    state_restore, restore_run, _, restore_journal, restore_plan, restore_lease, _ = prepare_patch(
+        pg_bundle, deployed=restore, operation_prefix="restore-" + uuid4().hex[:8],
+    )
+    assert restore_plan.fingerprint != plan.fingerprint and restore_lease.epoch > lease.epoch
+    with pytest.raises(ContractError):
+        restore_run("approval")
+    assert restore.health().encode() == live.patch_bytes
+
+    reverted = restore_run()
+    assert reverted.effect.status == EffectStatus.APPLIED
+    assert restore_journal.get(reverted.effect.command) == reverted.effect
+    with lifecycle.transaction() as conn:
+        rows = conn.execute(
+            "SELECT fingerprint, status FROM sova_control.effects "
+            "WHERE tenant_id=%s AND application_id=%s ORDER BY fingerprint",
+            (lifecycle.tenant_id, restore_plan.application_id),
+        ).fetchall()
+    assert rows == sorted([
+        (previous_command.fingerprint, str(EffectStatus.APPLIED)),
+        (reverted.effect.command.fingerprint, str(EffectStatus.APPLIED)),
+    ])
+    assert state_restore["runtime_snapshot"].observed_image_digests == (live.old_digest,)
+    assert state_restore["runtime_snapshot"].rollout_ready
+    assert restore.health() == live.base_body
+    summary = {
+        "scope": "run-owned kind and TLS PostgreSQL",
+        "forward_manifest": live.new_digest,
+        "restored_manifest": live.old_digest,
+        "independent_approval_required": True,
+        "previous_effect_retained": True,
+        "restored_http_bytes_confirmed": True,
+        "verified_previous_image_scan": True,
+        "forward_harbor": True,
+        "forward_readback_transport_retries": live.readback_transport_retries,
+        "restore_readback_transport_retries": restore.readback_transport_retries,
+        "restore_assessment_source": "synthetic signed test qualification",
+        "production_qualification_issued": False,
+    }
+    path.with_name("approved-kind-restoration.json").write_text(json.dumps(summary, indent=2) + "\n")
+    PostgresExecutionOwnership(lifecycle).release(restore_lease)
 
 
 def test_authenticated_detection_hold_blocks_existing_patch_execution(setup):
