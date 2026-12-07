@@ -2,6 +2,7 @@
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 import json
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import ssl
 import subprocess
+import sys
 from threading import Event
 import time
 from uuid import UUID, uuid4
@@ -102,6 +104,16 @@ def test_role_bound_durable_intake_is_idempotent_and_capacity_limited(intake_rol
         with pytest.raises(ContractError, match="another scope"):
             bind_order_intake_role(admin, intake_role, tenant="other", run=run, dispatch=False)
     assert dispatch.claim() is not None
+
+
+def stop_dispatcher(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=6)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=6)
 
 
 def tls_material(tmp_path):
@@ -227,7 +239,8 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
     tenant, run = handoff["tenant"], uuid4().hex
     scope = {"tenant_id": tenant, "run_id": run}
     intake, _ = intake_roles(tenant, run, capacity=160, window=240)
-    dispatch, _ = intake_roles(tenant, run, dispatch=True)
+    dispatch, dispatch_role = intake_roles(tenant, run, dispatch=True)
+    separate_dispatchers = independent and os.environ.get("SOVA_TEST_INDEPENDENT_DISPATCHERS") == "1"
     ca, cert, key = tls_material(tmp_path)
     browser_token, service_token = uuid4().hex, uuid4().hex
     headers = {"authorization": "Bearer " + browser_token, "x-qualification-tenant": tenant,
@@ -299,17 +312,19 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
                             if report["state"] in ("confirmed", "review"):
                                 timings[key]["completion_wait_ms"] = round((time.monotonic() - started) * 1000, 2)
                                 timings[key]["unavailable_status_polls"] = unavailable_polls
+                                if separate_dispatchers and report["state"] == "confirmed":
+                                    before_cutover.set()
                                 return key, report
                         else:
                             unavailable_polls += 1
                     except httpx.TransportError:
                         unavailable_polls += 1
-                    await asyncio.sleep(.75)
+                    await asyncio.sleep(1)
                 timings[key]["unavailable_status_polls"] = unavailable_polls
                 return key, None
 
             loop = asyncio.get_running_loop()
-            running = asyncio.create_task(dispatch_orders())
+            running = None if separate_dispatchers else asyncio.create_task(dispatch_orders())
             try:
                 start = loop.time()
                 tasks = []
@@ -319,20 +334,45 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
                 final = {key: result for key, result in await asyncio.gather(*tasks) if result is not None}
                 return timings, final
             finally:
-                running.cancel()
-                try:
-                    await running
-                except asyncio.CancelledError:
-                    pass
+                if running is not None:
+                    running.cancel()
+                    try:
+                        await running
+                    except asyncio.CancelledError:
+                        pass
 
     app = application(b, route, scope, service_token, database_sides=states)
-    with serve(app, certificate=cert, key=key) as origin:
+    processes = []
+    with ExitStack() as stack:
+        origin = stack.enter_context(serve(app, certificate=cert, key=key))
         gateway = order_gateway(origin, ca_file=ca, bearer_token=service_token, tenant=tenant, run=run,
                                 client_token=browser_token, intake=intake)
-        with serve(gateway, certificate=cert, key=key, lifespan=True) as entry, ThreadPoolExecutor(max_workers=1) as pool:
+        entry = stack.enter_context(serve(gateway, certificate=cert, key=key, lifespan=True))
+        if separate_dispatchers:
+            token_path = tmp_path / "dispatch.token"
+            token_path.touch(mode=0o600)
+            token_path.write_text(service_token)
+            _, second_role = intake_roles(tenant, run, dispatch=True)
+            for number, role in enumerate((dispatch_role, second_role)):
+                config_path = tmp_path / f"dispatch-{number}.json"
+                config_path.touch(mode=0o600)
+                config_path.write_text(json.dumps({
+                    "origin": origin, "ca_file": ca, "token_file": str(token_path), "tenant": tenant, "run": run,
+                    "intake": {"dsn_file": str(tmp_path / role), "capacity": 160, "window_seconds": 240},
+                }))
+                log = stack.enter_context((tmp_path / f"worker-{number}.log").open("w"))
+                proc = subprocess.Popen(
+                    [sys.executable, "-m", "sova.qualification.order_intake_worker", "--config", str(config_path)],
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                )
+                processes.append(proc)
+                stack.callback(stop_dispatcher, proc)
+        with ThreadPoolExecutor(max_workers=1) as pool:
             changed = pool.submit(cutover)
             timings, final = asyncio.run(observe_users(entry, origin))
             final_state, observed = changed.result(timeout=20)
+        assert all(proc.poll() is None for proc in processes)
+    assert all(proc.poll() is not None for proc in processes)
     rows = committed_orders(b, "load-test")
     settled = {key: item["receipt"]["order_id"] for key, item in final.items() if item["state"] == "confirmed"}
     budgets = example_service_contract().document["spec"]["availability"]
@@ -346,6 +386,7 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
                "matching_receipt_ids": settled == {key: order_id for key, (order_id, _) in rows.items()},
                "matching_committed_amounts": all(amount == Decimal("12.34") for _, amount in rows.values()),
                "independent_business_servers": independent, "strategy": strategy,
+               "independent_dispatch_processes": len(processes), "dispatcher_processes_cleaned_up": bool(processes),
                "both_sides": sorted({item.get("served_by", "unverified") for item in final.values()}),
                "accepted_while_old_writer_fenced": accepted_under_fence.is_set(), "handoff_state": str(final_state.state),
                "handoff_steps": {name: stamp.isoformat() for name, stamp in observed.items() if isinstance(stamp, datetime)},
