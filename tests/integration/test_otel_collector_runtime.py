@@ -61,6 +61,8 @@ def qualify_application_alert(postgres_database, tmp_path, *, dependency):
     dsn, _ = postgres_database
     namespace = "alert_" + uuid4().hex[:16]
     role = namespace + "_app"
+    paired = dependency == "database"
+    target_schema, target_role = namespace + "_target", namespace + "_target_app"
     out = Path(os.environ["SOVA_TEST_QUALIFICATION_ARTIFACTS"]) / "application-alert-delivery"
     runtime = json.loads(Path(configured).read_text())
     assert type(runtime) is dict and set(runtime) == {"prometheus", "alertmanager", "haproxy", "python", "collector"}
@@ -80,8 +82,23 @@ def qualify_application_alert(postgres_database, tmp_path, *, dependency):
             store = ConsultationStore(lambda: psycopg.connect(dsn, user=role), environment="source", schema=namespace)
             origin = "http://127.0.0.1:8799"
             objects = LocalObjects(tmp_path / "objects")
-            with TestClient(create_app(store, origin=origin, telemetry=telemetry, objects=objects),
-                            base_url=origin, headers={"Origin": origin}) as client:
+            with ExitStack() as applications:
+                client = applications.enter_context(TestClient(create_app(store, origin=origin, telemetry=telemetry, objects=objects),
+                                                               base_url=origin, headers={"Origin": origin}))
+                if paired:
+                    admin.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOINHERIT")
+                                  .format(sql.Identifier(target_role)))
+                    prepare(admin, schema=target_schema, app_role=target_role, valid_until=datetime.now(UTC) + timedelta(minutes=10))
+                    target_spans = InMemorySpanExporter()
+                    target_telemetry = WorkloadTelemetry(application_id="orders", environment="target",
+                                                         deployment_revision="b" * 64, exporter=target_spans)
+                    target_store = ConsultationStore(lambda: psycopg.connect(dsn, user=target_role),
+                                                     environment="target", schema=target_schema)
+                    target_client = applications.enter_context(TestClient(
+                        create_app(target_store, origin=origin, telemetry=target_telemetry,
+                                   objects=LocalObjects(tmp_path / "target-objects")), base_url=origin,
+                        headers={"Origin": origin},
+                    ))
                 path, route = "/health", "/health"
                 if dependency == "attachment":
                     user = users[0]
@@ -129,10 +146,19 @@ def qualify_application_alert(postgres_database, tmp_path, *, dependency):
                     if dependency == "attachment":
                         assert content not in payload and path.encode() not in payload
                     spans.clear()
-                    return payload, expected
+                    target_payload = None
+                    if paired:
+                        assert target_client.get("/health").status_code == 200
+                        assert target_telemetry.provider.force_flush(timeout_millis=4000)
+                        target_payload = encode_spans(target_spans.get_finished_spans()).SerializeToString()
+                        target_spans.clear()
+                    return payload, expected, target_payload
 
-                main(args, capture_http=capture, attachments=dependency == "attachment")
+                main(args, capture_http=capture, attachments=dependency == "attachment", paired=paired)
         finally:
+            if paired:
+                admin.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(target_schema)))
+                admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(target_role)))
             admin.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(namespace)))
             admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(principal))
     receipt = json.loads((out / "qualification.json").read_text())
@@ -140,6 +166,9 @@ def qualify_application_alert(postgres_database, tmp_path, *, dependency):
     assert receipt["selected_alert"] == (ATTACHMENT_ALERT if dependency == "attachment" else HEALTH_ALERTS[0])
     assert receipt["delivery"][:3] == [["firing", 503], ["firing", 204], ["resolved", 204]]
     assert receipt["scoped_api_firing_seen"] and receipt["containers_removed"] and receipt["network_removed"]
+    if paired:
+        assert receipt["paired_observations"] == {"target_http_only_200": True, "source_http_503_seen": True,
+                                                 "wrong_producer_refused": True, "one_observation_timestamp": True}
 
 
 def certificates(root, *, extra_names=()):

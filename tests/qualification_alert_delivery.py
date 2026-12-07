@@ -4,6 +4,7 @@ import argparse
 from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 import hashlib
+from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
@@ -64,12 +65,13 @@ ctx = ssl.create_default_context(cafile='/tls/ca.pem')
 if sys.argv[2] != 'anonymous':
     ctx.load_cert_chain('/tls/' + sys.argv[2] + '.pem', '/tls/' + sys.argv[2] + '.key')
 client = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx))
-trace = sys.argv[3] == 'trace'
-payload = '/exchange/health.pb' if trace else '/exchange/metrics.pb'
-data = open(payload, 'rb').read() if sys.argv[3] in ('otlp', 'trace') else (b'{}' if sys.argv[3] == 'json' else None)
-headers = {'Content-Type':'application/x-protobuf' if sys.argv[3] in ('otlp', 'trace') else 'application/json'}
+trace = sys.argv[3] in ('trace', 'target-trace')
+target = sys.argv[3] == 'target-trace'
+payload = '/exchange/target-health.pb' if target else ('/exchange/health.pb' if trace else '/exchange/metrics.pb')
+data = open(payload, 'rb').read() if trace or sys.argv[3] == 'otlp' else (b'{}' if sys.argv[3] == 'json' else None)
+headers = {'Content-Type':'application/x-protobuf' if trace or sys.argv[3] == 'otlp' else 'application/json'}
 if trace:
-    headers['Authorization'] = 'Bearer ' + open('/exchange/source.token').read().strip()
+    headers['Authorization'] = 'Bearer ' + open('/exchange/' + ('target' if target else 'source') + '.token').read().strip()
 req = urllib.request.Request(sys.argv[1], data, headers=headers)
 try:
     with client.open(req, timeout=3) as response:
@@ -81,7 +83,50 @@ except (urllib.error.URLError, ssl.SSLError, http.client.RemoteDisconnected, Tim
 """
 
 
-def main(argv=None, *, capture_http=None, attachments=False):
+READ_PAIR = """
+from datetime import UTC, datetime
+from hashlib import sha256
+import json, sys, time
+from pathlib import Path
+from sova.domain.contracts import ResourceScope
+from sova.service.prometheus_samples import read_prometheus_samples
+
+reg = json.loads(sys.argv[1])
+ca = Path('/tls/ca.pem')
+profile = {'origin': 'https://prometheus.sova.internal:9444', 'ca_file': str(ca),
+           'ca_sha256': sha256(ca.read_bytes()).hexdigest(), 'certificate_file': '/tls/observer.pem',
+           'key_file': '/tls/observer.key'}
+scopes = {
+    ResourceScope(reg['tenant_id'], entry['application_id'], entry['environment_id'], entry['resource_id']):
+    (entry['deployment_digest'], datetime.fromisoformat(entry['valid_until']))
+    for entry in reg['bindings']
+}
+until = time.monotonic() + 300
+with Path('/proof/paired-snapshots.jsonl').open('w') as snapshots:
+    while time.monotonic() < until:
+        snapshots.write(json.dumps(read_prometheus_samples(profile, scopes, clock=lambda: datetime.now(UTC))) + '\\n')
+        snapshots.flush()
+        time.sleep(2)
+"""
+
+
+def observer_modules():
+    """Mount only the known application and pure-Python client modules, read-only."""
+    targets = {ROOT / "src/sova": "/product-src/sova"}
+    for name in ("sova_security", "httpx", "httpcore", "h11", "anyio", "certifi", "idna", "sniffio",
+                 "typing_extensions"):
+        spec = find_spec(name)
+        if spec is None and name == "sniffio":
+            continue
+        if spec is None or not spec.origin:
+            raise RuntimeError(f"Missing test observer dependency: {name}")
+        path = Path(spec.origin).resolve()
+        source = path.parent if spec.submodule_search_locations else path
+        targets[source] = "/product-src/" + source.name
+    return targets
+
+
+def main(argv=None, *, capture_http=None, attachments=False, paired=False):
     sys.path.insert(0, str(ROOT / "tests/integration"))
     from test_otel_collector_runtime import certificates
 
@@ -91,7 +136,7 @@ def main(argv=None, *, capture_http=None, attachments=False):
         parser.add_argument("--" + label, required=True)
     parser.add_argument("--collector")
     args = parser.parse_args(argv)
-    if bool(args.collector) != bool(capture_http):
+    if bool(args.collector) != bool(capture_http) or paired and not capture_http:
         parser.error("A Collector image and an owned HTTP workload must be supplied together")
     images = {name: getattr(args, name) for name in ("prometheus", "alertmanager", "python", "haproxy", "collector")
               if getattr(args, name) is not None}
@@ -127,10 +172,18 @@ def main(argv=None, *, capture_http=None, attachments=False):
             listener.chmod(0o600)
             now = datetime.now(UTC)
             revision = "a" * 64
+            target_revision = "b" * 64
+            source_scope = ResourceScope("tenant-qualification", "orders", "source", "app")
+            target_scope = ResourceScope("tenant-qualification", "orders", "target", "app")
+            valid_until = now + timedelta(minutes=10)
             reg = {"version": 1, "tenant_id": "tenant-qualification", "bindings": [
                 {"application_id": "orders", "environment_id": "source", "resource_id": "app",
-                 "deployment_digest": revision, "valid_until": (now + timedelta(minutes=5)).isoformat(),
+                 "deployment_digest": revision, "valid_until": valid_until.isoformat(),
                  "attachment_errors": attachments}]}
+            if paired:
+                reg["bindings"].append({"application_id": "orders", "environment_id": "target", "resource_id": "app",
+                                        "deployment_digest": target_revision, "valid_until": valid_until.isoformat(),
+                                        "attachment_errors": False})
             rules = alert_rules(reg, now=now)
             (config / "prometheus.yml").write_text((CONFIG / "prometheus.yml").read_text() + "\n" +
                                                    (CONFIG / "prometheus-alerting.yml").read_text())
@@ -166,6 +219,9 @@ def main(argv=None, *, capture_http=None, attachments=False):
             def files(mapping):
                 return [arg for source, destination in mapping.items() for arg in mount(source, destination)]
 
+            if paired:
+                for path in (tls / "ca.pem", observer_tls / "observer.pem", observer_tls / "observer.key"):
+                    path.chmod(0o600)
             receiver = run("receiver", args.python, ["/scripts/receiver.py"], files({
                 ROOT / "tests/qualification_alert_receiver.py": "/scripts/receiver.py",
                 **{tls / name: "/tls/" + name for name in ("ca.pem", "receiver.pem", "receiver.key",
@@ -173,6 +229,7 @@ def main(argv=None, *, capture_http=None, attachments=False):
                                                              "producer.pem", "producer.key")},
                 **{collector_tls / ("metrics-collector." + suffix): "/tls/collector." + suffix for suffix in ("pem", "key")},
                 **{observer_tls / ("observer." + suffix): "/tls/observer." + suffix for suffix in ("pem", "key")},
+                **(observer_modules() if paired else {}),
             }) + mount(out, "/proof", readonly=False) + mount(exchange, "/exchange"), flags=("--entrypoint", "python3"))
             run("alertmanager", args.alertmanager, ["--config.file=/config/alertmanager.yml", "--storage.path=/state",
                 "--web.config.file=/config/web.yml", "--cluster.listen-address="], files({
@@ -200,21 +257,24 @@ def main(argv=None, *, capture_http=None, attachments=False):
                 from sova.adapters.otel_collector import TelemetryProducer, collector_configuration
 
                 routes = ("/health", route) if attachments else (route,)
-                producer = TelemetryProducer("source", ResourceScope("tenant-qualification", "orders", "source", "app"),
-                    revision, 4318, "/secrets/source.token", routes, now + timedelta(minutes=5),
-                    operational_signals=True)
+                producers = [TelemetryProducer("source", source_scope, revision, 4318, "/secrets/source.token",
+                                               routes, valid_until, operational_signals=True)]
+                if paired:
+                    producers.append(TelemetryProducer("target", target_scope, target_revision, 4319, "/secrets/target.token",
+                                                       ("/health",), valid_until, operational_signals=True))
                 tokens = private / "secrets"
                 tokens.mkdir(mode=0o700)
-                for token in (exchange / "source.token", tokens / "backend.token", tokens / "metrics-backend.token"):
+                producer_tokens = {exchange / f"{producer.producer_id}.token": producer.token_file for producer in producers}
+                for token in (*producer_tokens, tokens / "backend.token", tokens / "metrics-backend.token"):
                     token.touch(mode=0o600)
                     token.write_text(secrets.token_hex(32))
-                profile = collector_configuration((producer,), backend_endpoint="https://receiver.sova.internal:9443",
+                profile = collector_configuration(tuple(producers), backend_endpoint="https://receiver.sova.internal:9443",
                     metrics_backend_endpoint="https://prometheus.sova.internal:9443/api/v1/otlp", now=now)
                 collector_config = config / "collector.json"
                 collector_config.write_text(json.dumps(profile))
                 run("collector", args.collector, ["--config=/config/collector.json"], files({
                     collector_config: "/config/collector.json",
-                    exchange / "source.token": "/secrets/source.token",
+                    **producer_tokens,
                     tokens / "backend.token": "/secrets/backend.token",
                     tokens / "metrics-backend.token": "/secrets/metrics-backend.token",
                     **{tls / name: "/tls/" + name for name in ("ca.pem", "collector.pem", "collector.key")},
@@ -232,6 +292,8 @@ def main(argv=None, *, capture_http=None, attachments=False):
                 if time.monotonic() >= deadline:
                     raise RuntimeError("Private Prometheus readiness timed out")
                 time.sleep(.25)
+            if paired:
+                docker("exec", "-d", "-e", "PYTHONPATH=/product-src", receiver, "python3", "-c", READ_PAIR, json.dumps(reg))
             result["unauthenticated_receiver"] = send("receiver", 9443, "alerts", "json", client="anonymous")
             result["wrong_receiver_identity"] = send("receiver", 9443, "alerts", "json")
             result["wrong_alertmanager_identity"] = send("alertmanager", 9093, "-/ready", "get")
@@ -255,13 +317,18 @@ def main(argv=None, *, capture_http=None, attachments=False):
                 statuses = []
 
                 def send_sample(phase):
-                    payload, responses = capture_http(phase)
+                    payload, responses, target_payload = capture_http(phase)
                     (exchange / "health.pb").write_bytes(payload)
                     outcome = send("collector", 4318, "v1/traces", "trace", client="producer")
                     assert outcome == "200", outcome
+                    if paired:
+                        (exchange / "target-health.pb").write_bytes(target_payload)
+                        assert send("collector", 4319, "v1/traces", "target-trace", client="producer") == "200"
                     statuses.extend(responses)
 
                 send_sample("healthy")
+                if paired:
+                    assert send("collector", 4319, "v1/traces", "trace", client="producer") == "401"
                 send_sample("first-failure")
                 # The real span-metrics connector needs two distinct flushes for increase().
                 time.sleep(6)
@@ -276,29 +343,66 @@ def main(argv=None, *, capture_http=None, attachments=False):
                 result["source_samples"] = "synthetic-otlp"
             deadline = time.monotonic() + (185 if capture_http else 125)
             evidence = out / "notifications.jsonl"
-            labels = sampled_health_labels(ResourceScope("tenant-qualification", "orders", "source", "app"), revision)
+            labels = sampled_health_labels(source_scope, revision)
             saw_pending, saw_firing = False, False
+            paired_lines = 0
+            sampled_source = None
+            sampled_at = 0.0
             while time.monotonic() < deadline:
                 try:
                     records = [json.loads(line) for line in evidence.read_text().splitlines()]
                 except (FileNotFoundError, ValueError):
                     records = []
-                at = time.time()
-                output = send("prometheus", 9444, "api/v1/query?" + urlencode({"query": _query(labels), "time": at}),
-                              "query", client="observer")
-                _, projected = _observe(json.loads(output), labels, at)
-                selected = next((item["state"] for item in projected["active"] if item["name"] == alert_name), None)
-                saw_pending |= selected == "pending"
-                saw_firing |= selected == "firing"
-                if attachments:
-                    assert all(item["name"] != HEALTH_ALERTS[0] for item in projected["active"])
-                relevant = [(row["status"], row["http_status"]) for row in records if row["alert"] == alert_name]
-                if relevant[:3] == [("firing", 503), ("firing", 204), ("resolved", 204)]:
+                if paired:
+                    path = out / "paired-snapshots.jsonl"
+                    if path.exists():
+                        lines = path.read_text().splitlines(keepends=True)
+                        for line in lines[paired_lines:]:
+                            if not line.endswith("\n"):
+                                break
+                            snapshots = json.loads(line)
+                            paired_lines += 1
+                            source, target = snapshots["workloads"]
+                            alerts = source["alerts"]
+                            if alerts["evaluation"] == "observed":
+                                sampled_source = alerts
+                                sampled_at = datetime.fromisoformat(snapshots["observed_at"]).timestamp()
+                                saw_pending |= {"name": alert_name, "state": "pending"} in alerts["active"]
+                                saw_firing |= {"name": alert_name, "state": "firing"} in alerts["active"]
+                            if (source["status"] == target["status"] == "observed"
+                                    and any(item["http_status"] == 503 for item in source["counts"])):
+                                result["paired_observations"] = {
+                                    "target_http_only_200": [item["http_status"] for item in target["counts"]] == [200],
+                                    "source_http_503_seen": True, "wrong_producer_refused": True,
+                                    "one_observation_timestamp": bool(snapshots["observed_at"]),
+                                }
+                else:
+                    at = time.time()
+                    output = send("prometheus", 9444, "api/v1/query?" + urlencode({"query": _query(labels), "time": at}),
+                                  "query", client="observer")
+                    _, projected = _observe(json.loads(output), labels, at)
+                    selected = next((item["state"] for item in projected["active"] if item["name"] == alert_name), None)
+                    saw_pending |= selected == "pending"
+                    saw_firing |= selected == "firing"
+                    if attachments:
+                        assert all(item["name"] != HEALTH_ALERTS[0] for item in projected["active"])
+                notices = [row for row in records if row["alert"] == alert_name and row["environment"] == "source"]
+                relevant = [(row["status"], row["http_status"]) for row in notices]
+                if relevant[:3] != [("firing", 503), ("firing", 204), ("resolved", 204)] or not saw_firing:
+                    time.sleep(2)
+                    continue
+                if paired:
+                    after_resolution = ("paired_observations" in result and sampled_source is not None
+                        and sampled_at >= notices[2]["observed_at"]
+                        and all(item["name"] != alert_name for item in sampled_source["active"]))
+                else:
+                    after_resolution = (projected["evaluation"] == "observed" and selected is None
+                                        and at >= notices[2]["observed_at"])
+                if after_resolution:
                     result["delivery"] = relevant
                     result["scoped_api_firing_seen"] = saw_firing
                     result["scoped_api_pending_seen"] = saw_pending
-                    result["scoped_api_after_resolution"] = projected
-                    assert saw_firing and projected["evaluation"] == "observed" and selected is None
+                    result["scoped_api_after_resolution"] = sampled_source if paired else projected
                     break
                 time.sleep(2)
             else:
