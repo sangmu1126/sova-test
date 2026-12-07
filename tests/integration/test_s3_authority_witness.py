@@ -158,6 +158,31 @@ def test_record_requires_exact_scope_and_shape(store, field, value):
         w.latest(APP, UNIT)
 
 
+def test_locked_non_object_is_rejected_instead_of_raising_an_unexpected_error(store):
+    w = witness(store)
+    client, bucket = store
+    client.put_object(Bucket=bucket, Key=w._prefix(APP, UNIT) + "000000000001.json",
+                      Body=b'[{"revision":1}]', ObjectLockMode="COMPLIANCE",
+                      ObjectLockRetainUntilDate=datetime.now(UTC) + HOUR)
+    with pytest.raises(ContractError, match="chain is broken"):
+        w.latest(APP, UNIT)
+
+
+def test_append_compares_retained_body_and_stops_on_disagreement(store, monkeypatch):
+    w = witness(store)
+    read = w._locked_body
+
+    def inconsistent_read(key, version):
+        _, mode, lock_until = read(key, version)
+        return b'{}', mode, lock_until
+
+    with monkeypatch.context() as stub:
+        stub.setattr(w, "_locked_body", inconsistent_read)
+        with pytest.raises(ContractError, match="differs after append"):
+            w.append(APP, UNIT, "opened", {"revision": 1})
+    assert w.latest(APP, UNIT) == {"revision": 1}
+
+
 def test_oversized_locked_record_is_refused(store):
     w = witness(store)
     client, bucket = store

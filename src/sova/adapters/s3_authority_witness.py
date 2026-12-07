@@ -35,6 +35,7 @@ from sova.domain.contracts import ContractError, canonical_json, digest, identif
 _GENESIS = "0" * 64
 _MODES = ("COMPLIANCE", "GOVERNANCE")
 _MAX_ENTRY_BYTES = 262144
+_ENTRY_FIELDS = {"tenant_id", "application_id", "unit_digest", "action", "record", "seq", "prev"}
 
 
 class S3ObjectLockAuthorityWitness:
@@ -101,7 +102,7 @@ class S3ObjectLockAuthorityWitness:
             body = stream.read(_MAX_ENTRY_BYTES + 1)
             if len(body) > _MAX_ENTRY_BYTES:
                 raise ContractError("Authority witness entry exceeds its size bound")
-            return body, utc(until)
+            return body, mode, utc(until)
         finally:
             stream.close()
 
@@ -114,18 +115,23 @@ class S3ObjectLockAuthorityWitness:
             key = f"{prefix}{number:012d}.json"
             if key not in versions:
                 raise ContractError("Authority witness sequence has a gap")
-            body, until = self._locked_body(key, versions[key])
+            body, _, until = self._locked_body(key, versions[key])
             try:
                 entry = json.loads(body)
-                canonical = canonical_json(entry, limit=_MAX_ENTRY_BYTES).encode()
             except (ValueError, RecursionError) as error:
                 raise ContractError("Authority witness entry is malformed") from error
-            if (canonical != body or type(entry.get("seq")) is not int
+            if (type(entry) is not dict or set(entry) != _ENTRY_FIELDS
+                    or canonical_json(entry, limit=_MAX_ENTRY_BYTES).encode() != body
+                    or type(entry.get("seq")) is not int
                     or type(entry.get("record")) is not dict
                     or (entry.get("seq"), entry.get("prev"), entry.get("tenant_id"),
                         entry.get("application_id"), entry.get("unit_digest"))
                     != (number, previous, self.tenant_id, application_id, unit_digest)):
                 raise ContractError("Authority witness chain is broken")
+            try:
+                identifier(entry["action"], "action", limit=512)
+            except ContractError as error:
+                raise ContractError("Authority witness chain has an invalid action") from error
             latest = entry["record"]
             previous = hashlib.sha256(body).hexdigest()
         if until is not None and until <= self.clock():
@@ -156,15 +162,17 @@ class S3ObjectLockAuthorityWitness:
         except ClientError as error:
             # Someone else appended this sequence number first: never overwrite.
             raise ContractError("Authority witness append refused") from error
-        # Readback: the stored version carries the lock that was asked for.
+        # Verify the retained version's contents, not just a successful PUT or HEAD.
         version = put.get("VersionId")
         if not isinstance(version, str) or not version or version == "null":
             raise ContractError("Authority witness append missing its version")
-        head = self.client.head_object(Bucket=self.bucket, Key=key, VersionId=version)
-        locked_until = head.get("ObjectLockRetainUntilDate")
-        if (head.get("VersionId") != version or head.get("ObjectLockMode") != self.mode
-                or locked_until is None or utc(locked_until) < until - timedelta(seconds=1)):
+        retained, mode, locked_until = self._locked_body(key, version)
+        if retained != body:
+            raise ContractError("Authority witness entry differs after append")
+        if mode != self.mode or locked_until < until - timedelta(seconds=1):
             raise ContractError("Authority witness entry stored without its lock")
+        if self._versions(key) != {key: version}:
+            raise ContractError("Authority witness entry version changed after append")
 
     def latest(self, application_id, unit_digest):
         _, _, latest = self._chain(application_id, unit_digest)
