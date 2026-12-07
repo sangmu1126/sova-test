@@ -3,7 +3,9 @@
 import asyncio
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 import hashlib
+from pathlib import Path
 import re
 import ssl
 from urllib.parse import urlsplit
@@ -18,6 +20,9 @@ _PROFILE = re.compile(r"arn:aws:bedrock:([a-z]{2}(?:-[a-z]+)+-[0-9]+):[0-9]{12}:
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}")
 _BODY_LIMIT = 65536
 _LOCAL_RESPONSE_SECONDS = 15
+_VERTEX_PROJECT = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
+_VERTEX_MODEL = re.compile(r"gemini-3(?:\.[0-9]+)?-(?:flash(?:-lite)?|pro)(?:-[0-9]{3})?")
+_VERTEX_HOSTS = {"us": "aiplatform.us.rep.googleapis.com", "eu": "aiplatform.eu.rep.googleapis.com"}
 
 
 def _tokens(value, limit):
@@ -36,6 +41,35 @@ def _require_current(endpoint, clock):
     if not endpoint.observed_at <= current < endpoint.valid_until:
         raise ContractError("AI endpoint facts expired before provider dispatch")
     return current
+
+
+def _registered_tls(ca_file, ca_sha256):
+    ca = private_text(ca_file)
+    if hashlib.sha256(ca.encode()).hexdigest() != ca_sha256:
+        raise ContractError("Registered model CA digest mismatch")
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls.minimum_version = ssl.TLSVersion.TLSv1_2
+    tls.load_verify_locations(cadata=ca)
+    return tls
+
+
+async def _bounded_post(url, body, *, tls, token, seconds, transport=None):
+    import httpx
+
+    async with asyncio.timeout(seconds):
+        async with httpx.AsyncClient(verify=tls, trust_env=False, follow_redirects=False, transport=transport,
+                                     timeout=httpx.Timeout(4, read=10)) as client:
+            async with client.stream("POST", url,
+                                     headers={"authorization": "Bearer " + token, "accept-encoding": "identity"},
+                                     json=body) as response:
+                if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
+                    raise ContractError("Registered model request refused")
+                raw = bytearray()
+                async for chunk in response.aiter_raw(chunk_size=4096):
+                    raw.extend(chunk)
+                    if len(raw) > _BODY_LIMIT:
+                        raise ContractError("Model output exceeds response budget")
+    return json_document(raw.decode(), _BODY_LIMIT)
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,45 +154,22 @@ class VLLMTextRoute:
                 or not _MODEL.fullmatch(self.model)):
             raise ContractError("Registered local model HTTPS authority and model required")
 
-    async def _request(self, payload, tls, token, seconds):
-        import httpx
-
-        async with asyncio.timeout(seconds):
-            async with httpx.AsyncClient(verify=tls, trust_env=False, follow_redirects=False,
-                                         timeout=httpx.Timeout(4, read=10)) as client:
-                async with client.stream("POST", self.origin + "/v1/chat/completions",
-                                         headers={"authorization": "Bearer " + token, "accept-encoding": "identity"},
-                                         json={"model": self.model, "stream": False, "n": 1,
-                                               "max_tokens": self.max_tokens,
-                                               "messages": [{"role": "user", "content": payload}]}) as response:
-                    if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
-                        raise ContractError("Registered local model request refused")
-                    raw = bytearray()
-                    async for chunk in response.aiter_raw(chunk_size=4096):
-                        raw.extend(chunk)
-                        if len(raw) > _BODY_LIMIT:
-                            raise ContractError("Local model output exceeds response budget")
-                    return raw
-
     def invoke(self, endpoint, payload, *, clock):
         import httpx
 
         if endpoint.provider != self.provider:
             raise ContractError("Local model route does not match the approved provider")
         try:
-            ca = private_text(self.ca_file)
-            if hashlib.sha256(ca.encode()).hexdigest() != self.ca_sha256:
-                raise ContractError("Registered local model CA digest mismatch")
-            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            tls.minimum_version = ssl.TLSVersion.TLSv1_2
-            tls.load_verify_locations(cadata=ca)
+            tls = _registered_tls(self.ca_file, self.ca_sha256)
             token = private_text(self.token_file, limit=4096).strip()
             if not re.fullmatch(r"[!-~]{32,4096}", token):
                 raise ContractError("Scoped local model credential required")
             current = _require_current(endpoint, clock)
             budget = min(_LOCAL_RESPONSE_SECONDS, (endpoint.valid_until - current).total_seconds())
-            raw = asyncio.run(self._request(payload, tls, token, budget))
-            output = json_document(raw.decode(), _BODY_LIMIT)
+            output = asyncio.run(_bounded_post(self.origin + "/v1/chat/completions", {
+                "model": self.model, "stream": False, "n": 1, "max_tokens": self.max_tokens,
+                "messages": [{"role": "user", "content": payload}],
+            }, tls=tls, token=token, seconds=budget))
             if output["model"] != self.model or type(output["choices"]) is not list or len(output["choices"]) != 1:
                 raise ContractError("Local response does not match the approved model")
             choice = output["choices"][0]
@@ -179,3 +190,69 @@ class LlamaCppTextRoute(VLLMTextRoute):
 
     __slots__ = ()
     provider = "llama-cpp"
+
+
+@dataclass(frozen=True, slots=True)
+class VertexGeminiTextRoute:
+    project_id: str
+    jurisdiction: str
+    model: str
+    model_version: str
+    ca_file: str
+    ca_sha256: str
+    token_file: str
+    max_tokens: int
+
+    def __post_init__(self):
+        _tokens(self.max_tokens, 512)
+        digest(self.ca_sha256)
+        if (self.jurisdiction not in _VERTEX_HOSTS or not _VERTEX_PROJECT.fullmatch(self.project_id)
+                or not _VERTEX_MODEL.fullmatch(self.model) or not _MODEL.fullmatch(self.model_version)
+                or any(not Path(path).is_absolute() for path in (self.ca_file, self.token_file))):
+            raise ContractError("Jurisdictional first-party Gemini text endpoint required")
+
+    def invoke(self, endpoint, payload, *, clock, transport=None):
+        import httpx
+
+        processing = next(rule.locations for rule in endpoint.rules if rule.phase is DataPhase.PROCESSING)
+        if endpoint.provider != "vertex-gemini" or set(processing) != {self.jurisdiction}:
+            raise ContractError("Gemini processing must stay in the approved jurisdiction")
+        try:
+            credential = json_document(private_text(self.token_file, limit=8192), 8192)
+            if (set(credential) != {"project_id", "jurisdiction", "access_token", "expires_at"}
+                    or (credential["project_id"], credential["jurisdiction"]) != (self.project_id, self.jurisdiction)
+                    or type(credential["access_token"]) is not str
+                    or not re.fullmatch(r"[A-Za-z0-9._~+/-]{32,4096}={0,2}", credential["access_token"])):
+                raise ContractError("Gemini credential scope invalid")
+            expires = utc(datetime.fromisoformat(credential["expires_at"]))
+            tls = _registered_tls(self.ca_file, self.ca_sha256)
+            current = _require_current(endpoint, clock)
+            if not timedelta(0) < expires - current <= timedelta(hours=1):
+                raise ContractError("Current short-lived Gemini credential required")
+            budget = min(_LOCAL_RESPONSE_SECONDS, (min(expires, endpoint.valid_until) - current).total_seconds())
+            target = (f"https://{_VERTEX_HOSTS[self.jurisdiction]}/v1/projects/{self.project_id}"
+                      f"/locations/{self.jurisdiction}/publishers/google/models/{self.model}:generateContent")
+            response = asyncio.run(_bounded_post(target, {
+                "contents": [{"role": "user", "parts": [{"text": payload}]}],
+                "generationConfig": {"candidateCount": 1, "maxOutputTokens": self.max_tokens},
+            }, tls=tls, token=credential["access_token"], seconds=budget, transport=transport))
+            candidates = response["candidates"]
+            if response["modelVersion"] != self.model_version or type(candidates) is not list or len(candidates) != 1:
+                raise ContractError("Gemini returned a different model or candidate count")
+            item = candidates[0]
+            if item["finishReason"] != "STOP" or item["content"]["role"] != "model":
+                raise ContractError("Gemini did not complete the registered text request")
+            parts = item["content"]["parts"]
+            if (type(parts) is not list or not parts or any(type(part) is not dict or set(part) != {"text"}
+                                                           or type(part["text"]) is not str for part in parts)):
+                raise ContractError("Gemini returned content outside the text contract")
+            usage = response["usageMetadata"]
+            count, thoughts = usage["candidatesTokenCount"], usage.get("thoughtsTokenCount", 0)
+            _tokens(count, self.max_tokens)
+            if type(thoughts) is not int or not 0 <= thoughts <= self.max_tokens - count:
+                raise ContractError("Gemini response exceeds the approved output budget")
+            return _text("".join(part["text"] for part in parts))
+        except ContractError:
+            raise
+        except (ValueError, TypeError, OSError, KeyError, AttributeError, httpx.HTTPError):
+            raise ContractError("Gemini route unavailable or response unverified") from None

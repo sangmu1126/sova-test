@@ -172,6 +172,114 @@ def test_authenticated_route_checks_residency_tls_and_at_most_once_dispatch(
         assert conn.execute("SELECT count(*) FROM sova_control.ai_text_dispatches").fetchone()[0] == 0
 
 
+def test_gemini_uses_only_the_approved_jurisdiction_and_discards_revoked_results(
+        postgres_database, tmp_path, now, completion_endpoint):
+    _, ca, _, _ = completion_endpoint
+    dsn, role = postgres_database
+    tenant = "tenant-vertex-gemini"
+    scope = ResourceScope(tenant, APP, ENV, ROUTE)
+    url = URL.replace(TENANT, tenant)
+    token_path, registration = (tmp_path / name for name in ("gemini-token.json", "gemini.json"))
+    credential = {"project_id": "qualified-test", "jurisdiction": "eu", "access_token": "test." + "a" * 40,
+                  "expires_at": (now + timedelta(minutes=10)).isoformat()}
+    transport = {"project_id": credential["project_id"], "jurisdiction": credential["jurisdiction"],
+                 "model": "gemini-3.5-flash", "model_version": "gemini-3.5-flash-001", "ca_file": str(ca),
+                 "ca_sha256": hashlib.sha256(ca.read_bytes()).hexdigest(), "token_file": str(token_path), "max_tokens": 16}
+    doc = route_document(transport, now, deployment_sha256="b" * 64, evidence_sha256="a" * 64,
+                         provider="vertex-gemini", tenant=tenant)
+    doc["daily_dispatch_limit"] = 15
+    binding = doc["routes"][0]
+    for side in ("facts", "policy"):
+        binding[side]["rules"] = {str(phase): ["eu"] for phase in DataPhase}
+
+    def save(path, value):
+        path.write_text(json.dumps(value))
+        path.chmod(0o600)
+
+    save(token_path, credential)
+    save(registration, doc)
+    calls, mode, at = [], ["ok"], [now]
+
+    class Stream(httpx.AsyncByteStream):
+        def __init__(self, value):
+            self.value = value
+
+        async def __aiter__(self):
+            yield json.dumps(self.value).encode()
+
+    def provider(request):
+        assert request.url == ("https://aiplatform.eu.rep.googleapis.com/v1/projects/qualified-test/locations/eu/"
+                               "publishers/google/models/gemini-3.5-flash:generateContent")
+        assert request.method == "POST" and request.headers["authorization"] == "Bearer " + credential["access_token"]
+        assert json.loads(request.content) == {"contents": [{"role": "user", "parts": [{"text": "Synthetic text"}]}],
+            "generationConfig": {"candidateCount": 1, "maxOutputTokens": 16}}
+        calls.append(mode[0])
+        if mode[0] == "redirect":
+            return httpx.Response(302, headers={"location": "https://aiplatform.googleapis.com/unapproved"})
+        response = {"modelVersion": transport["model_version"], "candidates": [{"finishReason": "STOP",
+            "content": {"role": "model", "parts": [{"text": "Synthetic answer"}]}}],
+            "usageMetadata": {"candidatesTokenCount": 4, "thoughtsTokenCount": 2}}
+        if mode[0] == "thoughts":
+            response["usageMetadata"]["thoughtsTokenCount"] = 15
+        if mode[0] == "different-model":
+            response["modelVersion"] = "changed"
+        if mode[0] == "tool":
+            response["candidates"][0]["content"]["parts"] = [{"functionCall": {"name": "unregistered"}}]
+        if mode[0] == "withdrawn":
+            binding["subjects"] = ["replacement"]
+            save(registration, doc)
+        if mode[0] == "expired-after-send":
+            at[0] = now + timedelta(minutes=3)
+        return httpx.Response(200, stream=Stream(response))
+
+    def connect():
+        return psycopg.connect(dsn, user=role)
+
+    principal = Principal("caller", tenant, frozenset({Role.AI_INVOKER}))
+    hosted = HostedTextAI(str(registration), reserve=PostgresAIDispatch(connect).reserve, clock=lambda: at[0],
+                          gemini_transport=httpx.MockTransport(provider))
+    app = create_app(ControlPlane(connect, settings=None, clock=lambda: at[0]), lambda _: principal, ai_text=hosted)
+    headers = {"authorization": "opaque-fixture"}
+    with TestClient(app) as client:
+        def body(request_id):
+            current = client.get(url, headers=headers)
+            assert current.status_code == 200
+            return {"request_id": request_id, "text": "Synthetic text",
+                    **{k: current.json()[k] for k in ("deployment_revision", "policy_digest")}}
+
+        save(token_path, credential | {"expires_at": now.isoformat()})
+        assert client.post(url, headers=headers, json=body("expired-token")).status_code == 422
+        save(token_path, credential)
+        binding["facts"]["rules"]["processing"] = ["us"]
+        save(registration, doc)
+        assert client.post(url, headers=headers, json=body("wrong-region")).status_code == 422
+        assert not calls
+        binding["facts"]["rules"]["processing"] = ["eu"]
+        save(registration, doc)
+
+        for name, expected in (("ok", 200), ("different-model", 422), ("tool", 422), ("thoughts", 422),
+                               ("redirect", 422), ("withdrawn", 404), ("expired-after-send", 422)):
+            mode[0] = name
+            request = body(name)
+            response = client.post(url, headers=headers, json=request)
+            assert response.status_code == expected, response.text
+            if expected == 200:
+                assert response.json()["response"] == "Synthetic answer"
+            else:
+                assert "Synthetic answer" not in response.text
+            binding["subjects"] = ["caller"]
+            at[0] = now
+            save(registration, doc)
+            assert client.post(url, headers=headers, json=request).status_code == 409
+        assert calls == ["ok", "different-model", "tool", "thoughts", "redirect", "withdrawn", "expired-after-send"]
+
+    with connect() as conn:
+        conn.execute("SELECT set_config('sova.tenant_id', %s, true)", (scope.tenant_id,))
+        rows = conn.execute("SELECT to_jsonb(d) FROM sova_control.ai_text_dispatches d").fetchall()
+        assert len(rows) == len(calls) + 1  # Expired token still has its unique pre-dispatch reservation.
+        assert "Synthetic text" not in str(rows) and credential["access_token"] not in str(rows)
+
+
 @pytest.mark.postgres_tls
 def test_local_dispatch_reaches_the_registered_model_once(postgres_database, tmp_path, now):
     location = os.environ.get("SOVA_TEST_LOCAL_MODEL_CONFIG")

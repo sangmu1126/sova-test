@@ -5,7 +5,7 @@ from datetime import datetime
 import hashlib
 from pathlib import Path
 
-from sova.adapters.ai_text_routes import BedrockTextRoute, LlamaCppTextRoute, VLLMTextRoute, bedrock_client
+from sova.adapters.ai_text_routes import BedrockTextRoute, LlamaCppTextRoute, VLLMTextRoute, VertexGeminiTextRoute, bedrock_client
 from sova.adapters.kubernetes.https import private_text
 from sova.application.ai_gateway import AIGateway
 from sova.domain.ai_residency import AIEndpointFacts, AIResidencyPolicy, DataClass, DataPhase, LocationRule
@@ -37,7 +37,7 @@ class Binding:
     purpose: str
     policy: AIResidencyPolicy
     endpoint: AIEndpointFacts
-    transport: BedrockTextRoute | VLLMTextRoute
+    transport: BedrockTextRoute | VLLMTextRoute | VertexGeminiTextRoute
 
 
 def _binding(raw):
@@ -59,6 +59,9 @@ def _binding(raw):
             raise ContractError("Use absolute credential references for the local model")
         local_route = VLLMTextRoute if provider == "vllm" else LlamaCppTextRoute
         transport = local_route(**route)
+    elif provider == "vertex-gemini":
+        _exact(route, "project_id jurisdiction model model_version ca_file ca_sha256 token_file max_tokens")
+        transport = VertexGeminiTextRoute(**route)
     else:
         raise ContractError("Unsupported AI provider adapter")
     if type(raw["subjects"]) is not list or not 1 <= len(raw["subjects"]) <= 64:
@@ -80,10 +83,11 @@ def _binding(raw):
 
 
 class HostedTextAI:
-    def __init__(self, path, *, reserve, clock, client_factory=bedrock_client):
+    def __init__(self, path, *, reserve, clock, client_factory=bedrock_client, gemini_transport=None):
         if not Path(path).is_absolute():
             raise ContractError("Private AI configuration needs an absolute path")
         self.path, self.reserve, self.clock, self.client_factory = path, reserve, clock, client_factory
+        self.gemini_transport = gemini_transport
 
     def _binding(self, principal, scope):
         if (Role.AI_INVOKER not in principal.roles or principal.tenant_id != scope.tenant_id):
@@ -140,6 +144,8 @@ class HostedTextAI:
             if isinstance(binding.transport, BedrockTextRoute):
                 return binding.transport.invoke(endpoint, payload, client_factory=self.client_factory,
                                                 clock=authorize_dispatch)
+            if isinstance(binding.transport, VertexGeminiTextRoute):
+                return binding.transport.invoke(endpoint, payload, clock=authorize_dispatch, transport=self.gemini_transport)
             return binding.transport.invoke(endpoint, payload, clock=authorize_dispatch)
 
         gateway = AIGateway(
@@ -149,8 +155,15 @@ class HostedTextAI:
             authenticate_endpoint=lambda endpoint: endpoint == binding.endpoint,
             invoke=invoke, clock=self.clock,
         )
-        return gateway.complete(
+        result = gateway.complete(
             principal, scope=scope, request_id=body["request_id"], endpoint_id=scope.resource_id,
             expected_deployment=body["deployment_revision"], expected_policy_digest=body["policy_digest"],
             purpose=binding.purpose, capability="chat", payload=body["text"],
         )
+        read_current()
+        returned = utc(self.clock())
+        if not _instant(result["receipt"]["dispatched_at"]) <= returned < min(
+            binding.policy.valid_until, binding.endpoint.valid_until
+        ):
+            raise ContractError("AI authorization expired before response delivery")
+        return result
