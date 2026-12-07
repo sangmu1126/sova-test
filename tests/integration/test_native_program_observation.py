@@ -268,14 +268,14 @@ def test_native_readiness_verifies_one_run_and_its_completed_phases(service, now
     target = replace(source, environment_id="onprem")
     revisions = RevisionSet(*("b" * 64,) * 4)
     expiry = now + timedelta(minutes=10)
-    base = six_area_program(source, target, revisions, issued_at=now - timedelta(seconds=1), valid_until=expiry)
+    run = {"run_id": "trial-one", "cutover_operation_id": "cutover-one", "postcheck_operation_id": "postcheck-one"}
+    base = six_area_program(source, target, revisions, issued_at=now - timedelta(seconds=1), valid_until=expiry, run=run)
     client_obligation = VerificationObligation(
         "migration:client-receipts", target, Gate.POSTFLIGHT, CLIENT_COMPLETION_VERIFIER,
     )
     program = replace(base, requirements=base.requirements + (
         ProgramRequirement(MigrationArea.MIGRATION, client_obligation, "Independent client completion"),
     ))
-    run = {"run_id": "trial-one", "cutover_operation_id": "cutover-one", "postcheck_operation_id": "postcheck-one"}
     signer = Ed25519EvidenceSigner(Ed25519PrivateKey.generate(), issuer_id="run-verifier", key_id="test-key")
     obligations = tuple(req.obligation for req in program.requirements)
     verifiers = tuple(o.verifier_version for o in obligations)
@@ -316,7 +316,12 @@ def test_native_readiness_verifies_one_run_and_its_completed_phases(service, now
         details = summary if item == client_obligation else {
             "report_sha256": sha256(item.obligation_id.encode()).hexdigest(),
         }
-        artifact = bind_program_observation(program, registered.digest, item.obligation_id, details, run=reference)
+        artifact = bind_program_observation(program, registered.digest, item.obligation_id, details, run=run)
+        if reference is None:
+            artifact.pop("run")
+            artifact["artifact_type"] = "migration_program_observation_v1"
+        elif reference != run:
+            artifact["run"] = reference
         fingerprint = sha256(observation_text(artifact).encode()).hexdigest()
         proof = EvidenceRecord(f"{item.obligation_id}-{offset}", item.obligation_id, target, revisions,
                                item.verifier_version, stamp, expiry, VerificationResult.PASS, "controlled-test", fingerprint)
@@ -384,8 +389,19 @@ def test_native_readiness_verifies_one_run_and_its_completed_phases(service, now
         assert read()["reason"] == "evidence_missing"
         publish(obligations[0], 3, run | {"postcheck_operation_id": "other-operation"})
         assert read()["reason"] == "evidence_missing"
-        publish(obligations[0], 4, None)
+        legacy = publish(obligations[0], 4, None)
         assert read()["reason"] == "evidence_missing"
+        cutover_binding, _ = phases[MigrationPhase.CUTOVER]
+        with pytest.raises(ContractError, match="superseded"):
+            programs.require_evidence(cutover_binding, evidence, operation_id=run["cutover_operation_id"])
+        with pytest.raises(ContractError, match="mixes different"):
+            programs.require_evidence(cutover_binding, (legacy, *evidence[1:]),
+                                      operation_id=run["cutover_operation_id"])
+        with pytest.raises(ContractError, match="no phase evidence"):
+            programs.require_evidence(cutover_binding, (), operation_id=run["cutover_operation_id"])
+        with pytest.raises(ContractError, match="compiled migration run"):
+            bind_program_observation(program, registered.digest, obligations[0].obligation_id,
+                                     {"report_sha256": "f" * 64})
         latest = publish(obligations[0], 5, run)
         current = (latest, *evidence[1:])
         cutover_binding, _ = phases[MigrationPhase.CUTOVER]

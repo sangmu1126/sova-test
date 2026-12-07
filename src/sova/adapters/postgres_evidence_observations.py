@@ -22,6 +22,18 @@ def observation_text(observation):
     return canonical_json(observation, limit=65536)
 
 
+def evidence_channel_key(obligation_id, scope, issuer):
+    return "".join(hashlib.md5(part.encode(), usedforsecurity=False).hexdigest() for part in (
+        scope.tenant_id, scope.application_id, issuer, scope.environment_id, scope.resource_id, obligation_id,
+    ))
+
+
+def lock_app_evidence(conn, tenant, application, *, shared):
+    lock = "pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"
+    conn.execute(f"SELECT {lock}(hashtextextended('sova.program.evidence/v1/' || jsonb_build_array(%s::text,%s::text)::text,0))",
+                 (tenant, application))
+
+
 class PostgresEvidenceObservations:
     def __init__(self, connect, *, tenant_id):
         self.tenant_id = identifier(tenant_id, "tenant_id")

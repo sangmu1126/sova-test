@@ -245,9 +245,12 @@ class MigrationProgram:
     issued_at: datetime
     valid_until: datetime
     requirements: tuple[ProgramRequirement, ...]
+    run_digest: str | None = None
 
     def __post_init__(self):
         a, b = self.source_scope, self.target_scope
+        if self.run_digest is not None:
+            digest(self.run_digest)
         if (
             not isinstance(a, ResourceScope)
             or not isinstance(b, ResourceScope)
@@ -301,7 +304,8 @@ class MigrationProgram:
         from dataclasses import asdict
 
         return {
-            "schema_version": 1,
+            "schema_version": 1 if self.run_digest is None else 2,
+            **({"run_digest": self.run_digest} if self.run_digest is not None else {}),
             "source_scope": asdict(self.source_scope),
             "target_scope": asdict(self.target_scope),
             "revisions": asdict(self.revisions),
@@ -381,7 +385,7 @@ class MigrationProgram:
         }
 
 
-def six_area_program(source_scope, target_scope, revisions, *, issued_at, valid_until):
+def six_area_program(source_scope, target_scope, revisions, *, issued_at, valid_until, run=None):
     return MigrationProgram(
         source_scope,
         target_scope,
@@ -396,6 +400,7 @@ def six_area_program(source_scope, target_scope, revisions, *, issued_at, valid_
             )
             for area, name, gate, verifier, objective in _SPECIFICATIONS
         ),
+        run_digest=program_run_digest(run) if run is not None else None,
     )
 
 
@@ -422,6 +427,8 @@ def bind_program_observation(program, contract_sha256, obligation_id, observatio
         raise ContractError("A stored migration program and a measured observation are required")
     if not any(item.obligation.obligation_id == obligation_id for item in program.requirements):
         raise ContractError("Observation does not belong to this migration program")
+    if program.run_digest is not None and (run is None or program_run_digest(run) != program.run_digest):
+        raise ContractError("Observation differs from the compiled migration run")
     document = {
         "artifact_type": "migration_program_observation_v1",
         "program_sha256": program.fingerprint,

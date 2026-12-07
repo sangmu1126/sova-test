@@ -1,13 +1,13 @@
 """Read the six themes from the scoped program and currently trusted signatures."""
 
 from datetime import timedelta
-from hashlib import md5, sha256
+from hashlib import sha256
 
 from psycopg import Error as PostgresError
 from psycopg.types.json import Jsonb
 
 from sova.adapters.ed25519_evidence import Ed25519EvidenceVerifier
-from sova.adapters.postgres_evidence_observations import PostgresEvidenceObservations, observation_text
+from sova.adapters.postgres_evidence_observations import PostgresEvidenceObservations, evidence_channel_key, lock_app_evidence, observation_text
 from sova.adapters.postgres_governance import PostgresSecurityHolds
 from sova.adapters.postgres_migration_programs import PostgresMigrationProgramRepository
 from sova.adapters.postgres_operations import PostgresOperationRepository
@@ -69,10 +69,7 @@ def _channels(program, issuers):
 
 
 def _channel_ref(obligation_id, scope, issuer):
-    channel = "".join(md5(part.encode(), usedforsecurity=False).hexdigest() for part in (
-        scope.tenant_id, scope.application_id, issuer, scope.environment_id, scope.resource_id, obligation_id,
-    ))
-    return {"id": obligation_id, "issuer": issuer, "channel": channel}
+    return {"id": obligation_id, "issuer": issuer, "channel": evidence_channel_key(obligation_id, scope, issuer)}
 
 
 def _bound_artifact(record, obligation_id, artifact, spec, availability):
@@ -115,11 +112,14 @@ def publish_program_observation(lifecycle, registrations, application, spec, env
     with lifecycle.transaction() as conn:
         conn.execute("SET LOCAL statement_timeout='2500ms'")
         lock_service_contract(conn, lifecycle.tenant_id, application, shared=True)
+        lock_app_evidence(conn, lifecycle.tenant_id, application, shared=False)
         conn.execute("SELECT pg_advisory_xact_lock_shared(hashtextextended(%s,0))", (trust_lock,))
         current = registrations._current(conn, "service_contract", application)
         if current is None or current.digest != spec["contract_sha256"]:
             raise ContractError("The registered service contract no longer matches")
         program = programs._get_program(conn, application, spec["program_sha256"])
+        if not _registered_run_matches(program, spec):
+            raise ContractError("Registration differs from the compiled migration run")
         item = next((r.obligation for r in program.requirements if r.obligation.obligation_id == record.obligation_id), None)
         now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
         if (item is None or record.scope != item.scope or record.verifier_version != item.verifier_version
@@ -223,6 +223,12 @@ def _run_verification(programs, lifecycle, application, program, run, report, ob
     return dict(result, status="verified", reason=None, phase_receipts=receipts)
 
 
+def _registered_run_matches(program, spec):
+    return program.run_digest is None or (
+        "run" in spec and program_run_digest(spec["run"]) == program.run_digest
+    )
+
+
 def read_program_observation(lifecycle, registrations, application, spec, *, clock):
     try:
         issuers = check_program_observation_registration(spec)
@@ -231,7 +237,7 @@ def read_program_observation(lifecycle, registrations, application, spec, *, clo
             return unavailable()
         programs = PostgresMigrationProgramRepository(lifecycle)
         program = programs.get_program(application, spec["program_sha256"])
-        if not program.issued_at <= utc(clock()) < program.valid_until:
+        if not _registered_run_matches(program, spec) or not program.issued_at <= utc(clock()) < program.valid_until:
             return unavailable()
         availability = before.document["spec"]["availability"]
         envelopes, completions = _envelopes(lifecycle, application, _channels(program, issuers), spec, availability)

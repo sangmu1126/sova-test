@@ -12,6 +12,7 @@ from sova_security.adapters.signed_evidence_codec import decode_envelope
 
 from sova.adapters.ed25519_evidence import Ed25519EvidenceVerifier
 from sova.adapters.migration_codec import decode_migration_program
+from sova.adapters.postgres_evidence_observations import evidence_channel_key, lock_app_evidence
 from sova.adapters.postgres_registrations import lock_service_contract
 from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
 from sova.application.migration_phases import (
@@ -90,7 +91,14 @@ class PostgresMigrationProgramRepository:
         """Authenticate the source/target program and current contract in one storage snapshot."""
         with self.lifecycle.transaction() as conn:
             conn.execute("SET LOCAL statement_timeout='2500ms'")
-            return self._require_evidence(conn, binding, evidence, operation_id=operation_id)
+            run_digest = self._require_evidence(conn, binding, evidence, operation_id=operation_id)
+            if run_digest is not None and operation_id is not None:
+                app = binding.plan.application_id
+                lock_app_evidence(conn, self.tenant_id, app, shared=True)
+                now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+                accepted = self._current_phase_proofs(binding, evidence, now)
+                self._require_current_run_signatures(conn, app, evidence, accepted)
+            return run_digest
 
     def _require_evidence(self, conn, binding, evidence, *, operation_id=None):
         if (type(evidence) is not tuple or len(evidence) > 4096
@@ -102,6 +110,8 @@ class PostgresMigrationProgramRepository:
         refs = [{"obligation_id": record.obligation_id, "artifact_digest": record.artifact_digest}
                 for record in evidence if record.obligation_id in due]
         if not refs:
+            if binding.program.run_digest is not None:
+                raise ContractError("The compiled run has no phase evidence")
             # The execution gate still requires every due proof.
             return
         receipts_due = {
@@ -137,9 +147,12 @@ class PostgresMigrationProgramRepository:
         run = runs[0]
         if any(value != run for value in runs):
             raise ContractError("Phase evidence mixes different migration runs")
+        run_digest = program_run_digest(run) if run is not None else None
+        if binding.program.run_digest is not None and run_digest != binding.program.run_digest:
+            raise ContractError("Phase evidence differs from the compiled migration run")
         if run is not None and operation_id is not None:
             self._require_operation_run(conn, binding, operation_id, run)
-        return program_run_digest(run) if run is not None else None
+        return run_digest
 
     def _require_operation_run(self, conn, binding, operation_id, run):
         if binding.phase not in (MigrationPhase.CUTOVER, MigrationPhase.POSTCHECK):
@@ -159,6 +172,15 @@ class PostgresMigrationProgramRepository:
                     or cutover.run_digest != program_run_digest(run)):
                 raise ContractError("The signed migration run has no matching cutover")
 
+    @staticmethod
+    def _current_phase_proofs(binding, evidence, now):
+        gate = binding.execution_gate(binding.plan, now)
+        assessment = evaluate_gate(gate, binding.plan.obligations, evidence, binding.plan.revisions, now=now)
+        required = tuple(d for d in assessment.decisions if d.obligation.required and d.obligation.due_gate <= gate)
+        if not required or any(d.result != VerificationResult.PASS or d.evidence_id is None for d in required):
+            raise ContractError("Phase requires current passing evidence")
+        return {d.evidence_id for d in required}
+
     def _require_current_run_signatures(self, conn, application, evidence, accepted):
         records = {item.evidence_id: item for item in evidence if item.evidence_id in accepted}
         rows = conn.execute(
@@ -169,6 +191,21 @@ class PostgresMigrationProgramRepository:
         ).fetchall()
         if len(rows) != len(accepted):
             raise ContractError("The run has missing signed evidence at completion")
+        channels = [{"id": evidence_id, "issuer": issuer,
+                     "channel": evidence_channel_key(records[evidence_id].obligation_id, records[evidence_id].scope, issuer)}
+                    for evidence_id, issuer, *_ in rows]
+        current = conn.execute("""SELECT ref.id, array_agg(candidate.evidence_id ORDER BY candidate.stamp DESC),
+                       count(DISTINCT candidate.stamp)
+                FROM jsonb_to_recordset(%s::jsonb) AS ref(id text,issuer text,channel text)
+                CROSS JOIN LATERAL (
+                    SELECT evidence_id,program_observed_key AS stamp FROM sova_control.signed_security_evidence
+                    WHERE program_channel_key=ref.channel COLLATE "C" AND issuer_id=ref.issuer
+                      AND tenant_id=%s AND application_id=%s
+                    ORDER BY stamp DESC LIMIT 2
+                ) candidate GROUP BY ref.id""", (Jsonb(channels), self.tenant_id, application)).fetchall()
+        if (len(current) != len(rows) or any(
+                not newest or newest[0] != wanted or len(newest) != distinct for wanted, newest, distinct in current)):
+            raise ContractError("Phase evidence was superseded or is ambiguous")
         scopes = {(row[1], row[2]) for row in rows}
         registry = PostgresVerifierRegistry(self.lifecycle.connect, tenant_id=self.tenant_id, application_id=application)
         for issuer_id, key_id in sorted(scopes):
@@ -301,13 +338,9 @@ class PostgresMigrationProgramRepository:
                 raise ContractError("Phase completion differs from the authenticated run evidence")
             _, database_now = ownership.require_current(conn, lease)
             saved.approval.require_valid(plan, database_now)
-            gate = binding.execution_gate(plan, database_now)
-            assessment = evaluate_gate(gate, plan.obligations, evidence, plan.revisions, now=database_now)
-            required = tuple(d for d in assessment.decisions if d.obligation.required and d.obligation.due_gate <= gate)
-            if not required or any(d.result != VerificationResult.PASS for d in required):
-                raise ContractError("Phase completion requires current passing evidence")
-            accepted = {d.evidence_id for d in required}
+            accepted = self._current_phase_proofs(binding, evidence, database_now)
             if run_digest is not None:
+                lock_app_evidence(conn, self.tenant_id, plan.application_id, shared=True)
                 self._require_current_run_signatures(conn, plan.application_id, evidence, accepted)
                 _, database_now = ownership.require_current(conn, lease)
             if completion.verified_until > min(
