@@ -19,6 +19,7 @@ def test_real_pkce_browser_reads_native_history(postgres_database, http_business
     from qualification_workspace_oidc import identity_provider
     from sova.adapters.ed25519_evidence import Ed25519EvidenceSigner
     from sova.adapters.postgres_change_feed import PostgresChangeFeed
+    from sova.adapters.postgres_evidence_observations import PostgresEvidenceObservations
     from sova.adapters.postgres_migration_programs import PostgresMigrationProgramRepository
     from sova.adapters.postgres_plans import PostgresLifecycleRepository
     from sova.adapters.postgres_signed_evidence import PostgresSignedEvidence
@@ -27,7 +28,7 @@ def test_real_pkce_browser_reads_native_history(postgres_database, http_business
     from sova.domain.change_impact import ChangeEvent, ChangeKind
     from sova.domain.contracts import ResourceScope
     from sova.domain.evidence import EvidenceRecord, RevisionSet, VerificationResult
-    from sova.domain.migration_program import six_area_program
+    from sova.domain.migration_program import bind_program_observation, six_area_program
     from sova.domain.signed_evidence import VerifierTrust
     from sova.domain.verifier_registry import VerifierTrustChange
     from sova.service.control_plane import Principal, Role
@@ -54,9 +55,11 @@ def test_real_pkce_browser_reads_native_history(postgres_database, http_business
     registry = PostgresVerifierRegistry(h.connect, tenant_id=h.tenant, application_id=h.app)
     registry.publish(VerifierTrustChange(h.tenant, h.app, 1, trust, "test-requester", "test-approver",
                                         "Browser assurance observation", at, at + timedelta(minutes=1)))
+    artifact = bind_program_observation(program, contract.digest, obligation.obligation_id, {"fixture_status": 200})
+    artifact_digest = PostgresEvidenceObservations(h.connect, tenant_id=h.tenant).record(h.app, obligation.obligation_id, artifact)
     evidence = EvidenceRecord("browser-target-http-proof", obligation.obligation_id, obligation.scope,
         program.revisions, obligation.verifier_version, at, until, VerificationResult.PASS,
-        "synthetic-signed-readback", "e" * 64)
+        "synthetic-signed-readback", artifact_digest)
     PostgresSignedEvidence(h.connect, tenant_id=h.tenant).save_envelope(signer.sign(evidence, issued_at=at))
     registration = private_file(tmp_path / "observations.json", json.dumps({"version": 1, "applications": [{
         "tenant_id": h.tenant, "application_id": h.app, "health": None, "cost": None,

@@ -16,6 +16,7 @@ from oidc_fixture import AUDIENCE, ISSUER, Issuer
 from test_service_control_plane import service as service
 
 from sova.adapters.ed25519_evidence import Ed25519EvidenceSigner
+from sova.adapters.postgres_evidence_observations import PostgresEvidenceObservations
 from sova.adapters.postgres_migration_programs import PostgresMigrationProgramRepository
 from sova.adapters.postgres_plans import PostgresLifecycleRepository
 from sova.adapters.postgres_signed_evidence import PostgresSignedEvidence
@@ -23,7 +24,7 @@ from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
 from sova.adapters.registration import registry_codec
 from sova.domain.contracts import ResourceScope
 from sova.domain.evidence import EvidenceRecord, RevisionSet, VerificationResult
-from sova.domain.migration_program import six_area_program
+from sova.domain.migration_program import bind_program_observation, six_area_program
 from sova.domain.signed_evidence import VerifierTrust
 from sova.domain.verifier_registry import VerifierTrustChange
 from sova.service.api import create_app
@@ -66,11 +67,15 @@ def test_native_readiness_authenticates_only_the_newest_observation(service, pos
 
     publish_trust(1, trust)
     repository = PostgresSignedEvidence(service["connect"], tenant_id=tenant)
+    observations = PostgresEvidenceObservations(service["connect"], tenant_id=tenant)
 
-    def signed(item, evidence_id, *, observation=at, revision=revisions):
+    def signed(item, evidence_id, *, observation=at, revision=revisions, edited=None, stored=True):
+        artifact = bind_program_observation(program, saved.digest, item.obligation_id, {"fixture_id": evidence_id})
+        artifact.update(edited or {})
+        artifact_digest = (observations.record(app, item.obligation_id, artifact) if stored else "e" * 64)
         evidence = EvidenceRecord(evidence_id, item.obligation_id, item.scope,
             revision, item.verifier_version, observation, expiry,
-            VerificationResult.PASS, "sanitized-observation", "e" * 64)
+            VerificationResult.PASS, "sanitized-observation", artifact_digest)
         return signer.sign(evidence, issued_at=observation)
 
     repository.save_envelope(signed(migration, "current-migration"))
@@ -128,8 +133,24 @@ def test_native_readiness_authenticates_only_the_newest_observation(service, pos
         assert first[migration.obligation_id] == first[governance.obligation_id] == "pass"
         assert first[destination.obligation_id] == "unknown"
         assert set(first.values()) == {"pass", "unknown"}
+
+        other_source = replace(program, source_scope=replace(source, environment_id="different-cloud"))
+        rejected = (
+            ({"program_sha256": other_source.fingerprint}, True),
+            ({"contract_sha256": "0" * 64}, True),
+            ({"obligation_id": governance.obligation_id}, True),
+            ({}, False),
+        )
+        for offset, (edit, stored) in enumerate(rejected, start=1):
+            repository.save_envelope(signed(migration, f"wrong-artifact-{offset}",
+                observation=at + timedelta(microseconds=offset), edited=edit, stored=stored))
+            mismatched = read()
+            assert mismatched[migration.obligation_id] == "unknown"
+            assert mismatched[governance.obligation_id] == "pass"
+        repository.save_envelope(signed(migration, "replacement-observation", observation=at + timedelta(microseconds=5)))
+        assert read()[migration.obligation_id] == "pass"
         repository.save_envelope(signed(migration, "changed-migration",
-            observation=at + timedelta(microseconds=1), revision=replace(revisions, configuration="f" * 64)))
+            observation=at + timedelta(microseconds=6), revision=replace(revisions, configuration="f" * 64)))
         changed = read()
         assert changed[migration.obligation_id] == "unknown"
         assert changed[governance.obligation_id] == "pass"

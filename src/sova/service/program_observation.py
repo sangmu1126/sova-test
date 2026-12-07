@@ -1,7 +1,7 @@
 """Read the six themes from the scoped program and currently trusted signatures."""
 
 from datetime import timedelta
-from hashlib import md5
+from hashlib import md5, sha256
 
 from psycopg import Error as PostgresError
 from psycopg.types.json import Jsonb
@@ -11,12 +11,14 @@ from sova.adapters.postgres_migration_programs import PostgresMigrationProgramRe
 from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
 from sova.domain.contracts import ContractError, digest, identifier, utc
 from sova.domain.evidence import Gate
+from sova.domain.json_documents import json_document
 from sova.domain.migration_program import AREA_TITLES, MigrationArea, six_area_catalog
 from sova.ports.plans import RecordNotFound
 from sova_security.adapters.signed_evidence_codec import decode_envelope
 
 
-_CHANNEL_EVIDENCE_SQL = """SELECT c.id, e.evidence_id, e.key_id, e.digest, e.document, e.observed, e.sort_key
+_CHANNEL_EVIDENCE_SQL = """SELECT c.id, e.evidence_id, e.key_id, e.digest, e.document, e.observed, e.sort_key,
+       a.obligation_id, a.document
 FROM jsonb_to_recordset(%(refs)s::jsonb) AS c(id text, issuer text, channel text)
 CROSS JOIN LATERAL (
     SELECT evidence_id,key_id,digest,document,
@@ -26,7 +28,10 @@ CROSS JOIN LATERAL (
     WHERE program_channel_key=c.channel COLLATE "C"
       AND tenant_id=%(tenant)s AND application_id=%(app)s AND issuer_id=c.issuer
     ORDER BY sort_key DESC LIMIT 2
-) e ORDER BY c.id, e.sort_key DESC"""
+) e LEFT JOIN sova_control.evidence_observations a
+     ON a.tenant_id=%(tenant)s AND a.application_id=%(app)s
+    AND a.artifact_digest=(e.document #>> '{evidence,artifact_digest}')
+ORDER BY c.id, e.sort_key DESC"""
 
 
 def check_program_observation_registration(spec):
@@ -59,7 +64,27 @@ def _channel_ref(obligation_id, scope, issuer):
     return {"id": obligation_id, "issuer": issuer, "channel": channel}
 
 
-def _envelopes(lifecycle, application, channels):
+def _bound_artifact(record, obligation_id, artifact, spec):
+    if obligation_id != record.obligation_id or type(artifact) is not str:
+        return False
+    if sha256(artifact.encode()).hexdigest() != record.artifact_digest:
+        return False
+    document = json_document(artifact, 65536)
+    if type(document) is not dict or set(document) != {
+        "artifact_type", "program_sha256", "contract_sha256", "obligation_id", "observation"
+    }:
+        return False
+    return (
+        document["artifact_type"] == "migration_program_observation_v1"
+        and document["program_sha256"] == spec["program_sha256"]
+        and document["contract_sha256"] == spec["contract_sha256"]
+        and document["obligation_id"] == obligation_id
+        and type(document["observation"]) is dict
+        and bool(document["observation"])
+    )
+
+
+def _envelopes(lifecycle, application, channels, spec):
     if not channels:
         return ()
     refs = [_channel_ref(key, scope, issuer) for key, (scope, issuer) in channels.items()]
@@ -72,23 +97,24 @@ def _envelopes(lifecycle, application, channels):
     # UTC is encoded at second or microsecond precision. In the C collation,
     # the UTC suffix sorts before a fractional component of the same second.
     latest, ambiguous = {}, set()
-    for obligation_id, evidence_id, key_id, fingerprint, document, observed_at, sort_key in rows:
+    for obligation_id, evidence_id, key_id, fingerprint, document, observed_at, sort_key, artifact_for, artifact in rows:
         if obligation_id not in latest:
-            latest[obligation_id] = (sort_key, observed_at, evidence_id, key_id, fingerprint, document)
+            latest[obligation_id] = (sort_key, observed_at, evidence_id, key_id, fingerprint, document, artifact_for, artifact)
         elif sort_key == latest[obligation_id][0]:
             ambiguous.add(obligation_id)
     result = []
     for obligation_id, row in latest.items():
         if obligation_id in ambiguous:
             continue
-        _, at, evidence_id, key_id, fingerprint, document = row
+        _, at, evidence_id, key_id, fingerprint, document, artifact_for, artifact = row
         try:
             envelope = decode_envelope(document)
             record = envelope.evidence
             if ((record.scope, envelope.issuer_id) == channels[obligation_id]
                     and (record.obligation_id, record.evidence_id, envelope.key_id, envelope.fingerprint,
                          record.observed_at.isoformat())
-                    == (obligation_id, evidence_id, key_id, fingerprint, at)):
+                    == (obligation_id, evidence_id, key_id, fingerprint, at)
+                    and _bound_artifact(record, artifact_for, artifact, spec)):
                 result.append(envelope)
         except (ContractError, KeyError, TypeError, ValueError):
             continue
@@ -104,7 +130,7 @@ def read_program_observation(lifecycle, registrations, application, spec, *, clo
         program = PostgresMigrationProgramRepository(lifecycle).get_program(application, spec["program_sha256"])
         if not program.issued_at <= utc(clock()) < program.valid_until:
             return unavailable()
-        candidates = tuple(envelope for envelope in _envelopes(lifecycle, application, _channels(program, issuers))
+        candidates = tuple(envelope for envelope in _envelopes(lifecycle, application, _channels(program, issuers), spec)
                            if envelope.evidence.observed_at >= program.issued_at)
         registry = PostgresVerifierRegistry(lifecycle.connect, tenant_id=lifecycle.tenant_id, application_id=application)
         # One read per key per snapshot. Verify each signed result with the

@@ -15,6 +15,7 @@ from sova.domain.contracts import (
     ContractError,
     ResourceScope,
     canonical_json,
+    digest,
     identifier,
     utc,
 )
@@ -393,6 +394,21 @@ def six_area_program(source_scope, target_scope, revisions, *, issued_at, valid_
             for area, name, gate, verifier, objective in _SPECIFICATIONS
         ),
     )
+
+
+def bind_program_observation(program, contract_sha256, obligation_id, observation):
+    """Build the artifact an independent verifier stores and signs by digest."""
+    if not isinstance(program, MigrationProgram) or type(observation) is not dict or not observation:
+        raise ContractError("A stored migration program and a measured observation are required")
+    if not any(item.obligation.obligation_id == obligation_id for item in program.requirements):
+        raise ContractError("Observation does not belong to this migration program")
+    return {
+        "artifact_type": "migration_program_observation_v1",
+        "program_sha256": program.fingerprint,
+        "contract_sha256": digest(contract_sha256),
+        "obligation_id": obligation_id,
+        "observation": observation,
+    }
 
 
 def six_area_catalog():

@@ -42,3 +42,11 @@ Secret은 값 대신 참조를 기록하고 workload별 최소 접근·회전·�
 이전 readiness 조회는 출발·목적지 양쪽 권한을 확인한 뒤 근거를 읽는다. gate 입력은 유한한 typed tuple이며 필수 의무 누락·버전/범위/revision 불일치·만료·모호한 최신 근거를 통과시키지 않는다. 기존 독립 보류·분리 해제·실행 직전 권한 확인을 유지한다.
 
 목적지 구독 검사에서는 app DB의 제한된 migration-owner 함수를 사용해 observer에 `pg_subscription.subconninfo` 조회 권한을 주지 않는다. 함수·소유자·scope·연결 설정 변조를 실제 임시 DB에서 거부했다. 이는 기업 IAM·독립 credential broker·임의 악성 tenant 격리 전체의 운영 자격을 대체하지 않는다.
+
+### 여섯 테마 판정과 저장 근거 결속
+
+등록된 이전 프로그램의 근거는 대상 리소스·검증기 버전·정책 리비전·서명에 더해 현재 프로그램 SHA-256과 서비스 계약 SHA-256을 결속한다. 검증기는 `bind_program_observation`으로 정리한 관측을 `PostgresEvidenceObservations`에 저장한 뒤, 반환된 원문 해시를 서명 기록의 `artifact_digest`에 넣는다. 기존 범용 검증 기록은 기존 실행기에 그대로 남는다. 여섯 테마의 운영자 읽기 모델은 프로그램과 계약에 결속된 근거만 집계한다.
+
+테넌트 범위와 원문 해시를 읽을 때 다시 확인한다. 최신 기록의 원문이 없거나 다른 출발지·계약·의무를 검증했으면 해당 항목을 미확인으로 표시한다. 그보다 오래된 통과 기록은 이 판정에 쓰지 않는다. 다른 변경이 없는 별도 의무의 판정은 유지한다. 콘솔은 관측 본문을 표시하지 않는다.
+
+TLS PostgreSQL에서 같은 목적지의 다른 출발지 관측, 계약·의무 불일치, 원문 없는 최신 서명, 서명자 회수, 정상 새 근거 재검증을 확인했다. Chromium·Keycloak 브라우저 시험 11개도 통과했다. 시험에는 통제된 관측 자료를 사용했다. `local-dev-records/sova-native-program-artifact-20261207-b`와 `local-dev-records/sova-native-program-artifact-browser-20261207-a`에 실행과 정리 기록을 보존했다.
