@@ -7,6 +7,8 @@ uses explicit fixture-owner SQL, not a product migration worker.
 
 from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
+import json
+import os
 from pathlib import Path
 from uuid import uuid4
 import time
@@ -33,6 +35,7 @@ from sova.adapters.postgres_sequences import (
     compare_sequence_observations,
 )
 from sova.domain.data_manifest import compare_manifests
+from test_onprem_object_encryption import PREFIX, protected_store as protected_store, transit as transit
 
 # Its read-only boundary accepts only verified TLS or a private Unix socket.
 pytestmark = [pytest.mark.postgres, pytest.mark.postgres_tls]
@@ -51,10 +54,15 @@ TABLES = tuple(
 
 
 @pytest.mark.parametrize(
-    "separate_cluster", [False, True], ids=["same-cluster", "independent-clusters"]
+    ("separate_cluster", "encrypted_target"),
+    [
+        pytest.param(False, False, id="same-cluster"),
+        pytest.param(True, False, id="independent-clusters"),
+        pytest.param(True, True, id="independent-encrypted-destination"),
+    ],
 )
 def test_committed_messages_files_and_sessions_survive_controlled_database_transition(
-    postgres_database, tmp_path, request, separate_cluster
+    postgres_database, tmp_path, request, separate_cluster, encrypted_target
 ):
     base, _ = postgres_database
     target_base = (
@@ -62,6 +70,7 @@ def test_committed_messages_files_and_sessions_survive_controlled_database_trans
         if separate_cluster
         else None
     )
+    protected = request.getfixturevalue("protected_store") if encrypted_target else None
 
     def source_setup(conn, role):
         return prepare(
@@ -106,7 +115,9 @@ def test_committed_messages_files_and_sessions_survive_controlled_database_trans
                 environment=side,
             )
             stores[side] = store
-            objects[side] = LocalObjects(tmp_path / side)
+            objects[side] = (
+                protected[0] if protected and side == "target" else LocalObjects(tmp_path / side)
+            )
             origin = f"http://127.0.0.1:{port}"
             telemetry = WorkloadTelemetry(
                 application_id="consultation",
@@ -230,6 +241,15 @@ def test_committed_messages_files_and_sessions_survive_controlled_database_trans
         assert attachment_receipt["attachments_verified"] == 1
         assert attachment_receipt["authorizes_execution"] is False
         assert objects["target"].get(attachment) == file_data
+
+        def assert_destination_ciphertext(key, plain):
+            _, administrative_reader, bucket = protected
+            with administrative_reader.get_object(Bucket=bucket, Key=f"{PREFIX}/{key}")["Body"] as body:
+                value = body.read()
+            assert value.startswith(b"vault:v1:") and plain not in value
+
+        if encrypted_target:
+            assert_destination_ciphertext(attachment, file_data)
         for table in ("messages", "audit"):
             observations = []
             for side in ("source", "target"):
@@ -282,6 +302,13 @@ def test_committed_messages_files_and_sessions_survive_controlled_database_trans
             set_writes(owner, schema="consultation", enabled=True)
         target.cookies.update(source.cookies)
         target.headers["X-Consultation-CSRF"] = proof
+        source_files = objects["source"].root
+        unavailable = tmp_path / "source-disconnected"
+        if encrypted_target:
+            source_files.rename(unavailable)
+            stack.callback(lambda: unavailable.rename(source_files) if unavailable.exists() else None)
+            with pytest.raises(FileNotFoundError):
+                objects["source"].get(attachment)
         assert target.get(f"/api/rooms/{room}/messages").json() == [committed.json()]
         assert (
             target.get(f"/api/rooms/{room}/attachments/{attachment}").content
@@ -319,6 +346,11 @@ def test_committed_messages_files_and_sessions_survive_controlled_database_trans
             ).status_code
             == 200
         )
+        if encrypted_target:
+            assert_destination_ciphertext(new_attachment, new_file)
+            assert not source_files.exists()
+            assert target.get(f"/api/rooms/{room}/attachments/{new_attachment}").content == new_file
+            unavailable.rename(source_files)
         with psycopg.connect(pair.dsns["target"], autocommit=True) as owner:
             target_epoch = set_writes(owner, schema="consultation", enabled=False)
             owner.execute(
@@ -419,3 +451,19 @@ def test_committed_messages_files_and_sessions_survive_controlled_database_trans
         assert after_recovery.json()["sequence"] == "3"
         assert int(after_recovery.json()["id"]) > int(written.json()["id"])
         assert target.get("/health").status_code == 503
+        if encrypted_target and (directory := os.environ.get("SOVA_TEST_QUALIFICATION_ARTIFACTS")):
+            report = {
+                "distinct_postgres_servers": True,
+                "forward_and_reverse_tls": True,
+                "destination_ciphertext_observed": True,
+                "destination_served_with_source_objects_unavailable": True,
+                "received_attachment_survived_recovery": True,
+                "recovered_declared_tables": len(TABLES),
+                "verified_forward_objects": attachment_receipt["attachments_verified"],
+                "verified_recovery_objects": rollback_attachments["attachments_verified"],
+                "application_transport": "internal HTTP test client",
+                "recovery_controller": "fixture-owner SQL",
+            }
+            (Path(directory) / "encrypted-consultation-transition.json").write_text(
+                json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
