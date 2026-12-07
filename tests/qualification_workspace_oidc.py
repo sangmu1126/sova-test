@@ -9,6 +9,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import subprocess
@@ -22,6 +23,7 @@ from qualification_private_files import private_file
 IMAGE = "sha256:923a431c08971d49727a857e64870d8d63b5bf294a730e5dde729b5138c26c9e"
 OPTIMIZED_IMAGE = "sha256:9ff9180b6120c45f43f3bb4b9706eaf5fc250115581ee7c5cee067500f727e5c"
 CLIENT = "sova-workspace"
+PARENT_LABEL = "sova.journey.parent"
 
 
 def docker(*args):
@@ -52,6 +54,10 @@ def identity_provider(h, *, startup_seconds=100, security_roles=False):
                 or measured["Config"]["Labels"].get("sova.purpose") != "disposable-qualification-idp"):
             raise ValueError("Optimized test identity image must extend exactly the pinned upstream layers")
     run = "sova-journey-oidc-" + uuid4().hex
+    parent = os.environ.get("SOVA_TEST_WORKSPACE_JOURNEY_OWNER")
+    if parent and not re.fullmatch(r"(?:workspace-journey|change-history)-[a-f0-9]{32}", parent):
+        raise ValueError("Invalid owner for an isolated browser identity trial")
+    owner_labels = ["--label", PARENT_LABEL + "=" + parent] if parent else []
     setup = os.environ.get("SOVA_TEST_JOURNEY_IDENTITY_SETUP", "admin-api")
     if setup not in ("admin-api", "realm-import") or (setup == "realm-import" and not optimized):
         raise ValueError("Realm import requires the pinned optimized test image")
@@ -79,7 +85,7 @@ def identity_provider(h, *, startup_seconds=100, security_roles=False):
     try:
         # Docker Desktop does not publish a port on an internal bridge. Use a
         # separate bridge with an explicit loopback-only published address.
-        docker("network", "create", "--label", "sova.journey=" + run, run)
+        docker("network", "create", "--label", "sova.journey=" + run, *owner_labels, run)
         network_created = True
         start = ["start", "--optimized", "--http-enabled=true", "--hostname-strict=false", "--cache=local"] if optimized else ["start-dev"]
         if imported:
@@ -88,7 +94,7 @@ def identity_provider(h, *, startup_seconds=100, security_roles=False):
             start = ["-ec", WAIT_AND_START]
         entrypoint = ["--entrypoint", "/bin/bash"] if imported else []
         container = docker("create", "--name", run, "--network", run,
-            "--label", "sova.journey=" + run, "--pull=never", "--memory", "1200m",
+            "--label", "sova.journey=" + run, *owner_labels, "--pull=never", "--memory", "1200m",
             "--cpus", "2", "--pids-limit", "256", "--cap-drop=ALL",
             "--security-opt=no-new-privileges", "--env-file", str(env_file),
             "--tmpfs", "/opt/keycloak/data:rw,size=192m,uid=1000,gid=0,mode=0700",

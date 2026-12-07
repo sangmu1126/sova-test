@@ -97,6 +97,35 @@ def docker(*args):
     return subprocess.check_output(["docker", *args], text=True, stderr=subprocess.PIPE).strip()
 
 
+def remove_owned_workspace_identity(owner):
+    label = "sova.journey.parent"
+    selector = "label=" + label + "=" + owner
+    removed = {"containers": 0, "networks": 0}
+    for container in docker("ps", "-aq", "--no-trunc", "--filter", selector).splitlines():
+        details = json.loads(docker("inspect", container))[0]
+        labels = details["Config"]["Labels"]
+        name = labels.get("sova.journey", "")
+        if (details["Id"] != container or labels.get(label) != owner
+                or not re.fullmatch(r"sova-journey-oidc-[a-f0-9]{32}", name)
+                or details["Name"] != "/" + name):
+            raise RuntimeError("Refusing to remove an unrelated identity container")
+        docker("rm", "-f", container)
+        removed["containers"] += 1
+    for network in docker("network", "ls", "-q", "--no-trunc", "--filter", selector).splitlines():
+        details = json.loads(docker("network", "inspect", network))[0]
+        labels = details["Labels"]
+        name = labels.get("sova.journey", "")
+        if (details["Id"] != network or labels.get(label) != owner
+                or not re.fullmatch(r"sova-journey-oidc-[a-f0-9]{32}", name)
+                or details["Name"] != name or details["Containers"]):
+            raise RuntimeError("Refusing to remove an invalid or occupied identity network")
+        docker("network", "rm", network)
+        removed["networks"] += 1
+    if (docker("ps", "-aq", "--filter", selector) or docker("network", "ls", "-q", "--filter", selector)):
+        raise RuntimeError("The browser test's identity resources were not removed")
+    return removed
+
+
 class ClockWatch:
     """Observe host/DB drift without changing either clock or validity rules."""
 
@@ -756,6 +785,10 @@ def main():
             env.update(PYTHONPATH=str(root / "src") + os.pathsep + str(args.security_source.resolve()),
                        AWS_EC2_METADATA_DISABLED="true", SOVA_TEST_POSTGRES_DSN=dsn,
                        SOVA_TEST_QUALIFICATION_ARTIFACTS=str(args.artifacts.resolve()))
+            if args.suite in ("journey", "history"):
+                env["SOVA_TEST_WORKSPACE_JOURNEY_OWNER"] = run
+                if "DOCKER_CONTEXT" in os.environ:
+                    env["DOCKER_CONTEXT"] = os.environ["DOCKER_CONTEXT"]
             env.update(witness_env)
             if args.independent_business:
                 source_tls, target_tls = tls / "business-source", tls / "business-target"
@@ -1050,6 +1083,12 @@ def main():
                 raise RuntimeError("Refusing to remove an unowned network")
             docker("network", "rm", network)
             report["network_removed"] = True
+        if args.suite in ("journey", "history"):
+            try:
+                report["orphaned_identity_removed"] = remove_owned_workspace_identity(run)
+            except (RuntimeError, subprocess.CalledProcessError, ValueError, KeyError):
+                report["identity_cleanup_failed"] = True
+                code = 1
         changed = changed_sources(root, report["working_tree_sources_sha256"])
         report["source_changes_detected"] = changed
         if changed:
