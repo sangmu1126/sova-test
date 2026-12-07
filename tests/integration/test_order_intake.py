@@ -25,6 +25,7 @@ import pytest
 from handoff_drive import local_budgets
 from handoff_support import admitted_handoff
 from postgres_business import Route, prepare as prepare_business
+from qualification_intake_client import observe_intake
 from qualification_orders import application, serve
 from qualification_postgres import INTAKE_LOAD_PROFILES, certificates
 from test_order_http_handoff import http_business as http_business, migrate, prepare
@@ -292,10 +293,16 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
     states = {b["names"]["src"]: "source", b["names"]["tgt"]: "target"}
     tls = ssl.create_default_context(cafile=ca)
     before_cutover, fenced, accepted_under_fence = Event(), Event(), Event()
+    separate_client = separate_dispatchers and os.environ.get("SOVA_TEST_INDEPENDENT_INTAKE_CLIENT") == "1"
+    events_dir = tmp_path / "offered-load"
+    if separate_client:
+        events_dir.mkdir(mode=0o700)
 
     def while_fenced(step):
         if step == ("apply_final_changes" if independent else "copy_content"):
             fenced.set()
+            if separate_client:
+                (events_dir / "fenced").touch()
             assert accepted_under_fence.wait(12), "No independent durable receipt while the old writer was fenced"
 
     def cutover():
@@ -309,83 +316,29 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
                            before=while_fenced, cdc=True)
 
     async def observe_users(entry, origin):
-        async with httpx.AsyncClient(verify=tls, trust_env=False, timeout=3) as visitor, \
-                httpx.AsyncClient(verify=tls, trust_env=False, timeout=2) as upstream:
-            worker = OrderIntakeDispatcher(dispatch, origin, bearer_token=service_token, client=upstream)
-            first = asyncio.Event()
-            timings = {}
+        async with httpx.AsyncClient(verify=tls, trust_env=False, timeout=2) as upstream:
+            dispatcher = OrderIntakeDispatcher(dispatch, origin, bearer_token=service_token, client=upstream)
 
             async def dispatch_orders():
                 while True:
-                    result = await worker.tick()
-                    if result == "confirmed" and not first.is_set():
-                        first.set()
+                    result = await dispatcher.tick()
+                    if result == "confirmed":
                         before_cutover.set()
                     if result in (None, "lease_lost"):
                         await asyncio.sleep(.2)
 
-            loop = asyncio.get_running_loop()
-
-            async def user_order(number, offered_at):
-                started = time.monotonic()
-                launch_delay_ms = max(0, (loop.time() - offered_at) * 1000)
-                key = f"cutover-{number:03d}"
-                statuses = []
-                accepted_status = None
-                # Keep the same business key when the original response is unavailable.
-                for attempt in range(3):
-                    try:
-                        response = await visitor.post(entry + "/order-intake", headers=headers | {"idempotency-key": key},
-                                                      json={"customer": "load-test", "amount": "12.34"})
-                        statuses.append(response.status_code)
-                        if response.status_code in (200, 202):
-                            accepted_status = response.status_code
-                            break
-                        if response.status_code != 503:
-                            break
-                    except httpx.TransportError:
-                        statuses.append(None)
-                    await asyncio.sleep(.2 * (attempt + 1))
-                timings[key] = {"accepted": accepted_status is not None, "attempt_statuses": statuses,
-                                "launch_delay_ms": round(launch_delay_ms, 2)}
-                if accepted_status is None:
-                    return key, None
-
+            def accepted():
                 if fenced.is_set() and route.get() == b["names"]["src"]:
                     accepted_under_fence.set()
-                timings[key]["elapsed_ms"] = round((time.monotonic() - started) * 1000, 2)
-                acceptance_uri = response.headers["location"]
-                deadline = time.monotonic() + 110
-                unavailable_polls = 0
-                while time.monotonic() < deadline:
-                    try:
-                        response = await visitor.get(entry + acceptance_uri, headers=headers)
-                        if response.status_code == 200:
-                            report = response.json()
-                            if report["state"] in ("confirmed", "review"):
-                                timings[key]["completion_wait_ms"] = round((time.monotonic() - started) * 1000, 2)
-                                timings[key]["unavailable_status_polls"] = unavailable_polls
-                                if separate_dispatchers and report["state"] == "confirmed":
-                                    before_cutover.set()
-                                return key, report
-                        else:
-                            unavailable_polls += 1
-                    except httpx.TransportError:
-                        unavailable_polls += 1
-                    await asyncio.sleep(1)
-                timings[key]["unavailable_status_polls"] = unavailable_polls
-                return key, None
+
+            def confirmed(report):
+                if separate_dispatchers and report.get("served_by") == "source":
+                    before_cutover.set()
 
             running = None if separate_dispatchers else asyncio.create_task(dispatch_orders())
             try:
-                start = loop.time()
-                tasks = []
-                for n in range(count):
-                    offered_at = start + interval * n
-                    await asyncio.sleep(max(0, offered_at - loop.time()))
-                    tasks.append(asyncio.create_task(user_order(n, offered_at)))
-                final = {key: result for key, result in await asyncio.gather(*tasks) if result is not None}
-                return timings, final
+                return await observe_intake(entry, tls=tls, headers=headers, count=count, interval=interval,
+                                            accepted=accepted, confirmed=confirmed)
             finally:
                 if running is not None:
                     running.cancel()
@@ -393,6 +346,31 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
                         await running
                     except asyncio.CancelledError:
                         pass
+
+    def observe_independent_client(entry):
+        body = {"entry": entry, "ca_file": ca, "headers": headers, "count": count,
+                "interval": interval, "events_directory": str(events_dir)}
+        command = [sys.executable, str(Path(__file__).resolve().parents[1] / "qualification_intake_client.py")]
+        output_file, error_file = events_dir / "client.json", events_dir / "client.log"
+        with output_file.open("w") as output, error_file.open("w") as log:
+            proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=output, stderr=log, text=True)
+            try:
+                proc.stdin.write(json.dumps(body))
+                proc.stdin.close()
+                deadline = time.monotonic() + interval * count + 120
+                while proc.poll() is None:
+                    if (events_dir / "source-confirmed").exists():
+                        before_cutover.set()
+                    if (events_dir / "accepted-while-fenced").exists() and route.get() == b["names"]["src"]:
+                        accepted_under_fence.set()
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("The independent intake client exceeded its deadline")
+                    time.sleep(.025)
+                if proc.returncode != 0:
+                    raise RuntimeError("The independent intake client failed")
+                return json.loads(output_file.read_text())
+            finally:
+                stop_dispatcher(proc)
 
     app = application(b, route, scope, service_token, database_sides=states)
     processes = []
@@ -426,7 +404,10 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
                 stack.callback(stop_dispatcher, proc)
         with ThreadPoolExecutor(max_workers=1) as pool:
             changed = pool.submit(cutover)
-            timings, final = asyncio.run(observe_users(entry, origin))
+            if separate_client:
+                timings, final = observe_independent_client(entry)
+            else:
+                timings, final = asyncio.run(observe_users(entry, origin))
             final_state, observed = changed.result(timeout=20)
         assert all(proc.poll() is None for proc in processes)
     assert all(proc.poll() is not None for proc in processes)
@@ -448,6 +429,7 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
     intake_stats = intake.pool.get_stats() if intake.pool is not None else {}
     summary = {"scheduled": count, "accepted": sum(item["accepted"] for item in timings.values()),
                "load_profile": profile, "offered_interval_ms": round(interval * 1000),
+               "separate_client_process": separate_client,
                "maximum_schedule_delay_ms": max_launch_delay,
                "offered_schedule_met": len(timings) == count and max_launch_delay <= interval * 1000,
                "intake_db_connections_opened": intake_stats.get("connections_num"),
@@ -465,6 +447,7 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
                "acknowledgment_latency_ms": [item["elapsed_ms"] for item in timings.values() if item["accepted"]],
                "first_attempt_accepted": first_valid,
                "submission_refusals_by_status": dict(rejected_attempts),
+               "submission_refusals_by_reason": dict(Counter(reason for item in timings.values() for reason in item["refusals"])),
                "order_submission_retries": sum(len(item["attempt_statuses"]) - 1 for item in timings.values()),
                "unavailable_status_polls": sum(item.get("unavailable_status_polls", 0) for item in timings.values()),
                "client_completion_wait_ms": waits,

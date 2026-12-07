@@ -199,6 +199,8 @@ def main():
                         help="Select a fixed offered load for the isolated logical order intake test")
     parser.add_argument("--intake-store-pool", action="store_true",
                         help="Use the pinned connection pool for independent durable acceptance and dispatch")
+    parser.add_argument("--independent-intake-client", action="store_true",
+                        help="Separate the offered-load scheduler from the HTTP servers and worker")
     parser.add_argument("--case-filter", help="Select a named case within the suite; the run records the selection")
     parser.add_argument("--aws-recovery-artifacts", type=Path,
                         help="Opt in to one disposable personal AWS host failure using a new private directory")
@@ -244,6 +246,8 @@ def main():
         parser.error("Fixed-load comparison requires the independent workers and both connection pools")
     if args.intake_store_pool and not (args.intake_load_profile and args.pool_source):
         parser.error("Pooled intake requires an explicit load profile and the pinned pool source")
+    if args.independent_intake_client and not args.intake_load_profile:
+        parser.error("Independent client scheduling requires an explicit offered-load profile")
     witness_env = {}
     if args.local_object_witness:
         names = ("SOVA_TEST_S3_ENDPOINTS", "SOVA_TEST_S3_ROOT", "SOVA_TEST_S3_WRITERS")
@@ -302,6 +306,7 @@ def main():
     if args.intake_load_profile:
         report["intake_load_profile"] = args.intake_load_profile
         report["intake_store_pool"] = args.intake_store_pool
+        report["independent_intake_client"] = args.independent_intake_client
     # The worker regression fixtures leave their many tiny databases for the
     # run-owned container to dispose of. Account for template DBs and WAL, not
     # only business rows; never reset a shared database to make room.
@@ -327,6 +332,7 @@ def main():
     tests = ["tests/unit/test_request_qualification.py", "tests/unit/test_order_canary_runtime.py",
              "tests/integration/test_order_http_handoff.py"]
     if args.suite == "intake":
+        measured_sources.append(root / "tests/qualification_intake_client.py")
         tests = ["tests/integration/test_order_intake.py", "tests/unit/test_order_gateway.py",
                  "tests/integration/test_postgres_real_handoff.py::test_final_sequence_check_includes_the_first_unissued_value"]
         measured_sources.extend([*(root / test.split("::", 1)[0] for test in tests), root / "tests/handoff_drive.py",
@@ -826,6 +832,8 @@ def main():
                 env["SOVA_TEST_INTAKE_LOAD_PROFILE"] = args.intake_load_profile
             if args.intake_store_pool:
                 env["SOVA_TEST_INTAKE_STORE_POOL"] = "1"
+            if args.independent_intake_client:
+                env["SOVA_TEST_INDEPENDENT_INTAKE_CLIENT"] = "1"
             if args.local_harbor_runtime:
                 env.update(SOVA_TEST_LOCAL_HARBOR_RUNTIME=str(args.local_harbor_runtime.resolve()),
                            DOCKER_CONTEXT=os.environ.get("DOCKER_CONTEXT", ""))
@@ -900,6 +908,8 @@ def main():
                                 or not 0 < outcomes.get("intake_db_connections_opened", 0) < outcomes.get("scheduled", 0)
                             ):
                                 raise RuntimeError("The requested pooled intake and dispatch were not observed")
+                            if args.independent_intake_client and outcomes.get("separate_client_process") is not True:
+                                raise RuntimeError("The offered-load client was not independently scheduled")
                             if (not all(outcomes.get(key) is True for key in required)
                                     or outcomes.get("handoff_state", outcomes.get("cutover_state")) != "HANDOFF_COMPLETE"):
                                 raise RuntimeError(f"Independent intake evidence failed checks: {filename}")
