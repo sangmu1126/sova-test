@@ -148,7 +148,7 @@ def serve_api(env=os.environ, *, host="0.0.0.0", port=8080):
         from sova.service.ai_text import HostedTextAI
 
         ai_text = HostedTextAI(env["SOVA_APPROVED_AI_SETTINGS_FILE"],
-                              reserve=PostgresAIDispatch(connect).reserve, clock=_clock)
+                              ledger=PostgresAIDispatch(connect), clock=_clock)
     app = create_app(plane, authenticate, ready=lambda: schema_ready(connect),
                      operational_reads=read_models, ai_text=ai_text)
     if env.get("SOVA_CONSOLE_ROOT"):

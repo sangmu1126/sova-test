@@ -86,7 +86,7 @@ def test_one_synthetic_sentence_via_typed_api_and_bedrock(postgres_database, tmp
 
     dsn, role = postgres_database
     ledger = PostgresAIDispatch(lambda: psycopg.connect(dsn, user=role))
-    gateway = HostedTextAI(str(approved), reserve=ledger.reserve, clock=lambda: datetime.now(UTC),
+    gateway = HostedTextAI(str(approved), ledger=ledger, clock=lambda: datetime.now(UTC),
                            client_factory=client_factory)
     principal = Principal("personal-smoke", tenant, frozenset({Role.AI_INVOKER}))
     api = create_app(None, lambda _: principal, ai_text=gateway)

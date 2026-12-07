@@ -5,6 +5,8 @@ from datetime import datetime
 import hashlib
 from pathlib import Path
 
+from psycopg import Error as PostgresError
+
 from sova.adapters.ai_text_routes import BedrockTextRoute, LlamaCppTextRoute, VLLMTextRoute, VertexGeminiTextRoute, bedrock_client
 from sova.adapters.azure_arm_inventory import AzureArmBinding, AzureResourceKind
 from sova.adapters.azure_text import AzureOpenAITextRoute
@@ -93,11 +95,11 @@ def _binding(raw):
 
 
 class HostedTextAI:
-    def __init__(self, path, *, reserve, clock, client_factory=bedrock_client, gemini_transport=None,
+    def __init__(self, path, *, ledger, clock, client_factory=bedrock_client, gemini_transport=None,
                  azure_inventory_transport=None, azure_inference_transport=None):
         if not Path(path).is_absolute():
             raise ContractError("Private AI configuration needs an absolute path")
-        self.path, self.reserve, self.clock, self.client_factory = path, reserve, clock, client_factory
+        self.path, self.ledger, self.clock, self.client_factory = path, ledger, clock, client_factory
         self.gemini_transport = gemini_transport
         self.azure_inventory_transport = azure_inventory_transport
         self.azure_inference_transport = azure_inference_transport
@@ -144,8 +146,8 @@ class HostedTextAI:
             read_current()
 
         def invoke(endpoint, payload, *, request_id):
-            self.reserve(scope, request_id=request_id, endpoint=endpoint, policy=binding.policy,
-                         daily_limit=limit)
+            self.ledger.reserve(scope, request_id=request_id, endpoint=endpoint, policy=binding.policy,
+                                daily_limit=limit)
 
             def authorize_dispatch():
                 read_current()
@@ -176,10 +178,21 @@ class HostedTextAI:
             expected_deployment=body["deployment_revision"], expected_policy_digest=body["policy_digest"],
             purpose=binding.purpose, capability="chat", payload=body["text"],
         )
-        read_current()
-        returned = utc(self.clock())
-        if not _instant(result["receipt"]["dispatched_at"]) <= returned < min(
-            binding.policy.valid_until, binding.endpoint.valid_until
-        ):
-            raise ContractError("AI authorization expired before response delivery")
+        def check_delivery():
+            read_current()
+            returned = utc(self.clock())
+            if not _instant(result["receipt"]["dispatched_at"]) <= returned < min(
+                binding.policy.valid_until, binding.endpoint.valid_until
+            ):
+                raise ContractError("AI authorization expired before response delivery")
+
+        check_delivery()
+        try:
+            validated = self.ledger.record_validated(
+                scope, request_id=body["request_id"], endpoint=binding.endpoint, policy=binding.policy,
+            )
+        except (PostgresError, OSError):
+            raise ContractError("AI response validation receipt unavailable") from None
+        check_delivery()
+        result["receipt"]["validated_at"] = validated.isoformat()
         return result

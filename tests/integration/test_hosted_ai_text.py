@@ -107,7 +107,7 @@ def completion_endpoint(tmp_path):
 
 
 def test_authenticated_route_checks_residency_tls_and_at_most_once_dispatch(
-    postgres_database, tmp_path, now, completion_endpoint,
+    postgres_database, tmp_path, now, completion_endpoint, monkeypatch,
 ):
     origin, cert, calls, status = completion_endpoint
     dsn, role = postgres_database
@@ -133,7 +133,7 @@ def test_authenticated_route_checks_residency_tls_and_at_most_once_dispatch(
     principal = {"allow": Principal("caller", TENANT, frozenset({Role.AI_INVOKER})),
                  "no-role": Principal("caller", TENANT, frozenset({Role.AUDITOR})),
                  "other": Principal("other", TENANT, frozenset({Role.AI_INVOKER}))}
-    hosted = HostedTextAI(str(source), reserve=PostgresAIDispatch(connect).reserve, clock=lambda: now)
+    hosted = HostedTextAI(str(source), ledger=PostgresAIDispatch(connect), clock=lambda: now)
     plane = ControlPlane(connect, settings=None, clock=lambda: now)
     app = create_app(plane, principal.__getitem__, ai_text=hosted)
     headers = {"authorization": "allow"}
@@ -162,6 +162,7 @@ def test_authenticated_route_checks_residency_tls_and_at_most_once_dispatch(
         assert result.status_code == 200, result.text
         assert result.json()["response"] == "합성 상담 요약"
         assert "합성" not in str(result.json()["receipt"])
+        validated_at = result.json()["receipt"]["validated_at"]
         assert api.post(URL, json=first, headers=headers).status_code == 409
         assert len(calls) == 1 and calls[0][0] == "/v1/chat/completions"
         assert calls[0][2]["max_tokens"] == 32 and "tools" not in calls[0][2]
@@ -171,14 +172,30 @@ def test_authenticated_route_checks_residency_tls_and_at_most_once_dispatch(
         assert api.post(URL, json=second, headers=headers).status_code == 409
         assert api.post(URL, json=body("case-over-limit"), headers=headers).status_code == 422
         assert len(calls) == 2
+        doc["daily_dispatch_limit"] = 3
+        save()
+        status[0] = 200
+
+        def receipt_unavailable(*_, **__):
+            raise psycopg.OperationalError("Controlled validation receipt write failure")
+
+        monkeypatch.setattr(hosted.ledger, "record_validated", receipt_unavailable)
+        no_receipt = body("case-receipt-unavailable")
+        refused = api.post(URL, json=no_receipt, headers=headers)
+        assert refused.status_code == 422 and "합성 상담 요약" not in refused.text
+        assert api.post(URL, json=no_receipt, headers=headers).status_code == 409
+        assert len(calls) == 3
 
     with connect() as conn:
         conn.execute("SELECT set_config('sova.tenant_id', %s, true)", (TENANT,))
         rows = conn.execute("SELECT to_jsonb(d) FROM sova_control.ai_text_dispatches d ORDER BY request_id").fetchall()
-        assert [row[0]["request_id"] for row in rows] == ["case-first", "case-uncertain"]
+        assert [row[0]["request_id"] for row in rows] == ["case-first", "case-receipt-unavailable", "case-uncertain"]
         assert "합성 입력 자료" not in str(rows)
+        validations = conn.execute("SELECT request_id, validated_at FROM sova_control.ai_text_validations").fetchall()
+        assert [(request_id, at.isoformat()) for request_id, at in validations] == [("case-first", validated_at)]
         conn.execute("SELECT set_config('sova.tenant_id', 'another-tenant', true)")
         assert conn.execute("SELECT count(*) FROM sova_control.ai_text_dispatches").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM sova_control.ai_text_validations").fetchone()[0] == 0
 
 
 def test_gemini_uses_only_the_approved_jurisdiction_and_discards_revoked_results(
@@ -238,7 +255,7 @@ def test_gemini_uses_only_the_approved_jurisdiction_and_discards_revoked_results
         return psycopg.connect(dsn, user=role)
 
     principal = Principal("caller", tenant, frozenset({Role.AI_INVOKER}))
-    hosted = HostedTextAI(str(registration), reserve=PostgresAIDispatch(connect).reserve, clock=lambda: at[0],
+    hosted = HostedTextAI(str(registration), ledger=PostgresAIDispatch(connect), clock=lambda: at[0],
                           gemini_transport=httpx.MockTransport(provider))
     app = create_app(ControlPlane(connect, settings=None, clock=lambda: at[0]), lambda _: principal, ai_text=hosted)
     headers = {"authorization": "opaque-fixture"}
@@ -353,7 +370,7 @@ def test_azure_text_checks_private_deployment_and_uses_distinct_credentials_befo
         return psycopg.connect(dsn, user=role)
 
     principal = Principal("caller", tenant, frozenset({Role.AI_INVOKER}))
-    hosted = HostedTextAI(str(paths["route"]), reserve=PostgresAIDispatch(connect).reserve,
+    hosted = HostedTextAI(str(paths["route"]), ledger=PostgresAIDispatch(connect),
         clock=lambda: now, azure_inventory_transport=httpx.MockTransport(observe), azure_inference_transport=httpx.MockTransport(infer))
     app = create_app(ControlPlane(connect, settings=None, clock=lambda: now), lambda _: principal, ai_text=hosted)
     headers = {"authorization": "fixture"}
@@ -415,7 +432,7 @@ def test_local_dispatch_reaches_the_registered_model_once(postgres_database, tmp
                           evidence_sha256=config["evidence_sha256"], provider=provider, tenant=tenant)
     save(good)
     actor = Principal("caller", tenant, frozenset({Role.AI_INVOKER}))
-    hosted = HostedTextAI(str(source), reserve=PostgresAIDispatch(connect).reserve, clock=lambda: now)
+    hosted = HostedTextAI(str(source), ledger=PostgresAIDispatch(connect), clock=lambda: now)
     app = create_app(ControlPlane(connect, settings=None, clock=lambda: now), lambda _: actor, ai_text=hosted)
     prompt = "Reply with one short sentence: an apple and a pear are fruits."
     before = completion_counter()
@@ -510,7 +527,7 @@ def test_local_model_quality_for_synthetic_ticket_classification(postgres_databa
     def connect():
         return psycopg.connect(dsn, user=role)
 
-    local = HostedTextAI(str(path), reserve=PostgresAIDispatch(connect).reserve, clock=lambda: now)
+    local = HostedTextAI(str(path), ledger=PostgresAIDispatch(connect), clock=lambda: now)
     actor = Principal("caller", tenant, frozenset({Role.AI_INVOKER}))
     url = f"/v1/tenants/{tenant}/applications/{APP}/environments/{ENV}/ai/{ROUTE}"
     results = []
@@ -603,7 +620,7 @@ def test_model_deadline_covers_response_body_and_keeps_one_reservation(
     path.write_text(json.dumps(document))
     path.chmod(0o600)
     actor = Principal("caller", scope.tenant_id, frozenset({Role.AI_INVOKER}))
-    hosted = HostedTextAI(str(path), reserve=PostgresAIDispatch(connect).reserve, clock=lambda: now)
+    hosted = HostedTextAI(str(path), ledger=PostgresAIDispatch(connect), clock=lambda: now)
     app = create_app(ControlPlane(connect, settings=None, clock=lambda: now), lambda _: actor, ai_text=hosted)
     headers = {"authorization": "local-synthetic-test"}
     with TestClient(app) as api:
