@@ -229,6 +229,182 @@ def transit(tmp_path):
                 proc.wait(timeout=5)
 
 
+def client_credential(path, *, common_name, ca, ca_key):
+    cert, key, req = (path.with_suffix(ext) for ext in (".pem", ".key", ".csr"))
+    extensions = path.with_suffix(".ext")
+    extensions.write_text("basicConstraints=critical,CA:FALSE\nextendedKeyUsage=clientAuth\n")
+    subprocess.run(
+        ["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=" + common_name,
+         "-keyout", str(key), "-out", str(req)],
+        check=True, capture_output=True, timeout=15,
+    )
+    subprocess.run(
+        ["openssl", "x509", "-req", "-in", str(req), "-CA", str(ca), "-CAkey", str(ca_key),
+         "-set_serial", str(uuid4().int), "-days", "1", "-extfile", str(extensions), "-out", str(cert)],
+        check=True, capture_output=True, timeout=15,
+    )
+    key.chmod(0o600)
+    return cert, key
+
+
+def until(check, *, seconds, message):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        value = check()
+        if value:
+            return value
+        time.sleep(0.15)
+    pytest.fail(message)
+
+
+def verify_agent_during_expiry(cipher, token, identity, content, ciphertext):
+    raw_seconds = os.environ.get("SOVA_TEST_AGENT_SOAK_SECONDS")
+    if not raw_seconds:
+        return
+    seconds = int(raw_seconds)
+    path = Path(os.environ["SOVA_TEST_AGENT_SOAK_REPORT"])
+    if not 45 <= seconds <= 7200 or not path.is_absolute() or path.exists():
+        pytest.fail("Bounded native Agent run duration and a fresh absolute report path required")
+    began = time.monotonic()
+    previous = token.read_bytes()
+    rounds = changes = unavailable = 0
+    state = "running"
+
+    def record():
+        result = {"state": state, "planned_seconds": seconds, "elapsed_seconds": int(time.monotonic() - began),
+                  "successful_rounds": rounds, "unavailable_rounds": unavailable, "credential_changes_observed": changes}
+        temporary = path.with_suffix(".tmp")
+        with temporary.open("x", encoding="utf-8") as output:
+            os.fchmod(output.fileno(), 0o600)
+            json.dump(result, output, sort_keys=True)
+            output.write("\n")
+        temporary.replace(path)
+
+    record()
+    try:
+        while time.monotonic() < began + seconds:
+            current = token.read_bytes()
+            if current != previous:
+                changes += 1
+                previous = current
+            try:
+                assert cipher.decrypt(identity, ciphertext) == content
+                assert cipher.decrypt(identity, cipher.encrypt(identity, content)) == content
+                rounds += 1
+            except ObjectUnavailable:
+                unavailable += 1
+            record()
+            remaining = began + seconds - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(12, remaining))
+        assert changes >= 1 and unavailable == 0
+    except BaseException:
+        state = "failed"
+        record()
+        raise
+    state = "passed"
+    record()
+
+
+def test_native_agent_renews_and_reauthenticates_with_the_registered_leaf(transit, tmp_path):
+    endpoint, _, ca, ca_key, _, audit, admin, _ = transit
+    profile = Path(__file__).resolve().parents[2] / "examples/consultation/openbao-agent.hcl"
+    original = client_credential(tmp_path / "first", common_name="consultation", ca=ca, ca_key=ca_key)
+    rotated = client_credential(tmp_path / "second", common_name="consultation", ca=ca, ca_key=ca_key)
+    cp, kp = (tmp_path / name for name in ("agent-client.pem", "agent-client.key"))
+    cp.write_bytes(original[0].read_bytes())
+    kp.touch(mode=0o600)
+    kp.write_bytes(original[1].read_bytes())
+    token = tmp_path / "agent-sink.token"
+    config = tmp_path / "agent.hcl"
+    rendered = profile.read_text()
+    for default, path in {
+        "https://openbao.internal:8200": endpoint,
+        "/etc/consultation/agent/server-ca.pem": ca,
+        "/etc/consultation/agent/workload.pem": cp,
+        "/etc/consultation/agent/workload.key": kp,
+        "/run/consultation-transit/token": token,
+    }.items():
+        rendered = rendered.replace(json.dumps(default), json.dumps(str(path)))
+    config.write_text(rendered)
+    role = "auth/consultation-workload/certs/consultation-transit"
+    login = "auth/consultation-workload/login"
+    assert admin("sys/auth/consultation-workload", {"type": "cert"})[0] == 204
+    assert admin("sys/policies/acl/transit-renewal", {"policy":
+        'path "auth/token/renew-self" { capabilities = ["update"] }'})[0] == 204
+
+    def trust(leaf):
+        response, _ = admin(role, {
+            "certificate": leaf.read_text(), "allowed_common_names": ["consultation"],
+            "token_policies": ["attachment-app", "transit-renewal"], "token_no_default_policy": True,
+            "token_type": "service", "token_ttl": "7s", "token_max_ttl": "45s",
+        })
+        assert response == 204
+
+    def for_leaf(pair):
+        context = ssl.create_default_context(cafile=str(ca))
+        context.load_cert_chain(*map(str, pair))
+        return gateway_call(endpoint, context, login, {"name": "consultation-transit"})[0]
+
+    trust(original[0])
+    assert for_leaf(rotated) in (400, 403)
+    cipher = TransitCipher(endpoint=endpoint, ca_file=ca, token_file=token,
+                           mount=MOUNT, key=KEY, scope=SCOPE)
+    content = b"registered native agent credential rotation"
+    identity = str(uuid4())
+
+    def token_value():
+        return token.read_text().strip() if token.is_file() else ""
+
+    def renewal_seen():
+        relevant = [entry for line in audit.read_text().splitlines()
+                    if (entry := json.loads(line)).get("request", {}).get("path") == "auth/token/renew-self"]
+        return any(entry.get("type") == "response" and not entry.get("error") for entry in relevant)
+
+    with (tmp_path / "native-agent.log").open("w") as output:
+        proc = subprocess.Popen(
+            [os.environ["SOVA_TEST_OPENBAO_BINARY"], "agent", "-config", str(config)],
+            stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+            env={"PATH": os.environ["PATH"]}, cwd=tmp_path,
+        )
+        try:
+            first = until(token_value, seconds=20, message="Scoped credential not issued by native OpenBao Agent")
+            assert token.stat().st_mode & 0o777 == 0o600
+            ciphertext = cipher.encrypt(identity, content)
+            assert cipher.decrypt(identity, ciphertext) == content
+            info_status, info = admin("auth/token/lookup", {"token": first})
+            assert info_status == 200 and set(info["data"]["policies"]) == {"attachment-app", "transit-renewal"}
+            assert gateway_call(endpoint, ssl.create_default_context(cafile=str(ca)), f"{MOUNT}/keys/{KEY}", token=first)[0] == 403
+            until(renewal_seen, seconds=20, message="Native Agent token renewal was not audited")
+
+            assert admin(role, method="DELETE")[0] == 204
+            assert admin("auth/token/revoke", {"token": first})[0] == 204
+            with pytest.raises(ObjectUnavailable, match="^transit_denied$"):
+                cipher.decrypt(identity, ciphertext)
+            for destination, source in zip((cp, kp), rotated, strict=True):
+                staged = destination.with_suffix(".next")
+                staged.touch(mode=0o600)
+                staged.write_bytes(source.read_bytes())
+                staged.replace(destination)
+            trust(rotated[0])
+            assert for_leaf(original) in (400, 403)
+            replacement = until(lambda: (value := token_value()) and value != first and value, seconds=30,
+                                message="Replacement certificate did not produce a new credential")
+            assert cipher.decrypt(identity, ciphertext) == content
+            assert gateway_call(endpoint, ssl.create_default_context(cafile=str(ca)), f"{MOUNT}/keys/{KEY}", token=replacement)[0] == 403
+            verify_agent_during_expiry(cipher, token, identity, content, ciphertext)
+            output.flush()
+            log = (tmp_path / "native-agent.log").read_text()
+            assert first not in log and replacement not in log
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(5)
+
+
 def test_openbao_kv_rotation_revocation_and_audit(transit):
     endpoint, tls, _, _, _, audit, admin, _ = transit
     mount, policy = "trial-kv", "order-app"
