@@ -6,6 +6,8 @@ import hashlib
 from pathlib import Path
 
 from sova.adapters.ai_text_routes import BedrockTextRoute, LlamaCppTextRoute, VLLMTextRoute, VertexGeminiTextRoute, bedrock_client
+from sova.adapters.azure_arm_inventory import AzureArmBinding, AzureResourceKind
+from sova.adapters.azure_text import AzureOpenAITextRoute
 from sova.adapters.kubernetes.https import private_text
 from sova.application.ai_gateway import AIGateway
 from sova.domain.ai_residency import AIEndpointFacts, AIResidencyPolicy, DataClass, DataPhase, LocationRule
@@ -37,7 +39,7 @@ class Binding:
     purpose: str
     policy: AIResidencyPolicy
     endpoint: AIEndpointFacts
-    transport: BedrockTextRoute | VLLMTextRoute | VertexGeminiTextRoute
+    transport: BedrockTextRoute | VLLMTextRoute | VertexGeminiTextRoute | AzureOpenAITextRoute
 
 
 def _binding(raw):
@@ -47,6 +49,8 @@ def _binding(raw):
     facts, policy, route = (raw[key] for key in ("facts", "policy", "transport"))
     digest(facts["evidence_sha256"])
     digest(facts["deployment_sha256"])
+    endpoint_id, purpose = identifier(raw["endpoint_id"]), identifier(raw["purpose"])
+    scope = ResourceScope(raw["tenant_id"], raw["application_id"], raw["environment_id"], endpoint_id)
     provider = raw["provider"]
     if provider == "bedrock":
         _exact(route, "model_arn profile_models max_tokens")
@@ -62,13 +66,19 @@ def _binding(raw):
     elif provider == "vertex-gemini":
         _exact(route, "project_id jurisdiction model model_version ca_file ca_sha256 token_file max_tokens")
         transport = VertexGeminiTextRoute(**route)
+    elif provider == "azure-openai":
+        _exact(route, "arm model_descriptor_sha256 response_model arm_token_file inference_token_file ca_file ca_sha256 max_tokens")
+        arm = route["arm"]
+        _exact(arm, "resource_id subscription resource_group account name region")
+        arm_scope = ResourceScope(scope.tenant_id, scope.application_id, scope.environment_id, arm["resource_id"])
+        inventory = AzureArmBinding(arm_scope, arm["subscription"], arm["resource_group"], AzureResourceKind.FOUNDRY_DEPLOYMENT,
+                                    arm["name"], arm["region"], _instant(facts["valid_until"]), account=arm["account"])
+        transport = AzureOpenAITextRoute(binding=inventory, **{key: value for key, value in route.items() if key != "arm"})
     else:
         raise ContractError("Unsupported AI provider adapter")
     if type(raw["subjects"]) is not list or not 1 <= len(raw["subjects"]) <= 64:
         raise ContractError("Explicit bounded AI caller subjects required")
     subjects = frozenset(identifier(subject) for subject in raw["subjects"])
-    endpoint_id, purpose = identifier(raw["endpoint_id"]), identifier(raw["purpose"])
-    scope = ResourceScope(raw["tenant_id"], raw["application_id"], raw["environment_id"], endpoint_id)
     deployment = hashlib.sha256(canonical_json(raw, limit=65536).encode()).hexdigest()
     return Binding(
         subjects, purpose,
@@ -83,11 +93,14 @@ def _binding(raw):
 
 
 class HostedTextAI:
-    def __init__(self, path, *, reserve, clock, client_factory=bedrock_client, gemini_transport=None):
+    def __init__(self, path, *, reserve, clock, client_factory=bedrock_client, gemini_transport=None,
+                 azure_inventory_transport=None, azure_inference_transport=None):
         if not Path(path).is_absolute():
             raise ContractError("Private AI configuration needs an absolute path")
         self.path, self.reserve, self.clock, self.client_factory = path, reserve, clock, client_factory
         self.gemini_transport = gemini_transport
+        self.azure_inventory_transport = azure_inventory_transport
+        self.azure_inference_transport = azure_inference_transport
 
     def _binding(self, principal, scope):
         if (Role.AI_INVOKER not in principal.roles or principal.tenant_id != scope.tenant_id):
@@ -146,6 +159,9 @@ class HostedTextAI:
                                                 clock=authorize_dispatch)
             if isinstance(binding.transport, VertexGeminiTextRoute):
                 return binding.transport.invoke(endpoint, payload, clock=authorize_dispatch, transport=self.gemini_transport)
+            if isinstance(binding.transport, AzureOpenAITextRoute):
+                return binding.transport.invoke(endpoint, payload, clock=authorize_dispatch,
+                    inventory_transport=self.azure_inventory_transport, inference_transport=self.azure_inference_transport)
             return binding.transport.invoke(endpoint, payload, clock=authorize_dispatch)
 
         gateway = AIGateway(

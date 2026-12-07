@@ -2,24 +2,10 @@
 
 from datetime import datetime
 import hashlib
-from types import SimpleNamespace
-
-from sova.adapters.azure_arm_inventory import ARM_SCOPE, AzureArmBinding, AzureArmInventory, AzureResourceKind
+from sova.adapters.azure_arm_inventory import ARM_SCOPE, AzureArmBinding, AzureArmInventory, AzureFileCredential, AzureResourceKind
 from sova.adapters.kubernetes.https import private_text
 from sova.domain.contracts import ContractError, ResourceScope, canonical_json, digest
 from sova.domain.json_documents import json_document
-
-
-class _OperatorArmToken:
-    def __init__(self, path):
-        self.path = path
-
-    def get_token(self, scope):
-        data = json_document(private_text(self.path, limit=12288), 12288)
-        if (type(data) is not dict or set(data) != {"scope", "token", "expires_on"}
-                or data["scope"] != scope or scope != ARM_SCOPE):
-            raise ContractError("Private, ARM-scoped operator credential required")
-        return SimpleNamespace(token=data["token"], expires_on=data["expires_on"])
 
 
 def collect_registered_azure(path, sha256, token_file):
@@ -42,6 +28,6 @@ def collect_registered_azure(path, sha256, token_file):
     bound = AzureArmBinding(ResourceScope(**value["scope"]), value["subscription"], value["resource_group"],
                             AzureResourceKind(value["kind"]), value["name"], value["region"],
                             datetime.fromisoformat(value["valid_until"]), account=value.get("account"))
-    reader = AzureArmInventory(credential=_OperatorArmToken(token_file),
+    reader = AzureArmInventory(credential=AzureFileCredential(token_file, ARM_SCOPE),
                               authorize=lambda actor, binding: actor == "local-operator" and binding == bound and registration() == value)
     return reader.collect("local-operator", bound)

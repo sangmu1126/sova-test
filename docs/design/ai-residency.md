@@ -95,7 +95,7 @@ Metal 실행은 로컬 TLS와 프로세스 외부 연결 차단을 사용했고 
 
 `vertex-gemini`의 등록에는 프로젝트, `eu` 또는 `us`, 첫 번째로 지원하는 Gemini 3 계열 텍스트 모델, 정확한 응답 모델 버전, 고정 CA 지문과 자격 파일을 넣는다. URL은 제품이 계산한다. 예를 들어 `eu`는 `aiplatform.eu.rep.googleapis.com`의 `generateContent`에만 연결한다. 처리 위치의 등록 근거는 해당 관할 하나와 일치해야 한다. 네트워크 경로·저장·로그·지원 접근은 고객 정책과 별도로 확인한다. 이번 범위에 전역·아시아 단일 리전 추론은 포함하지 않았다. [관할별 엔드포인트](https://docs.cloud.google.com/gemini-enterprise-agent-platform/resources/locations) · [Google 데이터 레지던시](https://docs.cloud.google.com/gemini-enterprise-agent-platform/resources/data-residency)
 
-자격 파일에는 같은 프로젝트와 관할, 한 시간 이내에 만료되는 액세스 토큰을 넣는다. 현재 레지던시 정책과 서명된 구성의 등록 담당자는 실행 주체와 분리한다. 호출은 한번만 예약·송신하며 콘텐츠, 도구, 다른 공급자로의 재시도는 등록된 텍스트 계약으로 제한한다. 토큰 한도를 초과하거나 응답 버전이 다르면 결과를 전달하지 않는다. 전송 뒤 권한·기한이 달라져도 결과는 반환하지 않으며, 예약은 같은 요청의 재송신을 막는다. [Gemini `generateContent` 계약](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/models/inference)
+자격 파일에는 같은 프로젝트와 관할, 한 시간 이내에 만료되는 액세스 토큰을 넣는다. 현행 레지던시 정책과 공급자 근거의 등록 담당자는 실행 주체와 분리한다. 등록된 텍스트만 한 번 예약하고 송신한다. 토큰 한도를 초과하거나 응답 버전이 다르면 결과를 전달하지 않는다. 전송 뒤 권한·기한이 달라져도 결과는 반환하지 않으며, 예약은 같은 요청의 재송신을 막는다. [Gemini `generateContent` 계약](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/models/inference)
 
 실제 TLS PostgreSQL과 Sova API에 Gemini 프로토콜 시험 응답을 붙여 잘못된 관할·만료 토큰, 고정 URL, 다른 모델·도구 응답·한도 초과·리디렉션·전송 중 권한 회수를 검증했다. 22개 통과, 별도의 실제 로컬 모델을 요구하는 2개는 이 실행에서 제외했다. Google 모델은 호출하지 않았다. `local-dev-records/sova-vertex-gemini-protocol-20261207-b`에 원본을 남겼다.
 
@@ -104,3 +104,11 @@ Metal 실행은 로컬 TLS와 프로세스 외부 연결 차단을 사용했고 
 `discover-azure-arm`은 등록된 Foundry 계정의 리전과 하위 모델 배포의 SKU를 Azure Resource Manager에서 읽을 수 있다. 비공개 등록 파일에 `kind: Microsoft.CognitiveServices/accounts/deployments`, `account`, 배포 `name`, 정확한 리소스 경로를 고정한다. 토큰에는 해당 계정과 배포의 읽기 권한만 필요하다. 계정 응답을 확인한 뒤 권한과 기한을 다시 검증하고 하위 배포를 조회한다. [계정 조회 계약](https://learn.microsoft.com/en-us/rest/api/microsoftfoundry/accountmanagement/accounts/get?view=rest-microsoftfoundry-accountmanagement-2025-06-01) · [배포 조회 계약](https://learn.microsoft.com/en-us/rest/api/microsoftfoundry/accountmanagement/deployments/get?view=rest-microsoftfoundry-accountmanagement-2025-06-01)
 
 SKU의 선언은 전역, 공급자가 지정한 데이터 영역, Azure 지리 단위로 읽는다. 지역 SKU에서도 같은 지리 단위의 여러 리전을 사용할 수 있다. 등록의 계정 리전과 실제 추론·저장·보관 위치는 별도 근거가 필요하다. 미등록 SKU에는 처리 범위를 부여하지 않는다. 합성 ARM 응답으로 검증했으며 실제 Azure 호출과 추론은 이 시험에 포함하지 않았다. [Microsoft Foundry 배포 유형](https://learn.microsoft.com/azure/ai-foundry/foundry-models/concepts/deployment-types)
+
+### 한국·일본 지리 단위의 Azure OpenAI 텍스트 경로
+
+`azure-openai`는 현행 경로의 `arm` 등록에 정확한 구독·리소스 그룹·계정·배포 이름·리전·배포 ID를 요구한다. 처리 범위는 `azure-korea` 또는 `azure-japan`이다. 한국·일본 각 리전의 배포에서 단일 리전보다 넓은 Azure 지리 범위를 정책이 허용해야 한다. 저장·로그·복제·지원 접근은 별도 근거를 등록한다. [Azure 배포 유형과 처리 경계](https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/deployment-types) · [데이터와 보관 정책](https://learn.microsoft.com/en-us/azure/foundry/responsible-ai/openai/data-privacy)
+
+사용자 텍스트를 보내기 전에 계정과 배포를 ARM에서 읽는다. `Standard` SKU, 정상 상태, 자동 모델 업그레이드 금지, 공용 네트워크 차단, 로컬 키 인증 비활성, 등록 모델 설명 지문과 API 호스트 일치가 필요하다. ARM 읽기와 모델 추론의 토큰 파일과 audience를 분리한다. 모델 호출은 계정의 `openai.azure.com` 고정 주소에만 HTTPS로 보내며, `store: false`와 출력 길이 제한을 적용한다. 리디렉션·임의 호스트·다른 모델로 자동 전환하는 경로는 없다. [Azure OpenAI v1 Chat API](https://learn.microsoft.com/en-us/azure/foundry/openai/latest)
+
+실제 TLS PostgreSQL과 서비스 API를 사용해 API 모의 응답에서 전역 SKU, 공개 네트워크 전환, 배포 호스트·모델 변경, 자동 업그레이드, 관리 토큰의 추론 재사용을 차단했다. 정상 경로의 요청과 결과 모델 불일치를 각각 확인했다. Google·Azure와 기존 텍스트 정책 시험 39개가 통과했고 실제 로컬 모델 시험 2개는 별도로 실행했다. 원문은 `local-dev-records/sova-azure-openai-protocol-20261207-a`에 있다. 실제 Azure 계정·추론에 연결하지 않았으며, 고객 사용 전 Private Link 경로와 Entra 최소 권한, Azure 지리·보관 정책을 인수한다.

@@ -6,7 +6,9 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 import hashlib
 import re
+from types import SimpleNamespace
 
+from sova.adapters.kubernetes.https import private_text
 from sova.domain.contracts import ContractError, ResourceScope, canonical_json, utc
 from sova.domain.json_documents import json_document
 from sova_security.contracts.authority import require_accept
@@ -40,7 +42,23 @@ _FOUNDRY_PROCESSING = {
 }
 ARM_ORIGIN = "https://management.azure.com"
 ARM_SCOPE = ARM_ORIGIN + "/.default"
+OPENAI_SCOPE = "https://cognitiveservices.azure.com/.default"
 _MAX_BODY = 262144
+
+
+class AzureFileCredential:
+    def __init__(self, path, required_scope):
+        if required_scope not in (ARM_SCOPE, OPENAI_SCOPE):
+            raise ContractError("Explicit Azure credential audience required")
+        self.path, self.required_scope = path, required_scope
+
+    def get_token(self, scope):
+        data = json_document(private_text(self.path, limit=12288), 12288)
+        if (set(data) != {"scope", "token", "expires_on"} or data["scope"] != scope or scope != self.required_scope
+                or type(data["expires_on"]) is not int or type(data["token"]) is not str
+                or not re.fullmatch(r"[A-Za-z0-9_.~/+\-=]{32,8192}", data["token"])):
+            raise ContractError("Private Azure credential scope or format rejected")
+        return SimpleNamespace(token=data["token"], expires_on=data["expires_on"])
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,10 +131,17 @@ def _foundry_facts(deployment, properties, account):
     identified = all(type(value) is str and re.fullmatch(r"[A-Za-z0-9._:/-]{1,120}", value)
                      for value in identity.values())
     sku = _enum(_mapping(deployment.get("sku")).get("name"), *_FOUNDRY_PROCESSING)
+    endpoint = account.get("endpoint")
+    endpoint_hash = None
+    if type(endpoint) is str and re.fullmatch(r"https://[a-z0-9-]{2,64}\.openai\.azure\.com/?", endpoint, re.I):
+        endpoint_hash = hashlib.sha256(endpoint.lower().removesuffix("/").encode()).hexdigest()
     return {
         "sku": sku,
         "declared_processing_scope": _FOUNDRY_PROCESSING.get(sku),
         "model_descriptor_sha256": hashlib.sha256(canonical_json(identity).encode()).hexdigest() if identified else None,
+        "openai_endpoint_sha256": endpoint_hash,
+        "model_upgrade_policy": _enum(properties.get("versionUpgradeOption"), "NoAutoUpgrade",
+                                      "OnceNewDefaultVersionAvailable", "OnceCurrentVersionExpired"),
         "provisioned": _enum(properties.get("provisioningState"), "Succeeded", "Failed", "Canceled"),
         "public_network_access": _enum(account.get("publicNetworkAccess"), "Enabled", "Disabled"),
         "local_key_disabled": _explicit_bool(account.get("disableLocalAuth")),

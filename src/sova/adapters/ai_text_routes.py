@@ -36,6 +36,18 @@ def _text(value):
     return value
 
 
+def _openai_text(output, *, model, max_tokens):
+    if output["model"] != model or type(output["choices"]) is not list or len(output["choices"]) != 1:
+        raise ContractError("Text response does not match the approved model")
+    choice = output["choices"][0]
+    message = choice["message"]
+    if (choice["finish_reason"] != "stop" or message["role"] != "assistant"
+            or any(message.get(field) for field in ("tool_calls", "function_call", "refusal", "audio"))):
+        raise ContractError("Model did not return complete assistant text")
+    _tokens(output["usage"]["completion_tokens"], max_tokens)
+    return _text(message["content"])
+
+
 def _require_current(endpoint, clock):
     current = utc(clock())
     if not endpoint.observed_at <= current < endpoint.valid_until:
@@ -170,15 +182,7 @@ class VLLMTextRoute:
                 "model": self.model, "stream": False, "n": 1, "max_tokens": self.max_tokens,
                 "messages": [{"role": "user", "content": payload}],
             }, tls=tls, token=token, seconds=budget))
-            if output["model"] != self.model or type(output["choices"]) is not list or len(output["choices"]) != 1:
-                raise ContractError("Local response does not match the approved model")
-            choice = output["choices"][0]
-            message = choice["message"]
-            if (choice["finish_reason"] != "stop" or message["role"] != "assistant"
-                    or message.get("tool_calls") or message.get("function_call") or message.get("refusal")):
-                raise ContractError("Local model did not return complete assistant text")
-            _tokens(output["usage"]["completion_tokens"], self.max_tokens)
-            return _text(message["content"])
+            return _openai_text(output, model=self.model, max_tokens=self.max_tokens)
         except ContractError:
             raise
         except (ValueError, TypeError, OSError, KeyError, httpx.HTTPError):

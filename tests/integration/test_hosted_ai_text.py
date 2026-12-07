@@ -19,9 +19,10 @@ import psycopg
 import pytest
 
 from sova.adapters.kubernetes.https import private_text
+from sova.adapters.azure_arm_inventory import ARM_SCOPE, OPENAI_SCOPE
 from sova.adapters.postgres_ai_dispatch import PostgresAIDispatch
 from sova.domain.ai_residency import DataPhase
-from sova.domain.contracts import ResourceScope
+from sova.domain.contracts import ResourceScope, canonical_json
 from sova.ports.plans import RepositoryConflict
 from sova.service.ai_text import HostedTextAI
 from sova.service.api import create_app
@@ -30,6 +31,14 @@ from sova.service.control_plane import ControlPlane, Principal, Role
 pytestmark = pytest.mark.postgres
 TENANT, APP, ENV, ROUTE = "tenant-ai", "text-app", "private-vm", "summary"
 URL = f"/v1/tenants/{TENANT}/applications/{APP}/environments/{ENV}/ai/{ROUTE}"
+
+
+class JSONResponseStream(httpx.AsyncByteStream):
+    def __init__(self, value):
+        self.value = value
+
+    async def __aiter__(self):
+        yield json.dumps(self.value).encode()
 
 
 def route_document(transport, now, *, deployment_sha256, evidence_sha256, provider="vllm", tenant=TENANT):
@@ -200,13 +209,6 @@ def test_gemini_uses_only_the_approved_jurisdiction_and_discards_revoked_results
     save(registration, doc)
     calls, mode, at = [], ["ok"], [now]
 
-    class Stream(httpx.AsyncByteStream):
-        def __init__(self, value):
-            self.value = value
-
-        async def __aiter__(self):
-            yield json.dumps(self.value).encode()
-
     def provider(request):
         assert request.url == ("https://aiplatform.eu.rep.googleapis.com/v1/projects/qualified-test/locations/eu/"
                                "publishers/google/models/gemini-3.5-flash:generateContent")
@@ -230,7 +232,7 @@ def test_gemini_uses_only_the_approved_jurisdiction_and_discards_revoked_results
             save(registration, doc)
         if mode[0] == "expired-after-send":
             at[0] = now + timedelta(minutes=3)
-        return httpx.Response(200, stream=Stream(response))
+        return httpx.Response(200, stream=JSONResponseStream(response))
 
     def connect():
         return psycopg.connect(dsn, user=role)
@@ -278,6 +280,99 @@ def test_gemini_uses_only_the_approved_jurisdiction_and_discards_revoked_results
         rows = conn.execute("SELECT to_jsonb(d) FROM sova_control.ai_text_dispatches d").fetchall()
         assert len(rows) == len(calls) + 1  # Expired token still has its unique pre-dispatch reservation.
         assert "Synthetic text" not in str(rows) and credential["access_token"] not in str(rows)
+
+
+def test_azure_text_checks_private_deployment_and_uses_distinct_credentials_before_payload(
+        postgres_database, tmp_path, now, completion_endpoint):
+    _, ca, _, _ = completion_endpoint
+    dsn, role = postgres_database
+    tenant = "tenant-azure-openai"
+    url = URL.replace(TENANT, tenant)
+    subscription, account = "0327bb67-1888-4857-85d1-05d8e35b45c3", "regional-fixture"
+    account_id = f"/subscriptions/{subscription}/resourceGroups/sova/providers/Microsoft.CognitiveServices/accounts/{account}"
+    origin = f"https://{account}.openai.azure.com"
+    deployment_id = f"{account_id}/deployments/chat-deployed"
+    expected = {"format": "OpenAI", "name": "gpt-4o-mini", "version": "2024-07-18"}
+    paths = {name: tmp_path / name for name in ("arm-token", "inference-token", "route")}
+    tokens = {ARM_SCOPE: "a" * 40, OPENAI_SCOPE: "b" * 40}
+
+    def token_file(key, audience):
+        paths[key].write_text(json.dumps({"scope": audience, "token": tokens[audience],
+                                         "expires_on": int((now + timedelta(minutes=30)).timestamp())}))
+        paths[key].chmod(0o600)
+
+    token_file("arm-token", ARM_SCOPE)
+    token_file("inference-token", OPENAI_SCOPE)
+    doc = route_document({"arm": {"resource_id": deployment_id, "subscription": subscription, "resource_group": "sova",
+        "account": account, "name": "chat-deployed", "region": "koreacentral"},
+        "model_descriptor_sha256": hashlib.sha256(canonical_json(expected).encode()).hexdigest(),
+        "response_model": "gpt-4o-mini-2024-07-18", "arm_token_file": str(paths["arm-token"]),
+        "inference_token_file": str(paths["inference-token"]), "ca_file": str(ca), "max_tokens": 24,
+        "ca_sha256": hashlib.sha256(ca.read_bytes()).hexdigest()}, now, deployment_sha256="b" * 64,
+        evidence_sha256="a" * 64, provider="azure-openai", tenant=tenant)
+    doc["daily_dispatch_limit"] = 20
+    for side in ("facts", "policy"):
+        doc["routes"][0][side]["rules"] = {str(phase): ["azure-korea"] for phase in DataPhase}
+    paths["route"].write_text(json.dumps(doc))
+    paths["route"].chmod(0o600)
+    modes, arm_calls, inference_calls = ["ok"], [], []
+
+    def observe(request):
+        assert request.method == "GET" and request.url.host == "management.azure.com"
+        assert request.url.params["api-version"] == "2025-06-01" and not request.content
+        assert request.headers["authorization"] == "Bearer " + tokens[ARM_SCOPE]
+        arm_calls.append(request.url.path)
+        if request.url.path == account_id:
+            props = {"endpoint": origin + "/", "disableLocalAuth": True, "publicNetworkAccess": "Disabled"}
+            if modes[0] == "endpoint-changed":
+                props["endpoint"] = "https://other.openai.azure.com/"
+            if modes[0] == "public-network":
+                props["publicNetworkAccess"] = "Enabled"
+            doc = {"id": account_id, "type": "Microsoft.CognitiveServices/accounts", "location": "koreacentral",
+                   "kind": "OpenAI", "properties": props}
+        else:
+            assert request.url.path == deployment_id
+            model = expected if modes[0] != "model-changed" else expected | {"version": "changed"}
+            doc = {"id": deployment_id, "type": "Microsoft.CognitiveServices/accounts/deployments",
+                   "sku": {"name": "GlobalStandard" if modes[0] == "global" else "Standard"}, "properties": {
+                        "model": model, "provisioningState": "Succeeded", "versionUpgradeOption":
+                            "OnceNewDefaultVersionAvailable" if modes[0] == "auto-upgrade" else "NoAutoUpgrade"}}
+        return httpx.Response(200, stream=JSONResponseStream(doc))
+
+    def infer(request):
+        assert request.method == "POST" and request.url == origin + "/openai/v1/chat/completions"
+        assert request.headers["authorization"] == "Bearer " + tokens[OPENAI_SCOPE]
+        assert json.loads(request.content) == {"model": "chat-deployed", "stream": False, "store": False, "n": 1,
+            "max_completion_tokens": 24, "messages": [{"role": "user", "content": "Fixture prompt"}]}
+        inference_calls.append(modes[0])
+        return httpx.Response(200, stream=JSONResponseStream({"model": "gpt-4o-mini-2024-07-18" if modes[0] == "ok" else "wrong",
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Fixture answer"}}],
+            "usage": {"completion_tokens": 4}}))
+
+    def connect():
+        return psycopg.connect(dsn, user=role)
+
+    principal = Principal("caller", tenant, frozenset({Role.AI_INVOKER}))
+    hosted = HostedTextAI(str(paths["route"]), reserve=PostgresAIDispatch(connect).reserve,
+        clock=lambda: now, azure_inventory_transport=httpx.MockTransport(observe), azure_inference_transport=httpx.MockTransport(infer))
+    app = create_app(ControlPlane(connect, settings=None, clock=lambda: now), lambda _: principal, ai_text=hosted)
+    headers = {"authorization": "fixture"}
+    with TestClient(app) as client:
+        binding = client.get(url, headers=headers).json()
+        for mode in ("ok", "global", "endpoint-changed", "public-network", "model-changed", "auto-upgrade",
+                     "incorrect-audience", "wrong-response"):
+            modes[0] = mode
+            if mode == "incorrect-audience":
+                token_file("inference-token", ARM_SCOPE)
+            request = {"request_id": mode, "text": "Fixture prompt", "deployment_revision": binding["deployment_revision"],
+                       "policy_digest": binding["policy_digest"]}
+            reply = client.post(url, json=request, headers=headers)
+            assert reply.status_code == (200 if mode == "ok" else 422), reply.text
+            assert client.post(url, json=request, headers=headers).status_code == 409
+            if mode == "incorrect-audience":
+                token_file("inference-token", OPENAI_SCOPE)
+        assert arm_calls == [account_id, deployment_id] * 8
+        assert inference_calls == ["ok", "wrong-response"]
 
 
 @pytest.mark.postgres_tls
