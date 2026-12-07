@@ -67,6 +67,7 @@ const kinds = [
   "environment_profile",
   "capability_manifest",
   "strategy_qualification",
+  "harbor_patch",
 ];
 const kindNames: Record<string, string> = {
   service_contract: "서비스 계약",
@@ -74,6 +75,7 @@ const kindNames: Record<string, string> = {
   environment_profile: "환경 프로필",
   capability_manifest: "어댑터 능력",
   strategy_qualification: "방향별 검증 자격",
+  harbor_patch: "Harbor 패치 후보",
 };
 const segment = encodeURIComponent;
 

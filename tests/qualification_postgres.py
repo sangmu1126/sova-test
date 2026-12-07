@@ -306,6 +306,11 @@ def main():
                                  root / "src/sova/application/harbor_patch_admission.py",
                                  root / "src/sova/application/sandbox_admission.py",
                                  root / "src/sova/adapters/harbor_evidence_registry.py",
+                                 root / "src/sova/adapters/postgres_registrations.py",
+                                 root / "src/sova/adapters/registration/registry_codec.py",
+                                 root / "src/sova/adapters/sql/postgres_harbor_patch_registration_v1.sql",
+                                 root / "src/sova/domain/sandbox_artifacts.py",
+                                 root / "src/sova/service/control_plane.py", root / "src/sova/service/schema.py",
                                  root / "tests/security_patch_support.py"])
     if args.suite == "protection":
         tests = ["tests/integration/test_live_postgres_protection_parity.py",

@@ -75,6 +75,10 @@ class PostgresRegistrations:
         if type(expected_revision) is not int or expected_revision < 0:
             raise ContractError("Expected revision required (0 for a new subject)")
         value = self._checked(kind, subject_id, document)
+        if kind == "harbor_patch" and expected_revision and value.active:
+            previous = self.current(kind, subject_id)
+            if previous is not None and previous.revision == expected_revision and not previous.value.active:
+                raise ContractError("Withdrawn Harbor candidate requires a new rehearsal")
         digest, canonical = value.fingerprint, canonical_json(document, limit=1048576)
         revision = expected_revision + 1
         with self.transaction() as conn:

@@ -308,7 +308,24 @@ class ControlPlane:
 
     def register(self, principal, kind, subject_id, document, *, expected_revision):
         tenant = self._require(principal, Role.REGISTRAR)
-        return self._registrations(tenant).register(
+        registrations = self._registrations(tenant)
+        if kind == "harbor_patch":
+            from sova_security.adapters.postgres_modernization import PostgresSecurityArtifacts
+            from sova_security.domain.remediation import RehearsalRequest
+
+            record = codecs.decode(kind, document)
+            if record.sandbox.scope.tenant_id != tenant:
+                raise Forbidden("Harbor candidate belongs to another tenant")
+            stored = PostgresSecurityArtifacts(self.connect, tenant_id=tenant).get(
+                record.proposal_scope, record.rehearsal_digest, require_active=False,
+            )
+            rehearsal = stored.value
+            if (not isinstance(rehearsal, RehearsalRequest)
+                    or record.sandbox.scope not in {target.scope for target in rehearsal.targets}):
+                raise ContractError("Registered rehearsal does not include the Harbor target")
+            if record.active and (stored.revoked or not rehearsal.created_at <= utc(self.clock()) < rehearsal.valid_until):
+                raise ContractError("Active Harbor candidate requires a current rehearsal")
+        return registrations.register(
             kind, subject_id, document, expected_revision=expected_revision,
             registered_by=principal.subject)
 

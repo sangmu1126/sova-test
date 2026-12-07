@@ -5,9 +5,10 @@ from dataclasses import replace
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi.testclient import TestClient
 
 from security_patch_support import patch_bundle, patch_rescan, signed_input_authority
-from sova.adapters.harbor_evidence_registry import HarborEvidenceRegistry, HarborPatchRegistration
+from sova.adapters.harbor_evidence_registry import HarborEvidenceRegistry
 from sova.adapters.postgres_operations import PostgresOperationRepository
 from sova.adapters.postgres_execution import PostgresExecutionOwnership
 from sova.adapters.postgres_effects import PostgresEffectJournal
@@ -22,12 +23,14 @@ from sova.domain.evidence import EvidenceRecord
 from sova.domain.operations import OperationRequest
 from sova.domain.plans import PlanApproval
 from sova.domain.sandbox import SandboxRequest
-from sova.domain.sandbox_artifacts import SandboxArtifact, artifact_obligations
+from sova.domain.sandbox_artifacts import HarborPatchRegistration, SandboxArtifact, artifact_obligations
 from sova.domain.verifier_registry import VerifierTrustChange
 from sova.security.application.patch_execution import (
     PatchPlanExecutionService,
     PatchPostflightRequired,
 )
+from sova.service.api import create_app
+from sova.service.control_plane import ControlPlane, Principal, Role
 from sova_security.adapters.postgres_modernization import PostgresSecurityArtifacts
 from sova_security.adapters.postgres_governance import PostgresSecurityHolds
 from sova_security.adapters.ed25519_evidence import (
@@ -149,7 +152,25 @@ def prepare_patch(postgres_bundle, *, harbor=False):
             "harbor-test-observation-" + str(i), "8" * 64)
             for i, obligation in enumerate(sandbox_obligations))
         state["harbor_registration"] = HarborPatchRegistration(request.fingerprint, sandbox, candidate, "9" * 64,
-            tuple((test.verifier_version, signer.issuer_id) for test in sandbox_obligations))
+            tuple((test.verifier_version, signer.issuer_id) for test in sandbox_obligations), proposal_scope=request.proposal.scope)
+        registrar = Principal("test-candidate-registrar", scope.tenant_id, frozenset({Role.REGISTRAR}))
+        operator = Principal("test-candidate-operator", scope.tenant_id, frozenset({Role.OPERATOR}))
+        foreign = Principal("test-foreign-registrar", "foreign-tenant", frozenset({Role.REGISTRAR}))
+        authors = {"registrar": registrar, "operator": operator, "foreign": foreign}
+        api = create_app(ControlPlane(lifecycle.connect, settings=None, clock=clock),
+                         lambda header: authors[header.removeprefix("Bearer ")])
+
+        def publish_candidate(registration, expected_revision, *, actor="registrar", tenant=scope.tenant_id):
+            url = f"/v1/tenants/{tenant}/registrations/harbor_patch/{registration.subject_id}"
+            with TestClient(api) as client:
+                return client.put(url, headers={"Authorization": f"Bearer {actor}"},
+                                  json={"document": registration.document, "expected_revision": expected_revision})
+
+        state["publish_candidate"] = publish_candidate
+        assert publish_candidate(state["harbor_registration"], 0, actor="operator").status_code == 403
+        assert publish_candidate(state["harbor_registration"], 0, actor="foreign", tenant="foreign-tenant").status_code == 403
+        first = publish_candidate(state["harbor_registration"], 0)
+        assert first.status_code == 200 and first.json()["revision"] == 1
         persisted = PostgresSignedEvidence(lifecycle.connect, tenant_id=scope.tenant_id)
         for record in proofs:
             persisted.save_envelope(signer.sign(record, issued_at=receipt.issued_at))
@@ -164,11 +185,8 @@ def prepare_patch(postgres_bundle, *, harbor=False):
 
         publish_harbor_trust(1, trust)
         state["revoke_harbor_trust"] = lambda: publish_harbor_trust(2, replace(trust, revoked=True))
-        registry = HarborEvidenceRegistry(
-            registration_for=lambda hash_value, queried: state["harbor_registration"]
-                if (hash_value, queried) == (request.fingerprint, scope) else None,
-            current_envelope=persisted.current_envelope, resolve_trust=current_trust.resolve, clock=clock,
-        )
+        registry = HarborEvidenceRegistry.from_postgres(lifecycle.connect, tenant_id=scope.tenant_id,
+                                                         application_id=scope.application_id, clock=clock)
         verify_harbor = Ed25519EvidenceVerifier(current_trust.resolve)
         sandbox_admission = SandboxArtifactAdmission(
             authorize=lambda *_: None,
@@ -385,14 +403,17 @@ def test_pg_revoked_scan_issuer_blocks_approved_patch_before_provider_call(setup
     assert state["calls"] == 0
 
 
-@pytest.mark.parametrize("change", [None, "missing", "digest-changed", "revoked"])
+@pytest.mark.parametrize("change", [None, "withdrawn", "digest-changed", "revoked"])
 def test_harbor_patch_requires_verified_candidate_through_the_existing_executor(postgres_bundle, change):
     state, run, _, _, _, _, _ = prepare_patch(postgres_bundle, harbor=True)
-    if change == "missing":
-        state["harbor_registration"] = None
+    current, publish = state["harbor_registration"], state["publish_candidate"]
+    if change == "withdrawn":
+        assert publish(replace(current, active=False), 1).status_code == 200
+        assert publish(current, 2).status_code == 422
     if change == "digest-changed":
-        current = state["harbor_registration"]
-        state["harbor_registration"] = replace(current, artifact=replace(current.artifact, image_digest="0" * 64))
+        altered = replace(current, artifact=replace(current.artifact, image_digest="0" * 64))
+        assert publish(altered, 1).status_code == 200
+        assert publish(current, 1).status_code == 409
     if change == "revoked":
         state["revoke_harbor_trust"]()
     if change:

@@ -16,12 +16,14 @@ from sova.domain.capability_catalog import (
     EvidenceGrade,
     StrategyQualification,
 )
-from sova.domain.contracts import ContractError, utc
+from sova.domain.contracts import ContractError, ResourceScope, utc
 from sova.domain.migration_units import DependencySnapshot
+from sova.domain.sandbox import SandboxRequest
+from sova.domain.sandbox_artifacts import HarborPatchRegistration, SandboxArtifact
 from sova.domain.service_contracts import MigrationProfile, ServiceContract
 
 KINDS = ("service_contract", "dependency_snapshot", "environment_profile",
-         "capability_manifest", "strategy_qualification")
+         "capability_manifest", "strategy_qualification", "harbor_patch")
 
 
 def _exact(data, required, optional=()):
@@ -123,16 +125,39 @@ def _decode_qualification(d):
         tuple(d.get("properties", ())))
 
 
+def _decode_harbor_patch(d):
+    _exact(d, ("schema_version", "rehearsal_digest", "proposal_scope", "sandbox", "artifact", "environment_digest",
+               "issuers", "active"))
+    if type(d["schema_version"]) is not int or d["schema_version"] != 1:
+        raise ContractError("Harbor registration schema version 1 required")
+    request, artifact = d["sandbox"], d["artifact"]
+    _exact(request, ("scope", "request_id", "source_digest", "tests_digest", "agent_image", "verifier_image",
+                     "timeout_seconds", "valid_until"))
+    _exact(request["scope"], ("tenant_id", "application_id", "environment_id", "resource_id"))
+    _exact(d["proposal_scope"], ("tenant_id", "application_id", "environment_id", "resource_id"))
+    _exact(artifact, ("request_id", "request_digest", "source_digest", "patch_digest", "image_digest", "tests_digest",
+                      "created_at", "valid_until"))
+    if type(d["issuers"]) is not dict:
+        raise ContractError("Exact Harbor verification channels required")
+    request = SandboxRequest(**(request | {"scope": ResourceScope(**request["scope"]),
+                                             "valid_until": _time(request["valid_until"])}))
+    artifact = SandboxArtifact(**(artifact | {"created_at": _time(artifact["created_at"]),
+                                                "valid_until": _time(artifact["valid_until"])}))
+    return HarborPatchRegistration(d["rehearsal_digest"], request, artifact, d["environment_digest"],
+                                   tuple(d["issuers"].items()), d["active"], ResourceScope(**d["proposal_scope"]))
+
+
 _DECODE = {"service_contract": ServiceContract.from_document,
            "dependency_snapshot": decode_dependency_snapshot,
            "environment_profile": _decode_profile,
            "capability_manifest": _decode_manifest,
-           "strategy_qualification": _decode_qualification}
+           "strategy_qualification": _decode_qualification,
+           "harbor_patch": _decode_harbor_patch}
 
 
 def encode(value):
     """The normalized document of a typed registry value."""
-    if isinstance(value, (ServiceContract, DependencySnapshot)):
+    if isinstance(value, (ServiceContract, DependencySnapshot, HarborPatchRegistration)):
         return value.document
     if isinstance(value, EnvironmentProfile):
         return _profile_doc(value)
@@ -147,7 +172,7 @@ def kind_of(value):
     return {ServiceContract: "service_contract", DependencySnapshot: "dependency_snapshot",
             EnvironmentProfile: "environment_profile",
             CapabilityManifest: "capability_manifest",
-            StrategyQualification: "strategy_qualification"}[type(value)]
+            StrategyQualification: "strategy_qualification", HarborPatchRegistration: "harbor_patch"}[type(value)]
 
 
 def subject_of(value):
@@ -160,6 +185,8 @@ def subject_of(value):
         return value.profile_id
     if isinstance(value, CapabilityManifest):
         return f"{value.adapter_id}.{value.strategy_id}"
+    if isinstance(value, HarborPatchRegistration):
+        return value.subject_id
     return value.record_id
 
 
@@ -171,6 +198,8 @@ def tenant_of(value):
         return value.graph.tenant_id
     if isinstance(value, StrategyQualification):
         return value.tenant_id
+    if isinstance(value, HarborPatchRegistration):
+        return value.sandbox.scope.tenant_id
     return None
 
 

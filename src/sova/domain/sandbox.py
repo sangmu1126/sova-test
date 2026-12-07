@@ -53,10 +53,14 @@ class SandboxRequest:
         object.__setattr__(self, "valid_until", utc(self.valid_until))
 
     @property
-    def fingerprint(self):
+    def document(self):
         document = asdict(self)
         document["valid_until"] = self.valid_until.isoformat()
-        return hashlib.sha256(canonical_json(document).encode()).hexdigest()
+        return document
+
+    @property
+    def fingerprint(self):
+        return hashlib.sha256(canonical_json(self.document).encode()).hexdigest()
 
     def require_current(self, now):
         if utc(now) >= self.valid_until:

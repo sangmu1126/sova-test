@@ -57,6 +57,7 @@ MIGRATIONS = (
     "postgres_workload_telemetry_v1.sql",
     "postgres_workload_telemetry_v2.sql",
     "postgres_program_observation_v1.sql",
+    "postgres_harbor_patch_registration_v1.sql",
 )
 # (table, columns) the runtime role may UPDATE; None means the whole row.
 RUNTIME_UPDATES = (
