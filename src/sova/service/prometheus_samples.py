@@ -5,11 +5,12 @@ from datetime import timedelta
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import ssl
 
-from sova.adapters.kubernetes.https import private_text
+from sova.adapters.kubernetes.https import private_file, private_text
 from sova.adapters.otel_collector import _require_backend
 from sova.domain.contracts import ContractError, digest, utc
 from sova.domain.json_documents import json_document
@@ -40,11 +41,13 @@ def _context(spec):
     ca = private_text(spec["ca_file"])
     if hashlib.sha256(ca.encode()).hexdigest() != spec["ca_sha256"]:
         raise ContractError("Registered metric observer CA differs")
-    for name in ("certificate_file", "key_file"):
-        private_text(spec[name])
     context = ssl.create_default_context(cadata=ca)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.load_cert_chain(spec["certificate_file"], spec["key_file"])
+    with private_file(spec["certificate_file"]) as certificate, private_file(spec["key_file"]) as key:
+        certificate_fd, key_fd = certificate.fileno(), key.fileno()
+        if not all(0 < os.fstat(fd).st_size <= 65536 for fd in (certificate_fd, key_fd)):
+            raise ContractError("Invalid registered metrics client certificate or key length")
+        context.load_cert_chain(f"/dev/fd/{certificate_fd}", f"/dev/fd/{key_fd}", password=lambda: "")
     return context
 
 

@@ -1,15 +1,17 @@
 import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+import hashlib
 import json
 import ssl
 
 import httpx
 import pytest
+from qualification_postgres import certificates
 
 from sova.domain.contracts import ContractError, ResourceScope
 from sova.service.prometheus_samples import (
-    ATTACHMENT_ALERT, ATTACHMENT_ROUTE, _observe, _query, _series, read_prometheus_samples, sampled_health_labels,
+    ATTACHMENT_ALERT, ATTACHMENT_ROUTE, _context, _observe, _query, _series, read_prometheus_samples, sampled_health_labels,
 )
 
 
@@ -86,6 +88,25 @@ def test_expired_placement_is_not_used_when_backend_is_unavailable():
     assert [row["status"] for row in report["workloads"]] == ["unavailable", "expired"]
     assert [row["counts"] for row in report["workloads"]] == [[], []]
     assert report["authorizes_execution"] is False
+
+
+def test_metrics_transport_loads_private_certificate_and_key_from_verified_files(tmp_path):
+    certificates(tmp_path)
+    ca, certificate, key = (tmp_path / name for name in ("ca.pem", "client.pem", "client-key.pem"))
+    for path in (ca, certificate, key):
+        path.chmod(0o600)
+    spec = {"ca_file": str(ca), "ca_sha256": hashlib.sha256(ca.read_bytes()).hexdigest(),
+            "certificate_file": str(certificate), "key_file": str(key)}
+
+    assert _context(spec).verify_mode == ssl.CERT_REQUIRED
+
+    link = tmp_path / "link.pem"
+    link.symlink_to(key)
+    with pytest.raises(ContractError, match="Unreadable private operator file"):
+        _context(spec | {"key_file": str(link)})
+    certificate.chmod(0o644)
+    with pytest.raises(ContractError, match="Private operator file permissions"):
+        _context(spec)
 
 
 def test_both_environments_share_one_query_time_and_a_slow_peer_cannot_hide_the_other(monkeypatch):
