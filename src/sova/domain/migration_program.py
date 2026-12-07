@@ -399,27 +399,55 @@ def six_area_program(source_scope, target_scope, revisions, *, issued_at, valid_
     )
 
 
-def bind_program_observation(program, contract_sha256, obligation_id, observation):
+def check_program_run(run):
+    if type(run) is not dict or set(run) != {"run_id", "cutover_operation_id", "postcheck_operation_id"}:
+        raise ContractError("Exact migration run and phase operations required")
+    checked = {
+        "run_id": identifier(run["run_id"], "run_id", limit=128),
+        "cutover_operation_id": identifier(run["cutover_operation_id"], "cutover operation"),
+        "postcheck_operation_id": identifier(run["postcheck_operation_id"], "postcheck operation"),
+    }
+    if checked["cutover_operation_id"] == checked["postcheck_operation_id"]:
+        raise ContractError("Cutover and postcheck require distinct operations")
+    return checked
+
+
+def bind_program_observation(program, contract_sha256, obligation_id, observation, *, run=None):
     """Build the artifact an independent verifier stores and signs by digest."""
     if not isinstance(program, MigrationProgram) or type(observation) is not dict or not observation:
         raise ContractError("A stored migration program and a measured observation are required")
     if not any(item.obligation.obligation_id == obligation_id for item in program.requirements):
         raise ContractError("Observation does not belong to this migration program")
-    return {
+    document = {
         "artifact_type": "migration_program_observation_v1",
         "program_sha256": program.fingerprint,
         "contract_sha256": digest(contract_sha256),
         "obligation_id": obligation_id,
         "observation": observation,
     }
+    if run is not None:
+        document["artifact_type"] = "migration_program_run_observation_v2"
+        document["run"] = check_program_run(run)
+    return document
 
 
 def matches_program_observation(document, program_sha256, contract_sha256, obligation_id,
-                                *, require_client_receipts=False, availability=None):
+                                *, require_client_receipts=False, availability=None, run=None):
+    if type(document) is not dict:
+        return False
+    fields = {"artifact_type", "program_sha256", "contract_sha256", "obligation_id", "observation"}
+    if document.get("artifact_type") == "migration_program_run_observation_v2":
+        try:
+            observed_run = check_program_run(document.get("run"))
+        except ContractError:
+            return False
+        fields.add("run")
+        if run is not None and observed_run != run:
+            return False
+    elif document.get("artifact_type") != "migration_program_observation_v1" or run is not None:
+        return False
     bound = (
-        type(document) is dict
-        and set(document) == {"artifact_type", "program_sha256", "contract_sha256", "obligation_id", "observation"}
-        and document["artifact_type"] == "migration_program_observation_v1"
+        set(document) == fields
         and document["program_sha256"] == program_sha256
         and document["contract_sha256"] == contract_sha256
         and document["obligation_id"] == obligation_id

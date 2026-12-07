@@ -7,13 +7,17 @@ from psycopg import Error as PostgresError
 from psycopg.types.json import Jsonb
 
 from sova.adapters.ed25519_evidence import Ed25519EvidenceVerifier
+from sova.adapters.postgres_governance import PostgresSecurityHolds
 from sova.adapters.postgres_migration_programs import PostgresMigrationProgramRepository
+from sova.adapters.postgres_operations import PostgresOperationRepository
 from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
 from sova.domain.contracts import ContractError, digest, identifier, utc
 from sova.domain.evidence import Gate, VerificationResult
 from sova.domain.json_documents import json_document
+from sova.domain.migration_phases import MigrationPhase
 from sova.domain.migration_program import (
-    AREA_TITLES, CLIENT_COMPLETION_VERIFIER, MigrationArea, matches_program_observation, six_area_catalog,
+    AREA_TITLES, CLIENT_COMPLETION_VERIFIER, MigrationArea, check_program_run, matches_program_observation,
+    six_area_catalog,
 )
 from sova.ports.plans import RecordNotFound
 from sova_security.adapters.signed_evidence_codec import decode_envelope
@@ -37,10 +41,12 @@ ORDER BY c.id, e.sort_key DESC"""
 
 
 def check_program_observation_registration(spec):
-    if type(spec) is not dict or set(spec) != {"program_sha256", "contract_sha256", "issuers"}:
+    if type(spec) is not dict or set(spec) - {"run"} != {"program_sha256", "contract_sha256", "issuers"}:
         raise ContractError("Exact operator-pinned program observation required")
     digest(spec["program_sha256"])
     digest(spec["contract_sha256"])
+    if "run" in spec:
+        check_program_run(spec["run"])
     issuers = spec["issuers"]
     if type(issuers) is not dict or not 1 <= len(issuers) <= 64:
         raise ContractError("Bounded program verifier channels required")
@@ -76,7 +82,7 @@ def _bound_artifact(record, obligation_id, artifact, spec, availability):
                         and record.result == VerificationResult.PASS)
     if not matches_program_observation(document, spec["program_sha256"], spec["contract_sha256"],
                                        obligation_id, require_client_receipts=require_receipts,
-                                       availability=availability):
+                                       availability=availability, run=spec.get("run")):
         return None
     return document
 
@@ -133,13 +139,50 @@ def _envelopes(lifecycle, application, channels, spec, availability):
     return result, completions
 
 
+def _run_verification(programs, lifecycle, application, program, run, report, observed_at):
+    result = {"run_id": run["run_id"], "status": "incomplete", "reason": "evidence_missing",
+              "phase_receipts": None}
+    if not report["all_areas_verified"]:
+        return result
+    migration = next(area for area in report["areas"] if area["id"] == MigrationArea.MIGRATION)
+    if not any(row["due_gate"] == Gate.POSTFLIGHT and row.get("proof", {}).get("client_completion") is not None
+               for row in migration["requirements"]):
+        return dict(result, reason="client_completion_missing")
+    operations = PostgresOperationRepository(lifecycle)
+    receipts = {}
+    prior = program.issued_at
+    for phase in (MigrationPhase.CUTOVER, MigrationPhase.POSTCHECK):
+        try:
+            operation, completion = programs.get_phase_completion(operations, application, run[f"{phase}_operation_id"])
+            finished = operation.state.updated_at
+            if (completion.phase != phase or completion.program_digest != program.fingerprint
+                    or operation.request.plan_digest != completion.plan_digest
+                    or not prior <= finished <= observed_at
+                    or min(observation.observed_at for observation in completion.observations) < prior):
+                return dict(result, reason=f"{phase}_unverified")
+            if operation.state.security_hold:
+                return dict(result, reason="active_security_hold")
+            receipts[str(phase)] = completion.fingerprint
+            prior = finished
+        except (RecordNotFound, ContractError):
+            return dict(result, reason=f"{phase}_unverified")
+    try:
+        holds = PostgresSecurityHolds(lifecycle.connect, tenant_id=lifecycle.tenant_id)
+        if holds.active_holds(application):
+            return dict(result, reason="active_security_hold")
+    except ContractError:
+        return dict(result, reason="hold_state_unverified")
+    return dict(result, status="verified", reason=None, phase_receipts=receipts)
+
+
 def read_program_observation(lifecycle, registrations, application, spec, *, clock):
     try:
         issuers = check_program_observation_registration(spec)
         before = registrations.current("service_contract", application)
         if before is None or before.digest != spec["contract_sha256"]:
             return unavailable()
-        program = PostgresMigrationProgramRepository(lifecycle).get_program(application, spec["program_sha256"])
+        programs = PostgresMigrationProgramRepository(lifecycle)
+        program = programs.get_program(application, spec["program_sha256"])
         if not program.issued_at <= utc(clock()) < program.valid_until:
             return unavailable()
         availability = before.document["spec"]["availability"]
@@ -190,7 +233,11 @@ def read_program_observation(lifecycle, registrations, application, spec, *, clo
         expiry = min(program.valid_until, now + timedelta(seconds=10),
                      *proof_expirations,
                      *(change.trust.valid_until for change in trusts.values() if finish < change.trust.valid_until))
-        if finish >= expiry:
+        if "run" in spec:
+            report["run_verification"] = _run_verification(
+                programs, lifecycle, application, program, spec["run"], report, finish,
+            )
+        if not finish <= utc(clock()) < expiry:
             return unavailable()
         catalog = [{
             "id": str(area), "title": AREA_TITLES[area], "requirements": [

@@ -17,17 +17,24 @@ from test_service_control_plane import service as service
 
 from sova.adapters.ed25519_evidence import Ed25519EvidenceSigner
 from sova.adapters.postgres_evidence_observations import PostgresEvidenceObservations
+from sova.adapters.postgres_execution import PostgresExecutionOwnership
+from sova.adapters.postgres_governance import PostgresSecurityHolds
 from sova.adapters.postgres_migration_programs import PostgresMigrationProgramRepository
+from sova.adapters.postgres_operations import PostgresOperationRepository
 from sova.adapters.postgres_plans import PostgresLifecycleRepository
 from sova.adapters.postgres_signed_evidence import PostgresSignedEvidence
 from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
 from sova.adapters.registration import registry_codec
+from sova.application.migration_phases import MigrationPhase, PhaseAction, compile_migration_phase
 from sova.domain.contracts import ResourceScope
 from sova.domain.evidence import EvidenceRecord, Gate, RevisionSet, VerificationObligation, VerificationResult
+from sova.domain.governance import SecurityHold
 from sova.domain.migration_program import (
     CLIENT_COMPLETION_VERIFIER, MigrationArea, ProgramRequirement, bind_program_observation, six_area_program,
 )
 from sova.domain.signed_evidence import VerifierTrust
+from sova.domain.operations import OperationRequest
+from sova.domain.plans import PlanApproval, PlanStep
 from sova.domain.verifier_registry import VerifierTrustChange
 from sova.service.api import create_app
 from sova.service.auth import BearerAuthenticator
@@ -237,8 +244,6 @@ def test_native_readiness_checks_client_receipts_against_the_registered_budget(s
                 assert "proof" not in row
 
     # The same signed summary shape is required independently by phase storage.
-    from sova.application.migration_phases import MigrationPhase, PhaseAction, compile_migration_phase
-    from sova.domain.plans import PlanStep
     from sova.domain.contracts import ContractError
 
     step = PlanStep("readback", target, "client-check", "observe", "{}", "registered")
@@ -250,3 +255,115 @@ def test_native_readiness_checks_client_receipts_against_the_registered_budget(s
     valid_artifact = observations.record(app, item.obligation_id,
         bind_program_observation(program, saved.digest, item.obligation_id, projection))
     pg_programs.require_evidence(phase, (replace(evidence, artifact_digest=valid_artifact),))
+
+
+def test_native_readiness_verifies_one_run_and_its_completed_phases(service, now, adapter):
+    from test_migration_phase_runner import runner
+
+    plane, tenant, app = (service[key] for key in ("plane", "tenant", "app"))
+    contract = service["world"]["contract"]
+    registered = plane.register(service["people"][Role.REGISTRAR], registry_codec.kind_of(contract),
+                                registry_codec.subject_of(contract), registry_codec.encode(contract), expected_revision=0)
+    source = ResourceScope(tenant, app, "cloud-a", "orders")
+    target = replace(source, environment_id="onprem")
+    revisions = RevisionSet(*("b" * 64,) * 4)
+    expiry = now + timedelta(minutes=3)
+    base = six_area_program(source, target, revisions, issued_at=now - timedelta(seconds=1), valid_until=expiry)
+    client_obligation = VerificationObligation(
+        "migration:client-receipts", target, Gate.POSTFLIGHT, CLIENT_COMPLETION_VERIFIER,
+    )
+    program = replace(base, requirements=base.requirements + (
+        ProgramRequirement(MigrationArea.MIGRATION, client_obligation, "Independent client completion"),
+    ))
+    run = {"run_id": "trial-one", "cutover_operation_id": "cutover-one", "postcheck_operation_id": "postcheck-one"}
+    signer = Ed25519EvidenceSigner(Ed25519PrivateKey.generate(), issuer_id="run-verifier", key_id="test-key")
+    obligations = tuple(req.obligation for req in program.requirements)
+    verifiers = tuple(o.verifier_version for o in obligations)
+    trust = VerifierTrust(signer.issuer_id, signer.key_id, signer.public_key_hex, (target,), verifiers,
+                         now - timedelta(seconds=3), expiry)
+    PostgresVerifierRegistry(service["connect"], tenant_id=tenant, application_id=app).publish(
+        VerifierTrustChange(tenant, app, 1, trust, "requester", "approver", "one run attestor", now, expiry),
+    )
+    lifecycle = PostgresLifecycleRepository(service["connect"], tenant_id=tenant)
+    programs = PostgresMigrationProgramRepository(lifecycle)
+    operations = PostgresOperationRepository(lifecycle)
+    programs.save_program(program, actor_id="program-publisher")
+    phases = {}
+    for phase in (MigrationPhase.CUTOVER, MigrationPhase.POSTCHECK):
+        step = PlanStep(str(phase), target, "test-ingress", "set_ingress", '{"blocked":true}', "readback")
+        actions = (PhaseAction(step.adapter_id, step.action, phase),)
+        binding = compile_migration_phase(program, phase, created_by="planner", plan_id=f"plan-{phase}",
+                                          steps=(step,), action_registry=actions, valid_until=expiry)
+        lifecycle.save_plan(binding.plan)
+        programs.save_binding(binding, action_registry=actions, actor_id="program-publisher")
+        approval_id = f"human-approval-{phase}"
+        lifecycle.save_approval(app, binding.plan.plan_id, approval_id,
+                                PlanApproval(binding.plan.fingerprint, "approver", binding.plan.purpose, expiry))
+        operations.submit(OperationRequest(tenant, app, run[f"{phase}_operation_id"], binding.plan.plan_id,
+                          binding.plan.fingerprint, approval_id, 1, "operator", f"once-{phase}"))
+        phases[phase] = binding, actions
+    observations = PostgresEvidenceObservations(service["connect"], tenant_id=tenant)
+    signed = PostgresSignedEvidence(service["connect"], tenant_id=tenant)
+    availability = contract.document["spec"]["availability"]
+    summary = {
+        "method": "reconciled_client_receipts_v1", "latency_budget_ref": availability["latency_budget_ref"],
+        "report_sha256": "e" * 64, "scheduled": 120, "first_attempt_accepted": 120, "client_confirmed": 120,
+        "database_reconciled": 120, "maximum_completion_ms": 100, "write_admission_pause_ms": 20,
+    }
+
+    def publish(item, offset, reference):
+        stamp = now - timedelta(microseconds=10 - offset)
+        details = summary if item == client_obligation else {"fixture_observation": item.obligation_id}
+        artifact = bind_program_observation(program, registered.digest, item.obligation_id, details, run=reference)
+        fingerprint = observations.record(app, item.obligation_id, artifact)
+        proof = EvidenceRecord(f"{item.obligation_id}-{offset}", item.obligation_id, target, revisions,
+                               item.verifier_version, stamp, expiry, VerificationResult.PASS, "controlled-test", fingerprint)
+        signed.save_envelope(signer.sign(proof, issued_at=stamp))
+        return proof
+
+    spec = {"program_sha256": program.fingerprint, "contract_sha256": registered.digest,
+            "issuers": dict.fromkeys(verifiers, signer.issuer_id), "run": run}
+    reader = OperationalReadModels([{"tenant_id": tenant, "application_id": app, "health": None,
+                                    "cost": None, "migration_program": spec}])
+    issuer = Issuer()
+    auth = BearerAuthenticator(issuer=ISSUER, audience=AUDIENCE, fetch_jwks=issuer.jwks)
+    url = f"/v1/tenants/{tenant}/applications/{app}/migration-readiness"
+    headers = issuer.token(tenant, "auditor")
+    with TestClient(create_app(plane, auth, operational_reads=reader)) as client:
+        def read():
+            response = client.get(url, headers=headers)
+            assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+            report = response.json()["report"]
+            assert not report["execution_authorized"]
+            return report["run_verification"]
+
+        evidence = tuple(publish(it, 1, run) for it in obligations)
+        assert read()["reason"] == "cutover_unverified"
+        publish(obligations[0], 2, run | {"run_id": "foreign-run"})
+        assert read()["reason"] == "evidence_missing"
+        publish(obligations[0], 3, run | {"postcheck_operation_id": "other-operation"})
+        assert read()["reason"] == "evidence_missing"
+        publish(obligations[0], 4, None)
+        assert read()["reason"] == "evidence_missing"
+        latest = publish(obligations[0], 5, run)
+        current = (latest, *evidence[1:])
+        receipts = {}
+        for phase in (MigrationPhase.CUTOVER, MigrationPhase.POSTCHECK):
+            services = programs, operations, PostgresExecutionOwnership(lifecycle)
+            binding, actions = phases[phase]
+            with lifecycle.transaction() as conn:
+                database_now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+            engine = runner((programs, binding, actions, current), services, database_now)
+            ended = engine.run(app, run[f"{phase}_operation_id"], owner_id="worker", evidence=current,
+                               adapter_factory=lambda *_: type(adapter)())
+            receipts[str(phase)] = ended["completion_digest"]
+            if phase == MigrationPhase.CUTOVER:
+                assert read()["reason"] == "postcheck_unverified"
+        assert read() == {
+            "run_id": "trial-one", "reason": None, "status": "verified",
+            "phase_receipts": receipts,
+        }
+        PostgresSecurityHolds(service["connect"], tenant_id=tenant).open_hold(
+            SecurityHold("held", target, "security", "Controlled hold after postcheck", now),
+        )
+        assert read()["reason"] == "active_security_hold"
