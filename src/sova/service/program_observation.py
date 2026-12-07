@@ -68,19 +68,33 @@ def _channel_ref(obligation_id, scope, issuer):
 
 def _bound_artifact(record, obligation_id, artifact, spec, availability):
     if obligation_id != record.obligation_id or type(artifact) is not str:
-        return False
+        return None
     if sha256(artifact.encode()).hexdigest() != record.artifact_digest:
-        return False
+        return None
+    document = json_document(artifact, 65536)
     require_receipts = (record.verifier_version == CLIENT_COMPLETION_VERIFIER
                         and record.result == VerificationResult.PASS)
-    return matches_program_observation(json_document(artifact, 65536), spec["program_sha256"],
-                                       spec["contract_sha256"], obligation_id,
-                                       require_client_receipts=require_receipts, availability=availability)
+    if not matches_program_observation(document, spec["program_sha256"], spec["contract_sha256"],
+                                       obligation_id, require_client_receipts=require_receipts,
+                                       availability=availability):
+        return None
+    return document
+
+
+def _public_client_completion(artifact, availability):
+    observed = artifact["observation"]
+    return {
+        "requests": observed["client_confirmed"],
+        "maximum_completion_ms": observed["maximum_completion_ms"],
+        "completion_budget_ms": availability["max_client_completion_wait_ms"],
+        "write_admission_pause_ms": observed["write_admission_pause_ms"],
+        "write_pause_budget_ms": availability["max_write_admission_pause_ms"],
+    }
 
 
 def _envelopes(lifecycle, application, channels, spec, availability):
     if not channels:
-        return ()
+        return (), {}
     refs = [_channel_ref(key, scope, issuer) for key, (scope, issuer) in channels.items()]
     with lifecycle.transaction() as conn:
         conn.execute("SET LOCAL statement_timeout='2500ms'")
@@ -96,7 +110,7 @@ def _envelopes(lifecycle, application, channels, spec, availability):
             latest[obligation_id] = (sort_key, observed_at, evidence_id, key_id, fingerprint, document, artifact_for, artifact)
         elif sort_key == latest[obligation_id][0]:
             ambiguous.add(obligation_id)
-    result = []
+    result, completions = [], {}
     for obligation_id, row in latest.items():
         if obligation_id in ambiguous:
             continue
@@ -104,15 +118,19 @@ def _envelopes(lifecycle, application, channels, spec, availability):
         try:
             envelope = decode_envelope(document)
             record = envelope.evidence
-            if ((record.scope, envelope.issuer_id) == channels[obligation_id]
-                    and (record.obligation_id, record.evidence_id, envelope.key_id, envelope.fingerprint,
-                         record.observed_at.isoformat())
-                    == (obligation_id, evidence_id, key_id, fingerprint, at)
-                    and _bound_artifact(record, artifact_for, artifact, spec, availability)):
-                result.append(envelope)
+            if ((record.scope, envelope.issuer_id) != channels[obligation_id]
+                    or (record.obligation_id, record.evidence_id, envelope.key_id, envelope.fingerprint,
+                        record.observed_at.isoformat()) != (obligation_id, evidence_id, key_id, fingerprint, at)):
+                continue
+            document = _bound_artifact(record, artifact_for, artifact, spec, availability)
+            if document is None:
+                continue
+            result.append(envelope)
+            if record.verifier_version == CLIENT_COMPLETION_VERIFIER and record.result == VerificationResult.PASS:
+                completions[record.evidence_id] = _public_client_completion(document, availability)
         except (ContractError, KeyError, TypeError, ValueError):
             continue
-    return result
+    return result, completions
 
 
 def read_program_observation(lifecycle, registrations, application, spec, *, clock):
@@ -125,9 +143,8 @@ def read_program_observation(lifecycle, registrations, application, spec, *, clo
         if not program.issued_at <= utc(clock()) < program.valid_until:
             return unavailable()
         availability = before.document["spec"]["availability"]
-        candidates = tuple(envelope for envelope in _envelopes(
-            lifecycle, application, _channels(program, issuers), spec, availability
-        ) if envelope.evidence.observed_at >= program.issued_at)
+        envelopes, completions = _envelopes(lifecycle, application, _channels(program, issuers), spec, availability)
+        candidates = tuple(envelope for envelope in envelopes if envelope.evidence.observed_at >= program.issued_at)
         registry = PostgresVerifierRegistry(lifecycle.connect, tenant_id=lifecycle.tenant_id, application_id=application)
         # One read per key per snapshot. Verify each signed result with the
         # scope and method restrictions in that most recent trust revision.
@@ -167,6 +184,8 @@ def read_program_observation(lifecycle, registrations, application, spec, *, clo
                         "observed_at": record.observed_at.isoformat(),
                         "valid_until": record.valid_until.isoformat(),
                     }
+                    if (completion := completions.get(record.evidence_id)) is not None:
+                        row["proof"]["client_completion"] = completion
                     proof_expirations.append(record.valid_until)
         expiry = min(program.valid_until, now + timedelta(seconds=10),
                      *proof_expirations,

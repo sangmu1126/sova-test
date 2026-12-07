@@ -139,6 +139,16 @@ export function ProgramReadiness({
                             <code>{req.proof.artifact_digest}</code>
                           </small>
                         )}
+                        {current && req.proof?.client_completion && (
+                          <small>
+                            요청 {req.proof.client_completion.requests}건 완료 · 최대 완료{" "}
+                            {req.proof.client_completion.maximum_completion_ms} /
+                            {" "}{req.proof.client_completion.completion_budget_ms}ms
+                            <br />
+                            쓰기 정지 {req.proof.client_completion.write_admission_pause_ms} /
+                            {" "}{req.proof.client_completion.write_pause_budget_ms}ms
+                          </small>
+                        )}
                       </span>
                     </li>
                   ))}

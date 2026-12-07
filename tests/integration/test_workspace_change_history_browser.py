@@ -7,6 +7,7 @@ pytestmark = pytest.mark.postgres
 
 
 def test_real_pkce_browser_reads_native_history(postgres_database, http_business, tmp_path):
+    from dataclasses import replace
     import hashlib
     import json
     import os
@@ -27,8 +28,10 @@ def test_real_pkce_browser_reads_native_history(postgres_database, http_business
     from sova.adapters.registration import registry_codec as codecs
     from sova.domain.change_impact import ChangeEvent, ChangeKind
     from sova.domain.contracts import ResourceScope
-    from sova.domain.evidence import EvidenceRecord, RevisionSet, VerificationResult
-    from sova.domain.migration_program import bind_program_observation, six_area_program
+    from sova.domain.evidence import EvidenceRecord, Gate, RevisionSet, VerificationObligation, VerificationResult
+    from sova.domain.migration_program import (
+        CLIENT_COMPLETION_VERIFIER, MigrationArea, ProgramRequirement, bind_program_observation, six_area_program,
+    )
     from sova.domain.signed_evidence import VerifierTrust
     from sova.domain.verifier_registry import VerifierTrustChange
     from sova.service.control_plane import Principal, Role
@@ -46,25 +49,44 @@ def test_real_pkce_browser_reads_native_history(postgres_database, http_business
     program = six_area_program(ResourceScope(h.tenant, h.app, "aws", "browser-orders"),
         ResourceScope(h.tenant, h.app, "onprem", "browser-orders"), RevisionSet("a" * 64, "b" * 64, "c" * 64, "d" * 64),
         issued_at=at, valid_until=until)
+    receipt_check = VerificationObligation("migration:client-receipts", program.target_scope,
+                                           Gate.POSTFLIGHT, CLIENT_COMPLETION_VERIFIER)
+    program = replace(program, requirements=program.requirements + (
+        ProgramRequirement(MigrationArea.MIGRATION, receipt_check, "클라이언트 업무 완료 시간"),
+    ))
     lifecycle = PostgresLifecycleRepository(h.connect, tenant_id=h.tenant)
     PostgresMigrationProgramRepository(lifecycle).save_program(program, actor_id="browser-program-publisher")
     signer = Ed25519EvidenceSigner(Ed25519PrivateKey.generate(), issuer_id="browser-verifier", key_id="browser-test-key")
     obligation = program.requirements[0].obligation
     trust = VerifierTrust(signer.issuer_id, signer.key_id, signer.public_key_hex, (obligation.scope,),
-                         (obligation.verifier_version,), at, until)
+                         (obligation.verifier_version, receipt_check.verifier_version), at, until)
     registry = PostgresVerifierRegistry(h.connect, tenant_id=h.tenant, application_id=h.app)
     registry.publish(VerifierTrustChange(h.tenant, h.app, 1, trust, "test-requester", "test-approver",
                                         "Browser assurance observation", at, at + timedelta(minutes=1)))
     artifact = bind_program_observation(program, contract.digest, obligation.obligation_id, {"fixture_status": 200})
-    artifact_digest = PostgresEvidenceObservations(h.connect, tenant_id=h.tenant).record(h.app, obligation.obligation_id, artifact)
+    observations = PostgresEvidenceObservations(h.connect, tenant_id=h.tenant)
+    artifact_digest = observations.record(h.app, obligation.obligation_id, artifact)
     evidence = EvidenceRecord("browser-target-http-proof", obligation.obligation_id, obligation.scope,
         program.revisions, obligation.verifier_version, at, until, VerificationResult.PASS,
         "synthetic-signed-readback", artifact_digest)
-    PostgresSignedEvidence(h.connect, tenant_id=h.tenant).save_envelope(signer.sign(evidence, issued_at=at))
+    evidence_store = PostgresSignedEvidence(h.connect, tenant_id=h.tenant)
+    evidence_store.save_envelope(signer.sign(evidence, issued_at=at))
+    budgets = record.document["spec"]["availability"]
+    complete = bind_program_observation(program, contract.digest, receipt_check.obligation_id, {
+        "method": "reconciled_client_receipts_v1", "latency_budget_ref": budgets["latency_budget_ref"],
+        "report_sha256": hashlib.sha256(b"synthetic browser target readback").hexdigest(),
+        "scheduled": 120, "first_attempt_accepted": 120, "client_confirmed": 120, "database_reconciled": 120,
+        "maximum_completion_ms": 1250, "write_admission_pause_ms": 250,
+    })
+    completion_digest = observations.record(h.app, receipt_check.obligation_id, complete)
+    measurement = replace(evidence, evidence_id="browser-client-completion",
+                          obligation_id=receipt_check.obligation_id, verifier_version=receipt_check.verifier_version,
+                          artifact_digest=completion_digest)
+    evidence_store.save_envelope(signer.sign(measurement, issued_at=at))
     registration = private_file(tmp_path / "observations.json", json.dumps({"version": 1, "applications": [{
         "tenant_id": h.tenant, "application_id": h.app, "health": None, "cost": None,
         "migration_program": {"program_sha256": program.fingerprint, "contract_sha256": contract.digest,
-                              "issuers": {obligation.verifier_version: signer.issuer_id}},
+                              "issuers": {method: signer.issuer_id for method in trust.allowed_verifiers}},
     }]}))
     h.environment["SOVA_OPERATIONAL_READ_MODELS_FILE"] = str(registration)
     event_id = "synthetic-browser-schema-change"
@@ -97,6 +119,7 @@ def test_real_pkce_browser_reads_native_history(postgres_database, http_business
             assert report["history_http_status"] == 200 and report["private_app_absent"]
             assert report["readiness_http_status"] == 200 and report["signed_readiness_visible"]
             assert report["artifact_digest_visible"]
+            assert report["bounded_client_completion_visible"]
             assert report["logout_cleared"] and report["persistent_tokens_absent"]
             report.update(aws_vm_migration=False, operational_qualification=False,
                           fixture_events=True, fixture_inventory=True,

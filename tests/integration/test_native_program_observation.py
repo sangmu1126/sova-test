@@ -226,6 +226,15 @@ def test_native_readiness_checks_client_receipts_against_the_registered_budget(s
             row = next(row for group in report["areas"] for row in group["requirements"] if row["id"] == item.obligation_id)
             assert response.status_code == 200 and row["result"] == expected
             assert not report["execution_authorized"]
+            if expected == "pass":
+                assert row["proof"]["client_completion"] == {
+                    "requests": 120, "maximum_completion_ms": bounds["max_client_completion_wait_ms"],
+                    "completion_budget_ms": bounds["max_client_completion_wait_ms"],
+                    "write_admission_pause_ms": bounds["max_write_admission_pause_ms"],
+                    "write_pause_budget_ms": bounds["max_write_admission_pause_ms"],
+                }
+            else:
+                assert "proof" not in row
 
     # The same signed summary shape is required independently by phase storage.
     from sova.application.migration_phases import MigrationPhase, PhaseAction, compile_migration_phase

@@ -13,6 +13,13 @@ export interface ReadinessRequirement {
     verifier: string;
     observed_at: string;
     valid_until: string;
+    client_completion?: {
+      requests: number;
+      maximum_completion_ms: number;
+      completion_budget_ms: number;
+      write_admission_pause_ms: number;
+      write_pause_budget_ms: number;
+    };
   };
 }
 export interface ReadinessArea {
@@ -52,6 +59,7 @@ const object = (v: unknown): v is Record<string, unknown> =>
 function areas(value: unknown): value is ReadinessArea[] {
   if (!Array.isArray(value) || value.length !== 6) return false;
   const ids = new Set<string>();
+  let obligationCount = 0;
   for (const area of value) {
     if (
       !object(area) ||
@@ -61,10 +69,11 @@ function areas(value: unknown): value is ReadinessArea[] {
       typeof area.title !== "string" ||
       !Array.isArray(area.requirements) ||
       !area.requirements.length ||
-      area.requirements.length > 64
+      obligationCount + area.requirements.length > 256
     )
       return false;
     ids.add(area.id);
+    obligationCount += area.requirements.length;
     const obligations = new Set<string>();
     for (const req of area.requirements) {
       if (
@@ -88,6 +97,20 @@ function areas(value: unknown): value is ReadinessArea[] {
   return true;
 }
 
+const clientCompletionVerifier = "resource-client-completion-budget-v1";
+
+function clientCompletion(proof: unknown) {
+  if (!object(proof) || Object.keys(proof).length !== 5) return false;
+  const { requests, maximum_completion_ms, completion_budget_ms,
+    write_admission_pause_ms, write_pause_budget_ms } = proof;
+  return [requests, maximum_completion_ms, completion_budget_ms,
+    write_admission_pause_ms, write_pause_budget_ms].every(
+    (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0,
+  ) && Number(requests) >= 1 && Number(requests) <= 1_000_000 &&
+    Number(maximum_completion_ms) <= Number(completion_budget_ms) &&
+    Number(write_admission_pause_ms) <= Number(write_pause_budget_ms);
+}
+
 function currentProof(
   req: ReadinessRequirement,
   catalog: ReadinessRequirement | undefined,
@@ -108,7 +131,10 @@ function currentProof(
     Date.parse(p.observed_at) <= observed &&
     typeof p.valid_until === "string" &&
     Date.parse(p.valid_until) >= expires &&
-    Date.parse(p.valid_until) > observed
+    Date.parse(p.valid_until) > observed &&
+    (p.verifier === clientCompletionVerifier && req.result === "pass"
+      ? clientCompletion(p.client_completion)
+      : p.client_completion === undefined)
   );
 }
 
@@ -155,12 +181,19 @@ export function readiness(value: unknown, now = Date.now()): Readiness {
   const expires = Date.parse(value.expires_at);
   const native =
     value.evidence_boundary === "registered_program_signed_observations";
+  const gate = r.gate;
+  const future = new Set(actual.filter((req) => req.due_gate > gate).map((req) => req.id));
+  const duePassed = actual.every(
+    (req) => req.due_gate > gate || req.result === "pass" ||
+      (!native && req.result === "not_applicable"),
+  );
   if (
     actual.length !== expected.size ||
     actual.some(
       (req) =>
         expected.get(req.id)?.due_gate !== req.due_gate ||
         expected.get(req.id)?.objective !== req.objective ||
+        (native && req.result === "not_applicable") ||
         !["pass", "fail", "unknown", "not_applicable"].includes(
           String(req.result),
         ) ||
@@ -170,7 +203,9 @@ export function readiness(value: unknown, now = Date.now()): Readiness {
           (native && (req.result === "pass" || req.result === "fail"))) &&
           !currentProof(req, expected.get(req.id), observed, expires)),
     ) ||
-    r.carry_forward.some((id) => typeof id !== "string" || !expected.has(id)) ||
+    r.gate_accepted !== duePassed ||
+    r.carry_forward.length !== future.size ||
+    r.carry_forward.some((id) => typeof id !== "string" || !future.has(id)) ||
     r.areas.some(
       (area) =>
         area.fully_verified !==
