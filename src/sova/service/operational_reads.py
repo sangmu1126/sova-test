@@ -182,6 +182,10 @@ class OperationalReadModels:
     def program_registration(self, tenant, application):
         return self.entries.get((identifier(tenant), identifier(application)), {}).get("migration_program")
 
+    def cost_placement_registration(self, tenant, application):
+        estimate = self.entries.get((tenant, application), {}).get("cost_comparison")
+        return estimate if estimate is not None and "qualification" in estimate else None
+
     def read(self, tenant, application):
         key = (identifier(tenant), identifier(application))
         now = utc(self.clock())

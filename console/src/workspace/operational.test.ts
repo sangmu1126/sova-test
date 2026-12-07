@@ -58,7 +58,12 @@ it("projects registered Prometheus counters and hides them after expiry", () => 
   expect(() =>
     checkPrometheusSamples({
       ...valid,
-      workloads: [{ ...valid.workloads[0], alerts: { ...valid.workloads[0].alerts, evaluation: "unverified" } }],
+      workloads: [
+        {
+          ...valid.workloads[0],
+          alerts: { ...valid.workloads[0].alerts, evaluation: "unverified" },
+        },
+      ],
     }),
   ).toThrow();
 });
@@ -151,6 +156,37 @@ it("keeps estimates out of the cost comparison after expiry", () => {
   expect(fresh).toContain("18.0");
   expect(stale).toContain("유효기간이 지났습니다.");
   expect(stale).not.toContain("18.0");
+  const candidate = {
+    ...data,
+    placement_review: {
+      status: "candidate",
+      reason: null,
+      valid_until: new Date(expires - 1000).toISOString(),
+      target_environment_id: "vm",
+      run_id: "verified-run",
+      authorizes_execution: false,
+    },
+  } as const;
+  expect(() => checkCostComparison(candidate)).not.toThrow();
+  expect(() =>
+    checkCostComparison({
+      ...candidate,
+      placement_review: {
+        ...candidate.placement_review,
+        target_environment_id: "other-vm",
+      },
+    }),
+  ).toThrow();
+  expect(
+    renderToStaticMarkup(
+      createElement(CostComparison, { data: candidate, tick: expires - 2000 }),
+    ),
+  ).toContain("배치를 검토할 수 있습니다.");
+  expect(
+    renderToStaticMarkup(
+      createElement(CostComparison, { data: candidate, tick: expires - 500 }),
+    ),
+  ).toContain("검토 후보의 근거가 만료됐습니다.");
 });
 const make = () => ({
   version: 1,
@@ -276,7 +312,10 @@ it("shows only current scoped cloud bill amounts and keeps provider currencies s
         file_sha256: "d".repeat(64),
         period_start: "2026-11-01",
         period_end_exclusive: "2026-12-01",
-        charge_window: { start: "2026-11-19T13:00:00+00:00", end: "2026-11-19T14:00:00+00:00" },
+        charge_window: {
+          start: "2026-11-19T13:00:00+00:00",
+          end: "2026-11-19T14:00:00+00:00",
+        },
         valid_until: until,
       },
       {
@@ -316,12 +355,19 @@ it("shows only current scoped cloud bill amounts and keeps provider currencies s
   ).toThrow();
   const invalidWindow = {
     ...billing,
-    sources: [{ ...billing.sources[0], charge_window: {
-      start: "2026-11-19T13:00:00+00:00", end: "2026-12-02T00:00:00+00:00",
-    } }],
+    sources: [
+      {
+        ...billing.sources[0],
+        charge_window: {
+          start: "2026-11-19T13:00:00+00:00",
+          end: "2026-12-02T00:00:00+00:00",
+        },
+      },
+    ],
   };
-  expect(() => checkedObservations({ ...make(), focus_billing: invalidWindow }, "t", "a"))
-    .toThrow("실제 과금 기간");
+  expect(() =>
+    checkedObservations({ ...make(), focus_billing: invalidWindow }, "t", "a"),
+  ).toThrow("실제 과금 기간");
 });
 
 describe("direct cloud observations", () => {

@@ -5,6 +5,8 @@ from decimal import Decimal, DecimalException
 from pathlib import Path
 import re
 
+from sova_security.adapters.documents import document_hash
+
 from sova.domain.contracts import ContractError, ResourceScope, digest, identifier, utc
 from sova.domain.costs import CostEstimate, CostItem, TransitionEstimate, compare_estimates
 
@@ -24,7 +26,10 @@ def _decimal(value):
 
 
 def check_cost_comparison_registration(spec):
-    _require_fields(spec, "file record_sha256 source_environment_id target_environment_id workload_sha256 slo_sha256 horizon_hours")
+    if type(spec) is not dict:
+        raise ContractError("Expected a cost comparison registration")
+    _require_fields({k: v for k, v in spec.items() if k != "qualification"},
+                    "file record_sha256 source_environment_id target_environment_id workload_sha256 slo_sha256 horizon_hours")
     if type(spec["file"]) is not str or not Path(spec["file"]).is_absolute():
         raise ContractError("Operator-selected cost comparison file required")
     source = identifier(spec["source_environment_id"])
@@ -33,6 +38,42 @@ def check_cost_comparison_registration(spec):
         raise ContractError("Distinct environments and a bounded comparison horizon required")
     for key in ("record_sha256", "workload_sha256", "slo_sha256"):
         digest(spec[key])
+    if "qualification" in spec:
+        proof = spec["qualification"]
+        _require_fields(proof, "program_sha256 run_id")
+        digest(proof["program_sha256"])
+        identifier(proof["run_id"], "placement run", limit=128)
+
+
+def placement_review(estimates, spec, contract, readiness_for, *, clock):
+    """An economic alternative becomes a review candidate only for a verified handoff."""
+    blocked = {"status": "held", "authorizes_execution": False}
+    if estimates["state"] != "fresh":
+        return blocked | {"reason": "current_estimates_required"}
+    if not estimates["economically_beneficial"]:
+        return blocked | {"reason": "no_net_saving"}
+    if spec["slo_sha256"] != document_hash(contract.document["spec"]["availability"]):
+        return blocked | {"reason": "service_objectives_changed"}
+    readiness = readiness_for()
+    report, subject = readiness.get("report"), readiness.get("handoff_subject")
+    if readiness["status"] != "connected" or report is None or subject is None:
+        return blocked | {"reason": "qualified_handoff_required"}
+    run = report.get("run_verification", {})
+    if (run.get("status") != "verified" or run.get("run_id") != spec["qualification"]["run_id"]
+            or report["program_digest"] != spec["qualification"]["program_sha256"]):
+        return blocked | {"reason": "qualified_handoff_required"}
+    if subject != {"workload_sha256": spec["workload_sha256"], "contract_sha256": contract.digest,
+                   "source_environment_id": estimates["source_environment_id"],
+                   "target_environment_id": estimates["target_environment_id"]}:
+        return blocked | {"reason": "workload_or_direction_changed"}
+    expires = min(utc(datetime.fromisoformat(value)) for value in (
+        estimates["valid_until"], readiness["expires_at"],
+    ))
+    if not utc(clock()) < expires:
+        return blocked | {"reason": "qualified_handoff_required"}
+    return {"status": "candidate", "reason": None, "valid_until": expires.isoformat(),
+            "target_environment_id": estimates["target_environment_id"], "run_id": run["run_id"],
+            "authorizes_execution": False}
 
 
 def _items(raw, currency):

@@ -147,10 +147,12 @@ export function OperationalPanel({
   }, []);
   useEffect(() => {
     let active = true;
+    let timer: number | undefined;
     setValue(null);
     setError("");
     if (!application || !identity.roles.includes("auditor")) return;
     async function load() {
+      let delay = 15000;
       try {
         const result = checkedObservations(
           await api(
@@ -162,19 +164,22 @@ export function OperationalPanel({
         if (active) {
           setValue(result);
           setError("");
+          if (result.cost_comparison?.placement_review?.status === "candidate")
+            delay = 7000;
         }
       } catch {
         if (active) {
           setValue(null);
           setError("관측을 조회하지 못했습니다. 현재 상태는 미확인입니다.");
         }
+      } finally {
+        if (active) timer = window.setTimeout(() => void load(), delay);
       }
     }
     void load();
-    const timer = window.setInterval(() => void load(), 15000);
     return () => {
       active = false;
-      clearInterval(timer);
+      window.clearTimeout(timer);
     };
   }, [application, identity, refresh]);
   const label = (frame: Frame) =>

@@ -279,11 +279,51 @@ def test_opted_in_worker_requires_current_and_causal_program_evidence(postgres_d
     verified = report()
     assert verified["status"] == "verified" and all(len(value) == 64 for value in verified["phase_receipts"].values())
     assert len(set(verified["phase_receipts"].values())) == 2
+    from sova.domain.costs import COST_CATEGORIES, TRANSITION_CATEGORIES
+    from sova_security.adapters.documents import document_hash
+
+    source, target = (h["world"][side].profile_id for side in ("source", "target"))
+    program, _, reference = h["program_gate"]
+    quote_file = tmp_path / "paired-cost-estimates.json"
+    quote_date = datetime.now(UTC)
+    quote_dates = {"observed_at": quote_date.isoformat(),
+                   "valid_until": (quote_date + timedelta(hours=1)).isoformat()}
+    objectives = document_hash(h["world"]["contract"].document["spec"]["availability"])
+
+    def items(categories, price):
+        return [{"category": category, "amount": price, "source_ref": "controlled-estimate",
+                 "source_sha256": "e" * 64} for category in categories]
+
+    def quote(environment, price):
+        return quote_dates | {"environment_id": environment, "resource_id": "orders",
+                              "allocation_ref": "controlled-quote", "items": items(COST_CATEGORIES, price)}
+
+    def cost_review(workload):
+        raw = {"version": 1, "tenant_id": h["tenant"], "application_id": h["app"], "currency": "USD",
+               "period_hours": "1", "workload_sha256": workload, "slo_sha256": objectives,
+               "source": quote(source, "5"), "target": quote(target, "3"),
+               "transition": quote_dates | {"source_environment_id": source, "target_environment_id": target,
+                                           "items": items(TRANSITION_CATEGORIES, "2")}}
+        raw_bytes = json.dumps(raw).encode()
+        quote_file.write_bytes(raw_bytes)
+        quote_file.chmod(0o600)
+        registration = {"file": str(quote_file), "record_sha256": sha256(raw_bytes).hexdigest(),
+                        "source_environment_id": source, "target_environment_id": target,
+                        "workload_sha256": workload, "slo_sha256": objectives, "horizon_hours": "2",
+                        "qualification": {"program_sha256": program.fingerprint, "run_id": reference.run_id}}
+        reader = OperationalReadModels([profile.entries[h["tenant"], h["app"]] | {"cost_comparison": registration}])
+        amount = h["plane"].operational_observations(auditor, h["app"], reader)["cost_comparison"]
+        assert amount["economically_beneficial"] and amount["authorizes_execution"] is False
+        return amount["placement_review"]
+
+    assert cost_review(h["unit"])["status"] == "candidate"
+    assert cost_review("a" * 64)["reason"] == "workload_or_direction_changed"
     PostgresSecurityHolds(h["connect"], tenant_id=h["tenant"]).open_hold(
         SecurityHold("program-review", h["program_gate"][0].target_scope, "security", "Controlled postcheck hold",
                      datetime.now(UTC) - timedelta(seconds=1)),
     )
     assert report()["reason"] == "active_security_hold"
+    assert cost_review(h["unit"])["reason"] == "qualified_handoff_required"
 
 
 def test_worker_holds_before_target_activation_when_pause_budget_is_exhausted(

@@ -282,7 +282,7 @@ def _handoff_run_receipts(lifecycle, authority_for, application, program, run, o
         if binding is None:
             return None
         if authority_for is None:
-            return "postcheck_unverified", None
+            return "postcheck_unverified", None, None
         authority = authority_for()
         plan_id, plan_digest, compiled_digest = binding
         revision = PostgresCompiledPlans(lifecycle.connect, tenant_id=tenant)._load(conn, compiled_digest)
@@ -292,22 +292,22 @@ def _handoff_run_receipts(lifecycle, authority_for, application, program, run, o
                 or document["inputs"]["program_gate"]["run"] != run
                 or (operations["commit_route"]["operation_id"], operations["stabilize"]["operation_id"])
                     != (run["cutover_operation_id"], run["postcheck_operation_id"])):
-            return "cutover_unverified", None
+            return "cutover_unverified", None, None
         unit = document["unit"]["unit_digest"]
         current = authority._current(conn, application, unit, lock=False)
         if current is None or (current.plan_digest, current.compiled_digest) != (plan_digest, compiled_digest):
-            return "cutover_unverified", None
+            return "cutover_unverified", None, None
         operation = PostgresOperationRepository(lifecycle)._get(conn, application, plan_id)
         if operation.request.plan_digest != plan_digest or operation.request.plan_id != plan_id:
-            return "cutover_unverified", None
+            return "cutover_unverified", None, None
         if operation.state.security_hold or PostgresSecurityHolds(lifecycle.connect, tenant_id=tenant)._active(conn, application):
-            return "active_security_hold", None
+            return "active_security_hold", None, None
         effects = conn.execute("""SELECT fingerprint, command_document, observation_document
                   FROM sova_control.effects WHERE tenant_id=%s AND application_id=%s AND operation_id=%s
                     AND status='confirmed_applied' AND command_document->>'step_id'=%s LIMIT 2""",
                                (tenant, application, plan_id, run["cutover_operation_id"])).fetchall()
         if len(effects) != 1:
-            return "cutover_unverified", None
+            return "cutover_unverified", None, None
         fingerprint, command_doc, observation = effects[0]
         command = EffectCommand.from_document(command_doc)
         if ((command.operation_id, command.plan_digest, command.fingerprint, command.action,
@@ -315,25 +315,30 @@ def _handoff_run_receipts(lifecycle, authority_for, application, program, run, o
                 != (plan_id, plan_digest, fingerprint, "commit_route", tenant, application)
                 or observation["status"] != "confirmed_applied"
                 or observation["command_digest"] != fingerprint or observation["scope"] != command_doc["scope"]):
-            return "cutover_unverified", None
+            return "cutover_unverified", None, None
         cutover_at = utc(datetime.fromisoformat(observation["observed_at"]))
         if not program.issued_at <= cutover_at <= observed_at:
-            return "cutover_unverified", None
+            return "cutover_unverified", None, None
         if (current.state != HandoffState.HANDOFF_COMPLETE or current.owner_environment != current.target_environment
                 or current.next_operation != len(document["operations"])):
-            return "postcheck_unverified", None
+            return "postcheck_unverified", None, None
         finished = conn.execute("""SELECT recorded_at, document FROM sova_control.handoff_authority_events
             WHERE tenant_id=%s AND application_id=%s AND unit_digest=%s AND plan_digest=%s AND revision=%s
               AND action='effect.effect_confirmed'""", (tenant, application, unit, plan_digest, current.revision)).fetchone()
         if (finished is None or record_from_document(finished[1]) != current
                 or not cutover_at <= finished[0] <= observed_at):
-            return "postcheck_unverified", None
+            return "postcheck_unverified", None, None
         if any(utc(datetime.fromisoformat(row["proof"]["observed_at"])) < cutover_at
                for area in report["areas"] for row in area["requirements"] if row["due_gate"] == Gate.POSTFLIGHT):
-            return "postcheck_unverified", None
+            return "postcheck_unverified", None, None
         return None, {
             "cutover": sha256(canonical_json({"command_sha256": fingerprint, "observation": observation}, limit=131072).encode()).hexdigest(),
             "postcheck": sha256(canonical_json({"recorded_at": finished[0].isoformat(), "authority": current.document}).encode()).hexdigest(),
+        }, {
+            "workload_sha256": current.unit_digest,
+            "source_environment_id": current.source_environment,
+            "target_environment_id": current.target_environment,
+            "contract_sha256": program.service_contract_digest,
         }
 
 
@@ -341,18 +346,20 @@ def _run_verification(programs, lifecycle, application, program, run, report, ob
     result = {"run_id": run["run_id"], "status": "incomplete", "reason": "evidence_missing",
               "phase_receipts": None}
     if not report["all_areas_verified"]:
-        return result
+        return result, None
     migration = next(area for area in report["areas"] if area["id"] == MigrationArea.MIGRATION)
     if not any(row["due_gate"] == Gate.POSTFLIGHT and row.get("proof", {}).get("client_completion") is not None
                for row in migration["requirements"]):
-        return dict(result, reason="client_completion_missing")
+        return dict(result, reason="client_completion_missing"), None
     try:
         handoff = _handoff_run_receipts(lifecycle, authority_for, application, program, run, observed_at, report)
     except (ContractError, RecordNotFound, PostgresError, KeyError, TypeError, ValueError):
-        return dict(result, reason="postcheck_unverified")
+        return dict(result, reason="postcheck_unverified"), None
     if handoff is not None:
-        reason, receipts = handoff
-        return dict(result, reason=reason) if reason else dict(result, status="verified", reason=None, phase_receipts=receipts)
+        reason, receipts, subject = handoff
+        if reason:
+            return dict(result, reason=reason), None
+        return dict(result, status="verified", reason=None, phase_receipts=receipts), subject
     operations = PostgresOperationRepository(lifecycle)
     receipts = {}
     expected_run = program_run_digest(run)
@@ -365,20 +372,20 @@ def _run_verification(programs, lifecycle, application, program, run, report, ob
                     or completion.run_digest != expected_run
                     or not prior <= finished <= observed_at
                     or min(observation.observed_at for observation in completion.observations) < prior):
-                return dict(result, reason=f"{phase}_unverified")
+                return dict(result, reason=f"{phase}_unverified"), None
             if operation.state.security_hold:
-                return dict(result, reason="active_security_hold")
+                return dict(result, reason="active_security_hold"), None
             receipts[str(phase)] = completion.fingerprint
             prior = finished
         except (RecordNotFound, ContractError):
-            return dict(result, reason=f"{phase}_unverified")
+            return dict(result, reason=f"{phase}_unverified"), None
     try:
         holds = PostgresSecurityHolds(lifecycle.connect, tenant_id=lifecycle.tenant_id)
         if holds.active_holds(application):
-            return dict(result, reason="active_security_hold")
+            return dict(result, reason="active_security_hold"), None
     except ContractError:
-        return dict(result, reason="hold_state_unverified")
-    return dict(result, status="verified", reason=None, phase_receipts=receipts)
+        return dict(result, reason="hold_state_unverified"), None
+    return dict(result, status="verified", reason=None, phase_receipts=receipts), None
 
 
 def _registered_program_matches(program, spec):
@@ -446,8 +453,9 @@ def read_program_observation(lifecycle, registrations, application, spec, *, clo
         expiry = min(program.valid_until, now + timedelta(seconds=10),
                      *proof_expirations,
                      *(change.trust.valid_until for change in trusts.values() if finish < change.trust.valid_until))
+        subject = None
         if "run" in spec:
-            report["run_verification"] = _run_verification(
+            report["run_verification"], subject = _run_verification(
                 programs, lifecycle, application, program, spec["run"], report, finish, authority_for=authority_for,
             )
         if not finish <= utc(clock()) < expiry:
@@ -460,6 +468,7 @@ def read_program_observation(lifecycle, registrations, application, spec, *, clo
             ],
         } for area in MigrationArea]
         return {"status": "connected", "catalog": catalog, "report": report, "observed_at": finish.isoformat(),
-                "expires_at": expiry.isoformat(), "evidence_boundary": "registered_program_signed_observations"}
+                "expires_at": expiry.isoformat(), "evidence_boundary": "registered_program_signed_observations",
+                **({"handoff_subject": subject} if subject is not None else {})}
     except (ContractError, RecordNotFound, PostgresError):
         return unavailable()

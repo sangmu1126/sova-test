@@ -249,13 +249,24 @@ class ControlPlane:
     def operational_observations(self, principal, application_id, reader):
         tenant = self._require(principal, Role.AUDITOR)
         identifier(application_id, "application_id")
-        if self._registrations(tenant).current("service_contract", application_id) is None:
+        contract = self._registrations(tenant).current("service_contract", application_id)
+        if contract is None:
             raise NotFound("Register this application's contract before reading observations")
         if reader is None:
             from sova.service.operational_reads import OperationalReadModels
             reader = OperationalReadModels([{"tenant_id": tenant,
                 "application_id": application_id, "health": None, "cost": None}], clock=self.clock)
-        return reader.read(tenant, application_id)
+        details = reader.read(tenant, application_id)
+        registered_placement = getattr(reader, "cost_placement_registration", None)
+        placement = registered_placement(tenant, application_id) if registered_placement is not None else None
+        if placement is not None:
+            from sova.service.cost_comparison import placement_review
+
+            details["cost_comparison"]["placement_review"] = placement_review(
+                details["cost_comparison"], placement, contract,
+                lambda: self.migration_readiness(principal, application_id, reader), clock=self.clock,
+            )
+        return details
 
     def migration_readiness(self, principal, application_id, reader):
         from sova.service.program_observation import read_program_observation, unavailable
