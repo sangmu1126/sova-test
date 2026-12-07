@@ -6,6 +6,41 @@ import { checkedObservations } from "./OperationalPanel";
 import { OnPremCost } from "./OnPremCost";
 import { CostComparison, checkCostComparison } from "./CostComparison";
 import { checkWorkloadHealth, WorkloadHealth } from "./WorkloadHealth";
+import { checkPrometheusSamples, PrometheusSamples } from "./PrometheusSamples";
+
+it("projects registered Prometheus counters and hides them after expiry", () => {
+  const at = Date.parse("2026-12-07T00:00:00Z");
+  const valid = {
+    source: "prometheus_sampled_http",
+    authorizes_execution: false,
+    observed_at: new Date(at).toISOString(),
+    valid_until: new Date(at + 20000).toISOString(),
+    workloads: [
+      {
+        environment_id: "aws",
+        resource_id: "gateway",
+        deployment_digest: "a".repeat(64),
+        status: "observed",
+        counts: [{ http_status: 200, sampled_count: 1 }],
+      },
+    ],
+  };
+  const data = checkPrometheusSamples(valid);
+  expect(
+    renderToStaticMarkup(createElement(PrometheusSamples, { data, tick: at })),
+  ).toContain("200 · 1건");
+  const afterExpiry = renderToStaticMarkup(
+    createElement(PrometheusSamples, { data, tick: at + 20000 }),
+  );
+  expect(afterExpiry).toContain("유효 기간 만료");
+  expect(afterExpiry).not.toContain("200 · 1건");
+  expect(() =>
+    checkPrometheusSamples({
+      ...valid,
+      workloads: [...valid.workloads, ...valid.workloads],
+    }),
+  ).toThrow();
+});
 
 it("distinguishes observed workload events from unavailable HTTP traces and expired bindings", () => {
   const observedAt = Date.parse("2026-12-07T00:00:00Z");

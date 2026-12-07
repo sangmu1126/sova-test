@@ -1,6 +1,7 @@
 """Disposable, private Prometheus OTLP backend for the Collector qualification."""
 
 from contextlib import contextmanager
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -80,13 +81,20 @@ def prometheus_runtime(docker, session, tmp_path, image):
             session.close()
             ready()
 
+        def observer_registration():
+            ca, cert, key = (tls / filename for filename in ("ca.pem", "observer.pem", "observer.key"))
+            for path in (ca, cert, key):
+                path.chmod(0o600)
+            return {"origin": base, "ca_file": str(ca), "ca_sha256": hashlib.sha256(ca.read_bytes()).hexdigest(),
+                    "certificate_file": str(cert), "key_file": str(key)}
+
         ready()
         with requests.Session() as refused:
             refused.trust_env = False
             for cert in (None, (str(tls / "producer.pem"), str(tls / "producer.key"))):
                 with pytest.raises(requests.ConnectionError):
                     refused.get(base + "/-/ready", **(options | {"cert": cert}))
-        yield f"https://host.docker.internal:{port}/api/v1/otlp", query, restart
+        yield f"https://host.docker.internal:{port}/api/v1/otlp", query, restart, observer_registration
     finally:
         docker("rm", "-f", run_id, check=False)
         docker("volume", "rm", volume, check=False)

@@ -14,6 +14,8 @@ import { checkCostComparison, CostComparison } from "./CostComparison";
 import type { CostComparisonFrame } from "./CostComparison";
 import { checkWorkloadHealth, WorkloadHealth } from "./WorkloadHealth";
 import type { WorkloadHealthFrame } from "./WorkloadHealth";
+import { checkPrometheusSamples, PrometheusSamples } from "./PrometheusSamples";
+import type { PrometheusSamplesFrame } from "./PrometheusSamples";
 import { ProgramReadiness } from "../components/ProgramReadiness";
 
 type Frame = {
@@ -45,6 +47,7 @@ type Observations = {
   onprem_tco?: OnPremCostFrame;
   cost_comparison?: CostComparisonFrame;
   workload_health?: WorkloadHealthFrame;
+  prometheus_samples?: PrometheusSamplesFrame;
 };
 export function checkedObservations(
   raw: unknown,
@@ -108,6 +111,8 @@ export function checkedObservations(
     checkCostComparison(value.cost_comparison);
   if (value.workload_health !== undefined)
     checkWorkloadHealth(value.workload_health);
+  if (value.prometheus_samples !== undefined)
+    checkPrometheusSamples(value.prometheus_samples);
   return value;
 }
 
@@ -223,6 +228,9 @@ export function OperationalPanel({
           )}
           {value.workload_health && (
             <WorkloadHealth data={value.workload_health} tick={tick} />
+          )}
+          {value.prometheus_samples && (
+            <PrometheusSamples data={value.prometheus_samples} tick={tick} />
           )}
           {(!value.cross_cloud || value.health.state !== "unavailable") && (
             <>

@@ -1,0 +1,130 @@
+"""Read bounded, currently registered sampled metrics over dedicated mTLS."""
+
+import asyncio
+from datetime import timedelta
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+import ssl
+
+from sova.adapters.kubernetes.https import private_text
+from sova.adapters.otel_collector import _require_backend
+from sova.domain.contracts import ContractError, digest, utc
+from sova.domain.json_documents import json_document
+
+
+_LABELS = ("sova_tenant_id", "sova_application_id", "sova_environment_id", "sova_resource_id", "sova_deployment_digest")
+_METRIC = "sova_sampled_http_calls_total"
+_WINDOW_SECONDS = 45
+_LIMIT = 32768
+
+
+def check_metrics_backend(spec):
+    paths = ("ca_file", "certificate_file", "key_file")
+    if type(spec) is not dict or set(spec) != {"origin", "ca_sha256", *paths}:
+        raise ContractError("Exact operator-registered metrics backend required")
+    origin = _require_backend(spec["origin"])
+    if origin.path != "" or any(type(spec[name]) is not str or not Path(spec[name]).is_absolute() for name in paths):
+        raise ContractError("Registered HTTPS origin and private credential paths required")
+    digest(spec["ca_sha256"])
+
+
+def _context(spec):
+    ca = private_text(spec["ca_file"])
+    if hashlib.sha256(ca.encode()).hexdigest() != spec["ca_sha256"]:
+        raise ContractError("Registered metric observer CA differs")
+    for name in ("certificate_file", "key_file"):
+        private_text(spec[name])
+    context = ssl.create_default_context(cadata=ca)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(spec["certificate_file"], spec["key_file"])
+    return context
+
+
+def _labels(scope, revision):
+    return dict(zip(_LABELS, (scope.tenant_id, scope.application_id, scope.environment_id, scope.resource_id, revision),
+                    strict=True)) | {"http_route": "/health"}
+
+
+def _query(labels):
+    selected = _METRIC + "{" + ",".join(key + "=" + json.dumps(value, ensure_ascii=False)
+                                      for key, value in labels.items()) + "}"
+    return f"{selected} and (time() - timestamp({selected}) <= {_WINDOW_SECONDS})"
+
+
+async def _read(spec, context, query, timestamp, transport):
+    import httpx
+
+    async with asyncio.timeout(4):
+        async with httpx.AsyncClient(verify=context, transport=transport, trust_env=False, follow_redirects=False) as client:
+            async with client.stream("GET", spec["origin"] + "/api/v1/query",
+                                     params={"query": query, "time": str(timestamp)},
+                                     headers={"accept": "application/json", "accept-encoding": "identity"}) as response:
+                if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
+                    raise ContractError("Metrics response unavailable")
+                body = bytearray()
+                async for chunk in response.aiter_raw(chunk_size=4096):
+                    body.extend(chunk)
+                    if len(body) > _LIMIT:
+                        raise ContractError("Metrics response exceeds its bound")
+    return json_document(body.decode(), _LIMIT)
+
+
+def _series(document, labels, requested_at):
+    data = document.get("data") if type(document) is dict and document.get("status") == "success" else None
+    if type(data) is not dict or data.get("resultType") != "vector":
+        raise ContractError("Expected a bounded metrics vector")
+    series = data.get("result")
+    if type(series) is not list or len(series) > 16:
+        raise ContractError("Metrics vector exceeds per-workload limit")
+    statuses = {}
+    for row in series:
+        if type(row) is not dict or type(row.get("metric")) is not dict:
+            raise ContractError("Invalid sampled metric row")
+        metric, value = row["metric"], row.get("value")
+        if metric.get("__name__") != _METRIC or any(metric.get(key) != expected for key, expected in labels.items()):
+            raise ContractError("Metric scope or deployment differs")
+        status = metric.get("http_response_status_code")
+        if (type(value) is not list or len(value) != 2 or type(value[0]) not in (int, float)
+                or not math.isfinite(value[0]) or abs(value[0] - requested_at) > 0.01
+                or type(value[1]) is not str or not re.fullmatch(r"[0-9]{1,12}", value[1])
+                or type(status) is not str or not re.fullmatch(r"[1-5][0-9]{2}", status) or status in statuses):
+            raise ContractError("Ambiguous or invalid sampled counter")
+        statuses[status] = int(value[1])
+    return [{"http_status": int(key), "sampled_count": count} for key, count in sorted(statuses.items())]
+
+
+def read_prometheus_samples(spec, bindings, *, clock, transport=None):
+    import httpx
+
+    started = utc(clock())
+    resources = []
+    expires = started + timedelta(seconds=20)
+    try:
+        check_metrics_backend(spec)
+        context = _context(spec)
+    except (ContractError, ValueError, OSError):
+        context = None
+    for scope, (revision, deadline) in bindings.items():
+        row = {"environment_id": scope.environment_id, "resource_id": scope.resource_id,
+               "deployment_digest": revision, "status": "unavailable", "counts": []}
+        now = utc(clock())
+        if now >= deadline:
+            row["status"] = "expired"
+        elif context is not None and started <= now < started + timedelta(seconds=8):
+            try:
+                labels = _labels(scope, revision)
+                raw = asyncio.run(_read(spec, context, _query(labels), now.timestamp(), transport))
+                rows = _series(raw, labels, now.timestamp())
+                finish = utc(clock())
+                if now <= finish < min(deadline, started + timedelta(seconds=8)):
+                    row.update(status="observed" if rows else "empty", counts=rows)
+                    expires = min(expires, deadline)
+            except (ContractError, httpx.HTTPError, ValueError, OSError):
+                pass
+        resources.append(row)
+    return {"source": "prometheus_sampled_http", "authorizes_execution": False,
+            "observed_at": started.isoformat(), "valid_until": expires.isoformat(),
+            "workloads": resources}

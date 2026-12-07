@@ -98,3 +98,10 @@ AWS는 [Price List](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2
 2026년 12월 7일 Microsoft 공개 Retail Prices API에서 Korea Central의 `Standard_D2as_v5` 항목을 조회했다. Linux 계열 기본 시간제 미터를 상품·리전·미터 ID로 고정해, 같은 목록의 Windows·Spot·Low Priority 항목을 사용하지 않는다. 기본 컴퓨팅은 시간당 0.106 USD이며, 730시간 가정은 77.38 USD다. 공개 단가는 견적 입력으로 보존한다. 청구 귀속·데이터 전송·저장·약정·운영 비용은 별도 항목이다. [Azure Retail Prices API](https://learn.microsoft.com/en-us/rest/api/cost-management/retail-prices/azure-retail-prices)
 
 기존 `direct_cloud_pricing.py --azure <수집한 응답>`으로 가격과 응답 파일 지문을 생성한다. 미터가 없거나 응답 일부만 확보한 경우 해당 단가는 미확인으로 남긴다. 콘솔은 이 단가를 기존 공개 컴퓨팅 표에 표시한다. AWS·GCP 운영 HTTP 횡단 관측이나 Azure 실제 청구 범위는 이 등록으로 바뀌지 않는다. 수집 원문과 정규화 결과는 `local-dev-records/sova-azure-retail-{sample,report}-20261207.json`에 있다.
+### 등록된 워크로드 지표 조회
+
+콘솔의 운영자 읽기 모델에서 `workload_health`와 `prometheus_backend`를 함께 등록한다. `prometheus_backend`에는 승인된 HTTPS `origin`, CA 파일 및 SHA-256, 조회용 클라이언트 인증서·키의 비공개 경로를 둔다. 감사자 API는 고정 Prometheus 조회 경로에서 등록 앱·환경·리소스·배포 지문으로 결속된 `/health` 표본만 읽는다. 현재 응답에서 같은 상태 코드에 여러 시계열이 들어오거나 다른 자원 표지가 섞이면 해당 자원은 조회 미확인으로 둔다.
+
+최근 45초 이내의 샘플에서 상태 코드별 누적 표본을 집계한다. 화면은 수집 성공, 표본 없음, 유효 기간 만료, 조회 미확인을 표시한다. 집계 대상은 등록된 상태 확인 경로이며, 사용자 전체 트래픽 지표와 운영 마이그레이션 자격은 별도 근거를 사용한다.
+
+2026년 12월 7일 격리 TLS PostgreSQL과 실제 Collector·Prometheus 사이에서 29개 시험이 통과했다. 감사자 API는 두 환경의 등록 지표를 읽었고, 다른 범위의 표본은 화면에 포함되지 않았다. 재시작 후에도 같은 시점의 표본을 읽었다. 콘솔 시험 103개와 운영 빌드가 통과했다. 원문은 `local-dev-records/sova-otel-storage-20261207-console`에 있다.

@@ -336,12 +336,12 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
     session.trust_env = False
     owned_processes = ExitStack()
     try:
-        metrics_query = restart_metrics = None
+        metrics_query = restart_metrics = metrics_registration = None
         metrics_image = os.environ.get("SOVA_TEST_PROMETHEUS_IMAGE")
         if operational_signals and metrics_image:
             from otel_metrics_backend import prometheus_runtime
 
-            metric_endpoint, metrics_query, restart_metrics = owned_processes.enter_context(
+            metric_endpoint, metrics_query, restart_metrics, metrics_registration = owned_processes.enter_context(
                 prometheus_runtime(docker, session, tmp_path, metrics_image))
             for dest, source_file in (("metrics-ca.pem", "ca.pem"), ("metrics-client.pem", "metrics-collector.pem"),
                                       ("metrics-client.key", "metrics-collector.key")):
@@ -531,6 +531,21 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
                 assert environments == {"source", "target"}, rows
                 at = time.time()
                 baseline = metrics_query(at=at)
+                from sova.service.operational_reads import OperationalReadModels
+
+                scopes = (source, target)
+                read_models = OperationalReadModels([{
+                    "tenant_id": source.scope.tenant_id, "application_id": source.scope.application_id,
+                    "health": None, "cost": None, "prometheus_backend": metrics_registration(),
+                    "workload_health": [{"environment_id": p.scope.environment_id, "resource_id": p.scope.resource_id,
+                                         "deployment_digest": p.deployment_digest, "valid_until": p.valid_until.isoformat()}
+                                        for p in scopes],
+                }])
+                rendered = read_models.read(source.scope.tenant_id, source.scope.application_id)["prometheus_samples"]
+                assert rendered["authorizes_execution"] is False
+                assert all(item["status"] == "observed" and item["counts"] == [{"http_status": 200, "sampled_count": 1}]
+                           for item in rendered["workloads"])
+                assert "prometheus_samples" not in read_models.read("other-tenant", source.scope.application_id)
                 restart_metrics()
                 restored = metrics_query(at=at)
                 assert sorted(restored, key=lambda item: json.dumps(item["metric"], sort_keys=True)) == sorted(
@@ -538,7 +553,8 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
                 if directory := os.environ.get("SOVA_TEST_QUALIFICATION_ARTIFACTS"):
                     receipt = Path(directory) / "sampled-metric-restart.json"
                     receipt.write_text(json.dumps({"image": metrics_image, "query_timestamp": at,
-                                                   "before_restart": baseline, "after_restart": restored}, indent=2))
+                                                   "before_restart": baseline, "after_restart": restored,
+                                                   "scoped_dashboard_samples": rendered}, indent=2))
         # The actual reference workload SDK exports through the same mTLS path.
         from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
             OTLPSpanExporter,

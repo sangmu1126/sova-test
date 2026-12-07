@@ -267,7 +267,8 @@ def main():
         measured_sources.extend([*(root / test for test in tests), root / "src/sova/adapters/ai_text_routes.py",
                                  root / "src/sova/adapters/postgres_ai_dispatch.py", root / "src/sova/service/ai_text.py"])
     if args.suite == "telemetry":
-        tests = ["tests/unit/test_otel_collector.py", "tests/integration/test_otel_collector_runtime.py",
+        tests = ["tests/unit/test_otel_collector.py", "tests/unit/test_prometheus_samples.py",
+                 "tests/integration/test_otel_collector_runtime.py",
                  "tests/integration/test_workload_telemetry_postgres.py"]
         measured_sources.extend([*(root / test for test in tests), root / "tests/postgres_fixtures.py",
                                  root / "src/sova/adapters/otlp_projection.py",
@@ -275,6 +276,7 @@ def main():
                                  root / "src/sova/adapters/otel_collector.py",
                                  root / "src/sova/service/telemetry_ingress.py",
                                  root / "src/sova/service/operational_reads.py",
+                                 root / "src/sova/service/prometheus_samples.py",
                                  root / "tests/integration/otel_metrics_backend.py",
                                  root / "deploy/observability/metrics/prometheus.yml",
                                  root / "deploy/observability/metrics/web.yml",
