@@ -2,11 +2,12 @@
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import json
 import os
 from pathlib import Path
 import ssl
+import subprocess
 from threading import Event
 import time
 from uuid import UUID, uuid4
@@ -17,7 +18,9 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 import pytest
 
-from postgres_business import Route
+from handoff_drive import local_budgets
+from handoff_support import admitted_handoff
+from postgres_business import Route, prepare as prepare_business
 from qualification_orders import application, serve
 from qualification_postgres import certificates
 from test_order_http_handoff import http_business as http_business, migrate, prepare
@@ -319,3 +322,147 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
             json.dump(summary, file, indent=2)
     assert summary["accepted"] == summary["confirmed"] == count, summary
     assert settled == rows and summary["both_sides"] == ["source", "target"]
+
+
+def independent_business(control_dsn):
+    databases = {side: os.environ.get(f"SOVA_TEST_ORDER_INDEPENDENT_{side.upper()}_DSN")
+                 for side in ("source", "target")}
+    if not all(databases.values()):
+        pytest.skip("Explicit run-owned independent business servers required")
+    identities = []
+    for side, dsn in (("control", control_dsn), *databases.items()):
+        deadline = time.monotonic() + 45
+        while True:
+            try:
+                with psycopg.connect(dsn) as conn:
+                    identity, tls = conn.execute("SELECT system_identifier::text,(SELECT ssl FROM pg_stat_ssl "
+                                                 "WHERE pid=pg_backend_pid()) FROM pg_control_system()").fetchone()
+                    assert tls, side
+                    identities.append(identity)
+                    break
+            except psycopg.OperationalError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.2)
+    assert len(set(identities)) == 3
+    names = {"src": "source_orders", "tgt": "target_orders", "scratch": "restore_orders", "other": "unrelated_orders"}
+    hosts = {names["src"]: databases["source"]} | {name: databases["target"] for key, name in names.items() if key != "src"}
+    app, batch, reader = "intake_test_app", "intake_test_batch", "intake_test_replication"
+    for dsn in databases.values():
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("CREATE ROLE intake_test_app LOGIN")
+            conn.execute("CREATE ROLE intake_test_batch LOGIN")
+    for name, dsn in hosts.items():
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+            if name == names["other"]:
+                conn.execute(sql.SQL("REVOKE CONNECT ON DATABASE {} FROM PUBLIC").format(sql.Identifier(name)))
+            else:
+                conn.execute(sql.SQL("COMMENT ON DATABASE {} IS 'approved-zone-a'").format(sql.Identifier(name)))
+
+    def connect(database):
+        return psycopg.connect(hosts[database], dbname=database)
+
+    def connect_as(database, role):
+        return psycopg.connect(hosts[database], dbname=database, user=role)
+
+    prepare_business(names, app, batch, connect, connect_as, schema_on=(names["src"], names["tgt"], names["scratch"]))
+    with connect(names["src"]) as conn:
+        conn.execute("SELECT setval('public.order_number_seq',(SELECT max(id)+1 FROM orders),false)")
+        conn.execute("CREATE ROLE intake_test_replication LOGIN REPLICATION")
+        conn.execute("GRANT USAGE ON SCHEMA public TO intake_test_replication")
+        conn.execute("GRANT SELECT ON ALL TABLES IN SCHEMA public TO intake_test_replication")
+        conn.execute("ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO intake_test_replication")
+
+    def replication(database):
+        assert database == names["src"]
+        return make_conninfo(os.environ["SOVA_TEST_POSTGRES_REPLICATION_CONNINFO"], dbname=database, user=reader)
+
+    return {"names": names, "app": app, "batch": batch, "connect": connect, "connect_as": connect_as,
+            "replication_conninfo": replication}
+
+
+def test_independent_intake_survives_a_tls_logical_handoff_and_source_shutdown(
+        postgres_database, intake_roles, tmp_path):
+    b = independent_business(postgres_database[0])
+    handoff = admitted_handoff(postgres_database, datetime.now(UTC) - timedelta(seconds=1),
+                               adjust=local_budgets, strategy="snapshot-cdc")
+    tenant, run = handoff["tenant"], uuid4().hex
+    intake, _ = intake_roles(tenant, run)
+    dispatch, _ = intake_roles(tenant, run, dispatch=True)
+    ca, cert, key = tls_material(tmp_path)
+    tls = ssl.create_default_context(cafile=ca)
+    scope = {"tenant_id": tenant, "run_id": run}
+    state = {b["names"]["src"]: "source", b["names"]["tgt"]: "target"}
+    route = Route(b["names"]["src"])
+    token, visit = uuid4().hex, uuid4().hex
+    headers = {"authorization": "Bearer " + visit, "x-qualification-tenant": tenant,
+               "x-qualification-run": run, "x-order-customer": "relocation"}
+    endpoints, planned, logical_tls = {}, {}, []
+
+    async def drain(origin, stage, expected):
+        async with httpx.AsyncClient(verify=tls, trust_env=False, timeout=3) as client:
+            worker = OrderIntakeDispatcher(dispatch, origin, bearer_token=token, client=client)
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                await worker.tick()
+                withhold = []
+                for order in stage:
+                    response = await client.get(endpoints["gateway"] + planned[order], headers=headers)
+                    status = response.json()
+                    if status["state"] != "confirmed":
+                        assert status["state"] == "accepted", status["state"]
+                        withhold.append(order)
+                    else:
+                        assert status["served_by"] == expected
+                stage = tuple(withhold)
+                if not stage:
+                    return
+                await asyncio.sleep(.25)
+            pytest.fail("Accepted order did not get a business receipt within the test deadline")
+
+    def accept(key):
+        with httpx.Client(verify=tls, trust_env=False, timeout=4) as client:
+            response = client.post(endpoints["gateway"] + "/order-intake", headers=headers | {"idempotency-key": key},
+                                   json={"customer": "relocation", "amount": "12.50"})
+        assert response.status_code == 202
+        planned[key] = response.headers["location"]
+
+    def while_fenced(step):
+        if step == "pause_admission":
+            with b["connect"](b["names"]["src"]) as conn:
+                logical_tls.extend(row[0] for row in conn.execute(
+                    "SELECT tls.ssl FROM pg_stat_replication r JOIN pg_stat_ssl tls USING(pid) "
+                    "WHERE r.usename='intake_test_replication'"))
+        if step == "apply_final_changes":
+            for key in ("queued-one", "queued-two", "queued-three"):
+                accept(key)
+
+    application_server = application(b, route, scope, token, database_sides=state)
+    with serve(application_server, certificate=cert, key=key) as origin:
+        gateway = order_gateway(origin, ca_file=ca, bearer_token=token, tenant=tenant, run=run, client_token=visit, intake=intake)
+        with serve(gateway, certificate=cert, key=key, lifespan=True) as endpoint:
+            endpoints["gateway"] = endpoint
+            accept("before")
+            asyncio.run(drain(origin, ("before",), "source"))
+            cutover, _ = migrate(postgres_database, handoff, b, route, before=while_fenced, cdc=True)
+            asyncio.run(drain(origin, ("queued-one", "queued-two", "queued-three"), "target"))
+            owned = os.environ["SOVA_TEST_ORDER_INDEPENDENT_SOURCE_CONTAINER"]
+            owner = os.environ["SOVA_TEST_ORDER_INDEPENDENT_RUN"]
+            label = subprocess.check_output(["docker", "inspect", "--format", '{{index .Config.Labels "sova.qualification"}}',
+                                             owned], text=True, timeout=15).strip()
+            assert owned == "sova-" + owner + "-business-source" and owner.startswith("order-intake-") and label == owner
+            subprocess.run(["docker", "stop", "--time", "8", owned], capture_output=True, check=True, timeout=20)
+            with pytest.raises(psycopg.OperationalError):
+                b["connect"](b["names"]["src"])
+            accept("without-source")
+            asyncio.run(drain(origin, ("without-source",), "target"))
+    with b["connect"](b["names"]["tgt"]) as conn:
+        written = {row[0] for row in conn.execute("SELECT idempotency_key FROM orders WHERE customer='relocation'")}
+    result = {"three_distinct_servers": True, "logical_replication_tls": bool(logical_tls) and all(logical_tls),
+              "source_unavailable": True, "post_source_stop_confirmed": True,
+              "independent_order_readback": written == set(planned), "business_orders_observed": len(written),
+              "cutover_state": str(cutover.state), "qualification_issued": False}
+    (Path(os.environ["SOVA_TEST_QUALIFICATION_ARTIFACTS"]) / "durable-order-independent.json").write_text(
+        json.dumps(result, indent=2) + "\n")
+    assert result["logical_replication_tls"] and result["independent_order_readback"]
