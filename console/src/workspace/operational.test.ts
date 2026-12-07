@@ -3,6 +3,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { DestinationCapabilities } from "./DestinationCapabilities";
 import { checkedObservations } from "./OperationalPanel";
+import { FocusBilling, type FocusBillingFrame } from "./FocusBilling";
 import { OnPremCost } from "./OnPremCost";
 import { CostComparison, checkCostComparison } from "./CostComparison";
 import { checkWorkloadHealth, WorkloadHealth } from "./WorkloadHealth";
@@ -234,6 +235,62 @@ describe("operational measurements never authorize execution", () => {
     entry.onprem_tco.items[0].category = "storage";
     expect(() => checkedObservations(entry, "t", "a")).toThrow();
   });
+});
+
+it("shows only current scoped cloud bill amounts and keeps provider currencies separate", () => {
+  const until = "2026-12-07T02:00:00Z";
+  const billing: FocusBillingFrame = {
+    source: "operator_pinned_focus_export",
+    complete_invoice: false,
+    comparison_authorized: false,
+    authorizes_execution: false,
+    sources: [
+      {
+        provider: "azure",
+        environment_id: "azure-east",
+        state: "observed",
+        currency: "JPY",
+        matched_rows: 2,
+        billed_cost: "12.3456",
+        effective_cost: "-2.00",
+        file_sha256: "d".repeat(64),
+        period_start: "2026-11-01",
+        period_end_exclusive: "2026-12-01",
+        valid_until: until,
+      },
+      {
+        provider: "gcp",
+        environment_id: "gcp-asia",
+        state: "unavailable",
+        period_start: "2026-11-01",
+        period_end_exclusive: "2026-12-01",
+        valid_until: until,
+      },
+    ],
+  };
+  const data = checkedObservations(
+    { ...make(), focus_billing: billing },
+    "t",
+    "a",
+  ).focus_billing!;
+  const current = renderToStaticMarkup(
+    createElement(FocusBilling, { data, tick: Date.parse(until) - 1 }),
+  );
+  expect(current).toContain("JPY 12.3456");
+  expect(current).toContain("JPY -2.00");
+  expect(current).toContain("미확인");
+  const expired = renderToStaticMarkup(
+    createElement(FocusBilling, { data, tick: Date.parse(until) }),
+  );
+  expect(expired).not.toContain("12.3456");
+  expect(expired).toContain("유효기간 만료");
+  expect(() =>
+    checkedObservations(
+      { ...make(), focus_billing: { ...billing, complete_invoice: true } },
+      "t",
+      "a",
+    ),
+  ).toThrow();
 });
 
 describe("direct cloud observations", () => {

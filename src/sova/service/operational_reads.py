@@ -24,6 +24,7 @@ from sova.service.destination_capabilities import (
 )
 from sova.service.direct_cloud_reads import read_cross_cloud
 from sova.service.cost_comparison import check_cost_comparison_registration, read_cost_comparison
+from sova.service.focus_billing import check_focus_billing_registration, read_focus_billing
 from sova.service.onprem_cost import read_onprem_cost
 from sova.service.program_observation import check_program_observation_registration
 from sova.service.prometheus_samples import check_metrics_backend, read_prometheus_samples
@@ -43,7 +44,8 @@ class OperationalReadModels:
         for row in entries:
             required = {"tenant_id", "application_id", "health", "cost"}
             if type(row) is not dict or set(row) - {"cross_cloud", "destination_capabilities", "onprem_tco",
-                                                    "cost_comparison", "workload_health", "migration_program", "prometheus_backend"} != required:
+                                                    "cost_comparison", "workload_health", "migration_program",
+                                                    "prometheus_backend", "focus_billing"} != required:
                 raise ContractError("Exact read-model registration fields required")
             key = tuple(identifier(row[k], k) for k in ("tenant_id", "application_id"))
             if key in self.entries:
@@ -105,6 +107,8 @@ class OperationalReadModels:
                 identifier(onprem["environment_id"])
             if row.get("cost_comparison") is not None:
                 check_cost_comparison_registration(row["cost_comparison"])
+            if row.get("focus_billing") is not None:
+                check_focus_billing_registration(row["focus_billing"])
             if row.get("workload_health") is not None:
                 self.telemetry[key] = self._health_bindings(key, row["workload_health"])
             if row.get("migration_program") is not None:
@@ -349,6 +353,8 @@ class OperationalReadModels:
             out["onprem_tco"] = read_onprem_cost(entry["onprem_tco"], key, now, self._load)
         if entry is not None and entry.get("cost_comparison") is not None:
             out["cost_comparison"] = read_cost_comparison(entry["cost_comparison"], key, now, self._load)
+        if entry is not None and entry.get("focus_billing") is not None:
+            out["focus_billing"] = read_focus_billing(entry["focus_billing"], key, now)
         if key in self.telemetry:
             out["workload_health"] = self._read_workload_health(key, now)
             if entry.get("prometheus_backend") is not None:

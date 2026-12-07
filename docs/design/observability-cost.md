@@ -39,6 +39,14 @@ trace는 샘플링되고 일부 요청은 계측되지 않을 수 있다. 관측
 
 이 조회는 기존 앱 감사 권한으로 보호한다. 화면의 순절감은 추정 금액이고, 원문 위치와 개인 출처 식별자는 화면에 보내지 않는다. 실제 요금은 별도 청구 귀속 모델을 따른다. 비교가 유리해도 이전 계획을 생성하거나 승인하지 않는다.
 
+### 클라우드별 FOCUS 청구 자료
+
+운영자 비공개 등록의 앱 항목에 `focus_billing`을 사용한다. 공급자가 내보낸 FOCUS 자료에서 필요한 열만 뽑은 UTF-8 CSV를 환경당 한 개, 최대 세 개 등록한다. 각 항목에는 `provider`(`aws`, `gcp`, `azure`), 원문의 `provider_name`, `environment_id`, 절대 `file` 경로와 `file_sha256`을 둔다. 청구 계정·하위 계정·통화, 해당 청구 기간(`period_start`, `period_end`) 및 파일 취득·만료 시각(`collected_at`, `valid_until`)을 적는다. `tenant_tag`와 `application_tag`는 등록된 테넌트·앱 값과 대조할 태그 키다. FOCUS 기준은 각 공급자 문서를 따른다. [FOCUS 1.2 열](https://focus.finops.org/docs/specification/v1-2/columns/) · [AWS](https://docs.aws.amazon.com/cur/latest/userguide/table-dictionary-focus-1-2-aws-columns.html) · [Google Cloud](https://docs.cloud.google.com/billing/docs/how-to/export-data-bigquery-tables/focus-export) · [Azure](https://learn.microsoft.com/en-us/azure/cost-management-billing/dataset-schema/cost-usage-details-focus)
+
+선별 열은 `ProviderName`, `BillingAccountId`, `SubAccountId`, `BillingCurrency`, `BillingPeriodStart`, `BillingPeriodEnd`, `BilledCost`, `EffectiveCost`, `Tags`다. `Tags`는 JSON 객체로 내보낸다. 공급자가 내보내는 `x_ChargeId`가 있으면 원본 그대로 유지한다. 청구 기간 끝은 제외하며, 날짜 또는 UTC 자정의 타임스탬프를 받는다. 금액은 CSV에 지수 표기 없는 십진 문자열을 사용한다. 최대 1 MiB, 4,096개 행을 읽는다. 파일은 실행 사용자 소유의 비공개 일반 파일이어야 한다.
+
+청구 기준 금액과 약정 상각을 반영한 금액을 각각 합산하고, 통화와 청구 기간을 환경별로 유지한다. 같은 청구 행 ID의 반복과 중복 항목을 포함한 태그 객체를 거부한다. 앱에 귀속되지 않은 비용은 합계에서 제외하며, 행이 없거나 범위가 확인되지 않으면 미확인으로 표시한다. 화면에는 원문·계정·태그가 포함되지 않는다. 청구 확정 여부와 전체 비용·환율·환경 간 경제성은 별도 검증 범위다. 시험은 세 공급자의 문서 형식을 따르는 합성 CSV를 사용했다.
+
 보안·레지던시·가용성·기능·지연·용량을 필수 조건으로 먼저 평가한다. 통과한 후보만 동일 기간·부하·서비스 수준으로 비용을 비교한다. 절감액 범위·가격 신뢰도·전환 비용·회수 기간·감도와 탈락 이유를 제시한다.
 
 `관측 → 조건 충족의 지속 확인 → 후보 비교 → 비용/위험 검토 → 승인 → 이전 → 효과 검증`을 따른다. hysteresis·최소 유지 시간·cooldown·횟수/금액/범위 한도로 왕복 이동을 막는다. 비용 지표만으로 쓰기 이전을 즉시 실행하지 않는다. 자동 실행은 정확한 정책·기한·한도 내 사전 승인된 경로만 허용한다.

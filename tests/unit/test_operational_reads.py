@@ -1,5 +1,7 @@
+import csv
 from datetime import UTC, datetime, timedelta
 import hashlib
+from io import StringIO
 import json
 from types import SimpleNamespace
 
@@ -136,6 +138,73 @@ def test_cost_comparison_rejects_changed_and_incomparable_inputs(cost_comparison
         entry = register()
     data = OperationalReadModels([entry], clock=lambda: NOW).read("tenant", "orders")["cost_comparison"]
     assert data["state"] == "unavailable" and "net_saving" not in data
+
+
+@pytest.fixture
+def focus_billing(tmp_path):
+    _path, _health, entry = fixture(tmp_path)
+
+    def source(provider, provider_name, currency, adjustment=None):
+        path = tmp_path / f"{provider}.csv"
+        row = {"ProviderName": provider_name, "BillingAccountId": "private-account", "SubAccountId": "private-sub-account",
+               "BillingPeriodStart": "2026-11-01", "BillingPeriodEnd": "2026-12-01T00:00:00Z",
+               "BillingCurrency": currency, "BilledCost": "12.20001", "EffectiveCost": "5.00",
+               "Tags": '{"app":"orders","tenant":"tenant"}', "x_ChargeId": "private-charge-one",
+               "OtherColumn": "private-bill-line"}
+        stream = StringIO(newline="")
+        writer = csv.DictWriter(stream, row.keys())
+        writer.writeheader()
+        writer.writerows([row, row | {"BilledCost": "-2.20001", "EffectiveCost": "1.00", "x_ChargeId": "private-charge-two"},
+                         row | {"Tags": '{"tenant":"other","app":"orders"}', "BilledCost": "8000"},
+                         row | {"SubAccountId": "other-sub-account", "BilledCost": "9000"},
+                         row | {"Tags": "null", "BilledCost": "7000"}])
+        if adjustment:
+            writer.writerow(row | {"x_ChargeId": "private-charge-extra"} | adjustment)
+        path.write_bytes(stream.getvalue().encode())
+        path.chmod(0o600)
+        return {"provider": provider, "provider_name": provider_name, "environment_id": provider + "-prod",
+                "file": str(path), "file_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "billing_account_id": "private-account", "sub_account_id": "private-sub-account", "currency": currency,
+                "period_start": "2026-11-01", "period_end": "2026-12-01", "collected_at": NOW.isoformat(),
+                "valid_until": (NOW + timedelta(hours=1)).isoformat(), "tenant_tag": "tenant", "application_tag": "app"}
+
+    return entry, source
+
+
+def test_focus_exports_keep_currency_charge_basis_and_scope_distinct(focus_billing):
+    entry, source = focus_billing
+    entry["focus_billing"] = [source("aws", "Amazon Web Services", "USD"),
+                              source("gcp", "Google Cloud", "KRW"),
+                              source("azure", "Microsoft", "JPY")]
+    reader = OperationalReadModels([entry], clock=lambda: NOW)
+    result = reader.read("tenant", "orders")["focus_billing"]
+    assert not result["complete_invoice"] and not result["comparison_authorized"] and not result["authorizes_execution"]
+    assert [(row["provider"], row["currency"], row["billed_cost"], row["effective_cost"], row["matched_rows"])
+            for row in result["sources"]] == [("aws", "USD", "10.00000", "6.00", 2),
+                                             ("gcp", "KRW", "10.00000", "6.00", 2),
+                                             ("azure", "JPY", "10.00000", "6.00", 2)]
+    assert "private-" not in json.dumps(result)
+    assert "focus_billing" not in reader.read("other", "orders")
+    assert "focus_billing" not in reader.read("tenant", "other")
+
+
+@pytest.mark.parametrize("problem", ["file-changed", "currency", "malformed-tag", "duplicate-tag",
+                                      "duplicate-charge", "nan", "expired", "no-match"])
+def test_focus_withholds_unverifiable_or_expired_amounts(focus_billing, problem):
+    entry, source = focus_billing
+    changes = {"currency": {"BillingCurrency": "JPY"}, "malformed-tag": {"Tags": "[{}]"},
+               "duplicate-tag": {"Tags": '{"tenant":"other","tenant":"tenant","app":"orders"}'},
+               "duplicate-charge": {"x_ChargeId": "private-charge-two"}, "nan": {"BilledCost": "NaN"}}
+    binding = source("azure", "Microsoft", "USD", changes.get(problem))
+    entry["focus_billing"] = [binding]
+    if problem == "file-changed":
+        binding["file_sha256"] = "a" * 64
+    if problem == "no-match":
+        binding["sub_account_id"] = "unregistered-sub-account"
+    read_at = NOW + timedelta(hours=1) if problem == "expired" else NOW
+    result = OperationalReadModels([entry], clock=lambda: read_at).read("tenant", "orders")["focus_billing"]["sources"][0]
+    assert result["state"] == ("expired" if problem == "expired" else "unavailable")
+    assert "billed_cost" not in result and "effective_cost" not in result
 
 
 @pytest.mark.parametrize(

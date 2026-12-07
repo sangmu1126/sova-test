@@ -12,6 +12,8 @@ import { checkOnPremCost, OnPremCost } from "./OnPremCost";
 import type { OnPremCostFrame } from "./OnPremCost";
 import { checkCostComparison, CostComparison } from "./CostComparison";
 import type { CostComparisonFrame } from "./CostComparison";
+import { checkFocusBilling, FocusBilling } from "./FocusBilling";
+import type { FocusBillingFrame } from "./FocusBilling";
 import { checkWorkloadHealth, WorkloadHealth } from "./WorkloadHealth";
 import type { WorkloadHealthFrame } from "./WorkloadHealth";
 import { checkPrometheusSamples, PrometheusSamples } from "./PrometheusSamples";
@@ -46,6 +48,7 @@ type Observations = {
   destination_capabilities?: CapabilityFrame;
   onprem_tco?: OnPremCostFrame;
   cost_comparison?: CostComparisonFrame;
+  focus_billing?: FocusBillingFrame;
   workload_health?: WorkloadHealthFrame;
   prometheus_samples?: PrometheusSamplesFrame;
 };
@@ -109,6 +112,7 @@ export function checkedObservations(
   if (value.onprem_tco !== undefined) checkOnPremCost(value.onprem_tco);
   if (value.cost_comparison !== undefined)
     checkCostComparison(value.cost_comparison);
+  if (value.focus_billing !== undefined) checkFocusBilling(value.focus_billing);
   if (value.workload_health !== undefined)
     checkWorkloadHealth(value.workload_health);
   if (value.prometheus_samples !== undefined)
@@ -225,6 +229,9 @@ export function OperationalPanel({
           )}
           {value.cost_comparison && (
             <CostComparison data={value.cost_comparison} tick={tick} />
+          )}
+          {value.focus_billing && (
+            <FocusBilling data={value.focus_billing} tick={tick} />
           )}
           {value.workload_health && (
             <WorkloadHealth data={value.workload_health} tick={tick} />
