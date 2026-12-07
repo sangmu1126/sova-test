@@ -32,6 +32,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 import psycopg
 from psycopg.conninfo import make_conninfo
 
+from qualification_source_integrity import changed_sources
 
 INTAKE_LOAD_PROFILES = {
     "baseline": (120, 0.75),
@@ -654,8 +655,13 @@ def main():
         report['browser_driver_lock_sha256'] = hashlib.sha256((args.browser_tools/'package-lock.json').read_bytes()).hexdigest()
         report['browser_executable_sha256'] = hashlib.sha256(args.browser_executable.read_bytes()).hexdigest()
     report["test_files"] = tests
+    measured_sources.extend((root / "tests/qualification_postgres.py",
+                             root / "tests/qualification_source_integrity.py",
+                             *sorted((root / "src/sova").rglob("*.py")),
+                             *sorted((root / "src/sova").rglob("*.sql"))))
     report["working_tree_sources_sha256"] = {
-        str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in measured_sources}
+        str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in dict.fromkeys(measured_sources)}
     network_created = container_attempted = restore_attempted = source_attempted = False
     restore_container = container + "-target"
     source_container = container + "-business-source"
@@ -1044,6 +1050,10 @@ def main():
                 raise RuntimeError("Refusing to remove an unowned network")
             docker("network", "rm", network)
             report["network_removed"] = True
+        changed = changed_sources(root, report["working_tree_sources_sha256"])
+        report["source_changes_detected"] = changed
+        if changed:
+            code = 1
         (args.artifacts / "run.json").write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
         print(json.dumps(report, sort_keys=True))
     return code
