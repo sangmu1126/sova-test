@@ -103,6 +103,29 @@ def test_completed_phase_is_not_full_migration_and_duplicate_delivery_is_read_on
     assert len(adapter.calls) == 1
 
 
+@pytest.mark.parametrize("boundary", ["authenticate_registry", "authenticate_program"])
+def test_explicit_authority_rejection_prevents_phase_dispatch(saved, now, adapter, boundary):
+    _, operations, _ = services = setup(saved)
+    engine = runner(saved, services, now, **{boundary: lambda _: False})
+    with pytest.raises(ContractError, match="did not accept"):
+        engine.run("app", "phase-op", owner_id="worker", evidence=saved[3], adapter_factory=lambda *_: adapter)
+    assert operations.get("app", "phase-op").state.status == OperationStatus.REGISTERED
+    assert not adapter.calls
+
+
+def test_due_migration_obligation_requires_pass_even_after_a_new_exemption(saved, now, adapter):
+    _, operations, _ = services = setup(saved)
+    evidence = saved[3]
+    ownership = next(record for record in evidence if record.obligation_id == "governance:ownership")
+    excluded = replace(ownership, evidence_id="bare-exemption", observed_at=now, result=VerificationResult.NOT_APPLICABLE,
+                       justification="not tested", approved_by="claimed-approver")
+    with pytest.raises(ContractError, match="confirmed pass"):
+        runner(saved, services, now).run("app", "phase-op", owner_id="worker",
+            evidence=(*evidence, excluded), adapter_factory=lambda *_: adapter)
+    assert operations.get("app", "phase-op").state.status == OperationStatus.BLOCKED
+    assert not adapter.calls
+
+
 def test_committed_completion_reply_loss_reads_receipt_without_replaying(
     saved, now, adapter, monkeypatch
 ):

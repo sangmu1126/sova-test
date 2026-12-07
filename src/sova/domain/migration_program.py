@@ -22,6 +22,7 @@ from sova.domain.evidence import (
     Gate,
     RevisionSet,
     VerificationObligation,
+    VerificationResult,
     evaluate_gate,
 )
 
@@ -342,14 +343,15 @@ class MigrationProgram:
                 if requirement.area != area:
                     continue
                 d = by_id[requirement.obligation.obligation_id]
+                excluded = d.result == VerificationResult.NOT_APPLICABLE
                 items.append(
                     {
                         "id": d.obligation.obligation_id,
                         "objective": requirement.objective,
                         "due_gate": int(d.obligation.due_gate),
-                        "result": str(d.result),
+                        "result": str(VerificationResult.UNKNOWN if excluded else d.result),
                         "evidence_id": d.evidence_id,
-                        "reason": d.reason,
+                        "reason": "independent_exemption_unverified" if excluded else d.reason,
                     }
                 )
             areas.append(
@@ -357,9 +359,7 @@ class MigrationProgram:
                     "id": str(area),
                     "title": AREA_TITLES[area],
                     "requirements": items,
-                    "fully_verified": all(
-                        i["result"] in {"pass", "not_applicable"} for i in items
-                    ),
+                    "fully_verified": all(i["result"] == "pass" for i in items),
                 }
             )
         return {
@@ -367,7 +367,10 @@ class MigrationProgram:
             "status": "assessment-only",
             "execution_authorized": False,
             "gate": int(gate),
-            "gate_accepted": decision.accepted,
+            "gate_accepted": decision.accepted and all(
+                d.result == VerificationResult.PASS for d in decision.decisions
+                if d.obligation.required and d.obligation.due_gate <= gate
+            ),
             "all_areas_verified": all(a["fully_verified"] for a in areas),
             "carry_forward": list(decision.carry_forward),
             "areas": areas,

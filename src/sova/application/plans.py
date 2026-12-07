@@ -14,10 +14,11 @@ from sova.domain.evidence import (
     EvidenceRecord,
     Gate,
     VerificationObligation,
+    VerificationResult,
     evaluate_gate,
     GateDecision,
 )
-from sova.domain.plans import LifecyclePlan, PlanApproval
+from sova.domain.plans import LifecyclePlan, PlanApproval, PlanPurpose
 from sova.ports.effects import EffectAdapter
 from sova_security.contracts.authority import require_accept, require_authentication
 
@@ -99,6 +100,12 @@ class ApprovedPlanExecutor:
         )
         if not gate.accepted:
             raise ContractError("Required plan verification has not passed")
+        if plan.purpose == PlanPurpose.MIGRATION_PHASE and any(
+            decision.result != VerificationResult.PASS
+            for decision in gate.decisions
+            if decision.obligation.required and decision.obligation.due_gate <= gate.gate
+        ):
+            raise ContractError("Required migration evidence must have a confirmed pass")
         return CheckedPlan(gate, security_deadline)
 
     def execute_step(

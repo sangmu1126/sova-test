@@ -124,6 +124,8 @@ export function ProgramReadiness({
                         <small>
                           G{req.due_gate} ·{" "}
                           {req.evidence_id || "연결된 검증 근거 없음"}
+                          {current && req.reason === "independent_exemption_unverified" &&
+                            " · 적용 제외 승인 확인 필요"}
                         </small>
                       </span>
                     </li>

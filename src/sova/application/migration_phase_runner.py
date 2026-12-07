@@ -12,6 +12,7 @@ from sova.domain.contracts import ContractError, EffectStatus, ExecutionPermit
 from sova.domain.phase_completion import PhaseCompletion
 from sova.domain.workflows import OperationProfile, OperationStatus
 from sova.ports.plans import RecordNotFound
+from sova_security.contracts.authority import require_accept, require_authentication
 
 
 class MigrationPhaseRunner:
@@ -47,7 +48,7 @@ class MigrationPhaseRunner:
         registry = self.action_registry_provider(
             self.programs.tenant_id, application_id
         )
-        self.authenticate_registry(registry)
+        require_accept(self.authenticate_registry, registry)
         return registry
 
     @staticmethod
@@ -89,7 +90,7 @@ class MigrationPhaseRunner:
             admitted.request.plan_id,
             action_registry=self.registry(application_id),
         )
-        self.authenticate_program(binding.program)
+        require_authentication(self.authenticate_program, binding.program)
         plan = binding.plan
         approved = lifecycle.get_approval(application_id, admitted.request.approval_id)
         lease = self.ownership.acquire(

@@ -63,6 +63,19 @@ def test_complete_evidence_still_never_authorizes_execution(program, now):
     assert result["execution_authorized"] is False
 
 
+def test_new_unverified_exemption_does_not_fall_back_to_previous_pass(program, now):
+    evidence = records(program, now)
+    previous = evidence[0]
+    excluded = replace(previous, evidence_id="exemption", observed_at=now,
+                       result=VerificationResult.NOT_APPLICABLE, justification="not currently tested",
+                       approved_by="claimed-approver")
+    report = program.assess((*evidence, excluded), Gate.POSTFLIGHT, now=now)
+    assert not report["gate_accepted"] and not report["all_areas_verified"]
+    row = report["areas"][0]["requirements"][0]
+    assert row["result"] == "unknown" and row["reason"] == "independent_exemption_unverified"
+    assert row["evidence_id"] == "exemption"
+
+
 @pytest.mark.parametrize(
     "field,value",
     [
