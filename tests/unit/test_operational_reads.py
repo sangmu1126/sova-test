@@ -297,6 +297,26 @@ def test_focus_withholds_unverifiable_or_expired_amounts(focus_billing, problem)
     result = OperationalReadModels([entry], clock=lambda: read_at).read("tenant", "orders")["focus_billing"]["sources"][0]
     assert result["state"] == ("expired" if problem == "expired" else "unavailable")
     assert "billed_cost" not in result and "effective_cost" not in result
+    if problem != "expired":
+        assert result["reason"] == ("no_matching_charge_rows" if problem == "no-match" else "unverified_billing_extract")
+
+
+def test_malformed_billing_documents_do_not_mask_another_environment(focus_billing, tmp_path):
+    entry, source = focus_billing
+    malformed = source("aws", "Amazon Web Services", "USD", {"Tags": "[1]"})
+    invalid_projection = tmp_path / "bad-projection.json"
+    invalid_projection.write_text('[{"malformed": true}]')
+    invalid_projection.chmod(0o600)
+    azure = source("azure", "Microsoft", "USD") | {
+        "format": "focus-projection-v1", "file": str(invalid_projection),
+        "file_sha256": hashlib.sha256(invalid_projection.read_bytes()).hexdigest(),
+    }
+    entry["focus_billing"] = [malformed, azure, source("gcp", "Google Cloud", "USD")]
+
+    sources = OperationalReadModels([entry], clock=lambda: NOW).read("tenant", "orders")["focus_billing"]["sources"]
+    assert [result["state"] for result in sources] == ["unavailable", "unavailable", "observed"]
+    assert all(result["reason"] == "unverified_billing_extract" for result in sources[:2])
+    assert sources[2]["billed_cost"] == "10.00000"
 
 
 @pytest.mark.parametrize(

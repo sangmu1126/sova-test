@@ -121,6 +121,8 @@ def _sum_rows(reader, spec, scope, *, max_rows):
                 continue
             encoded_tags = row["Tags"].strip()
             tags = json_document(encoded_tags, 8192) if encoded_tags not in {"", "null"} else {}
+            if type(tags) is not dict:
+                raise ContractError("FOCUS row tags must be an object")
             if (tags.get(spec["tenant_tag"]), tags.get(spec["application_tag"])) != scope:
                 continue
             if "environment_tag" in spec and tags.get(spec["environment_tag"]) != spec["environment_id"]:
@@ -199,7 +201,8 @@ def _projection(spec, scope):
     if sha256(raw.encode()).hexdigest() != spec["file_sha256"]:
         raise ContractError("FOCUS projection no longer matches the registered file")
     report = json_document(raw, 16384)
-    if (set(report) != {"format", "binding", "scope", "export_sha256", "matched_rows", "billed_cost", "effective_cost"}
+    if (type(report) is not dict
+            or set(report) != {"format", "binding", "scope", "export_sha256", "matched_rows", "billed_cost", "effective_cost"}
             or report["format"] != _PROJECTION_FORMAT or report["binding"] != _binding(spec)
             or report["scope"] != list(scope)):
         raise ContractError("FOCUS projection scope, period or registration mismatch")
@@ -231,8 +234,10 @@ def read_focus_billing(specs, scope, now):
                 if count:
                     frame.update(state="observed", currency=spec["currency"], matched_rows=count,
                                  billed_cost=billed, effective_cost=effective, file_sha256=spec["file_sha256"])
+                else:
+                    frame["reason"] = "no_matching_charge_rows"
             except (ContractError, ValueError, csv.Error):
-                pass
+                frame["reason"] = "unverified_billing_extract"
         sources.append(frame)
     return {"source": "operator_pinned_focus_export", "sources": sources,
             "complete_invoice": False, "comparison_authorized": False, "authorizes_execution": False}

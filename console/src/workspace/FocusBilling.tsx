@@ -1,4 +1,8 @@
 const PROVIDERS = { aws: "AWS", gcp: "Google Cloud", azure: "Azure" } as const;
+const UNAVAILABLE = {
+  no_matching_charge_rows: "등록 범위에 해당하는 청구 항목 없음",
+  unverified_billing_extract: "등록한 청구 자료를 확인할 수 없음",
+} as const;
 
 type Source = {
   provider: keyof typeof PROVIDERS;
@@ -8,7 +12,8 @@ type Source = {
   valid_until: string;
   charge_window?: { start: string; end: string };
 } & (
-  | { state: "unavailable" | "expired" }
+  | { state: "unavailable"; reason?: keyof typeof UNAVAILABLE }
+  | { state: "expired" }
   | {
       state: "observed";
       currency: string;
@@ -57,6 +62,10 @@ export function checkFocusBilling(raw: unknown) {
       throw new Error("비용 내보내기의 환경과 날짜가 올바르지 않습니다.");
     }
     environments.add(row.environment_id);
+    if ("reason" in row && (row.state !== "unavailable" ||
+      (row.reason !== undefined && !Object.hasOwn(UNAVAILABLE, row.reason)))) {
+      throw new Error("비용 내보내기 확인 상태가 올바르지 않습니다.");
+    }
     const window = row.charge_window;
     if (window !== undefined && (
       !window ||
@@ -140,6 +149,7 @@ export function FocusBilling({
                   {current ? `${row.currency} ${row.effective_cost}` : "—"}
                 </td>
                 <td>
+                  {row.state === "unavailable" && row.reason && UNAVAILABLE[row.reason]}
                   {current && (
                     <details>
                       <summary>{row.matched_rows}개 항목</summary>

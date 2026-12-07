@@ -322,6 +322,7 @@ it("shows only current scoped cloud bill amounts and keeps provider currencies s
         provider: "gcp",
         environment_id: "gcp-asia",
         state: "unavailable",
+        reason: "no_matching_charge_rows",
         period_start: "2026-11-01",
         period_end_exclusive: "2026-12-01",
         valid_until: until,
@@ -341,6 +342,7 @@ it("shows only current scoped cloud bill amounts and keeps provider currencies s
   expect(current).toContain("6002개 항목");
   expect(current).toContain("2026-11-19 13:00:00–2026-11-19 14:00:00");
   expect(current).toContain("미확인");
+  expect(current).toContain("등록 범위에 해당하는 청구 항목 없음");
   const expired = renderToStaticMarkup(
     createElement(FocusBilling, { data, tick: Date.parse(until) }),
   );
