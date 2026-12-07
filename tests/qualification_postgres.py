@@ -166,14 +166,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True, help="Full cached sha256 image ID; no tag or automatic pull")
     parser.add_argument("--security-source", type=Path, required=True)
-    parser.add_argument("--pool-source", type=Path, help="Pinned psycopg_pool source for pool suites or arrivals comparison")
+    parser.add_argument("--pool-source", type=Path, help="Pinned psycopg_pool source for explicitly pooled trials")
     parser.add_argument("--artifacts", type=Path, required=True, help="New private output directory")
-    parser.add_argument("--suite", choices=("requests", "arrivals", "intake", "ai", "protection", "telemetry", "security-patch", "service", "runtime", "worker", "startup", "pods", "pod-http", "authority", "bootstrap", "clocks", "backpressure", "restore", "timing", "profile", "pool", "pool-lifecycle", "settlement", "physical-recovery", "control-restore", "journey", "history"), default="requests",
+    parser.add_argument("--suite", choices=("requests", "arrivals", "intake", "ai", "protection", "telemetry", "security-patch", "service", "runtime", "worker", "startup", "pods", "pod-http", "authority", "bootstrap", "clocks", "backpressure", "restore", "timing", "profile", "pool", "pool-lifecycle", "settlement", "physical-recovery", "control-restore", "journey", "history", "phase"), default="requests",
                         help="MQ-02, service, runtime API, or worker process/fault qualification checks")
     parser.add_argument("--local-model-config", "--local-vllm-config", dest="local_model_config", type=Path,
                         help="Private route configuration for a run-owned loopback model endpoint")
+    parser.add_argument("--local-model-quality", action="store_true", help="Opt in to the local synthetic quality threshold")
     parser.add_argument("--local-object-witness", action="store_true",
                         help="Exercise Object Lock and authority restore against a disposable loopback store")
+    parser.add_argument("--local-harbor-runtime", type=Path,
+                        help="Private assets for a run-owned kind deployment and a fresh Harbor trial")
+    parser.add_argument("--independent-business", "--intake-independent", dest="independent_business", action="store_true",
+                        help="Use three disposable PostgreSQL servers for order admission or an API-driven failback")
     parser.add_argument("--case-filter", help="Select a named case within the suite; the run records the selection")
     parser.add_argument("--aws-recovery-artifacts", type=Path,
                         help="Opt in to one disposable personal AWS host failure using a new private directory")
@@ -189,11 +194,19 @@ def main():
     parser.add_argument("--browser-node", type=Path)
     parser.add_argument("--keycloak-image", help="Exact cached Keycloak image ID, required only for journey")
     args = parser.parse_args()
-    if args.case_filter and (args.suite not in {"arrivals", "intake", "authority", "security-patch", "telemetry", "service"}
+    if args.case_filter and (args.suite not in {"arrivals", "intake", "authority", "security-patch", "telemetry", "service", "phase"}
                              or not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", args.case_filter)):
-        parser.error("Case filtering requires one name in arrivals, intake, authority, security-patch, telemetry or service")
+        parser.error("Case filtering requires a named case in a supported suite")
     if args.local_model_config and (args.suite != "ai" or not args.local_model_config.is_file()):
         parser.error("A local model configuration file requires the AI suite")
+    if args.local_model_quality and not args.local_model_config:
+        parser.error("Model quality requires an explicitly registered local model")
+    if args.local_harbor_runtime and (args.suite != "security-patch" or not args.local_harbor_runtime.is_dir()):
+        parser.error("An explicit local Harbor runtime directory requires the security-patch suite")
+    if args.local_harbor_runtime and not args.pool_source:
+        parser.error("Local Harbor runtime requires the pinned control database pool")
+    if args.independent_business and args.suite not in {"intake", "service"}:
+        parser.error("Independent business servers require the intake or service suite")
     witness_env = {}
     if args.local_object_witness:
         names = ("SOVA_TEST_S3_ENDPOINTS", "SOVA_TEST_S3_ROOT", "SOVA_TEST_S3_WRITERS")
@@ -233,8 +246,8 @@ def main():
         parser.error("The service-process recovery trial requires its own disposable AWS run")
     if args.suite in ('pool', 'pool-lifecycle') and args.pool_source is None:
         parser.error('The pool suites require --pool-source')
-    if args.pool_source and args.suite not in ('pool', 'pool-lifecycle', 'arrivals'):
-        parser.error('The pool source is only used by pool suites and arrivals')
+    if args.pool_source and args.suite not in ('pool', 'pool-lifecycle', 'arrivals') and not args.local_harbor_runtime:
+        parser.error('The pool source is only used by pool suites, arrivals and live Harbor runtime')
     if args.pool_source and not (args.pool_source / 'psycopg_pool-3.3.3.dist-info/METADATA').is_file():
         parser.error('Pinned psycopg_pool 3.3.3 installation required')
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", args.image):
@@ -244,7 +257,7 @@ def main():
     root = Path(__file__).resolve().parents[1]
     args.artifacts.mkdir(parents=True, mode=0o700, exist_ok=False)
     run = {"requests": "mq02-", "arrivals": "order-arrivals-", "intake": "order-intake-", "ai": "ai-dispatch-", "protection": "protection-parity-", "telemetry": "workload-telemetry-", "security-patch": "security-patch-", "service": "mq03-", "runtime": "mq03-runtime-",
-           "worker": "mq04-worker-", "startup": "worker-startup-", "pods": "worker-pods-", "pod-http": "worker-http-", "authority": "authority-read-", "bootstrap": "database-bootstrap-", "clocks": "clock-observation-", "backpressure": "lookup-backpressure-", "restore": "restore-snapshot-", "timing": "cutover-timing-", "profile": "worker-profile-", "pool": "control-pool-", "pool-lifecycle": "pool-lifecycle-", "settlement": "effect-settlement-", "physical-recovery": "physical-recovery-", "control-restore": "control-restore-", "journey": "workspace-journey-", "history": "change-history-"}[args.suite] + uuid4().hex
+           "worker": "mq04-worker-", "startup": "worker-startup-", "pods": "worker-pods-", "pod-http": "worker-http-", "authority": "authority-read-", "bootstrap": "database-bootstrap-", "clocks": "clock-observation-", "backpressure": "lookup-backpressure-", "restore": "restore-snapshot-", "timing": "cutover-timing-", "profile": "worker-profile-", "pool": "control-pool-", "pool-lifecycle": "pool-lifecycle-", "settlement": "effect-settlement-", "physical-recovery": "physical-recovery-", "control-restore": "control-restore-", "journey": "workspace-journey-", "history": "change-history-", "phase": "migration-phase-"}[args.suite] + uuid4().hex
     container, network = "sova-" + run, "sova-network-" + run
     report = {"run_id": run, "image_id": args.image, "shared_environment_used": False,
               "qualification_issued": False, "network_created": False, "container_created": False,
@@ -281,6 +294,9 @@ def main():
                                  root / "src/sova/adapters/postgres_offline_copy.py",
                                  root / "src/sova/adapters/postgres_sequences.py",
                                  root / "src/sova/adapters/sql/postgres_order_intake_v1.sql"])
+        if args.independent_business:
+            measured_sources.extend([root / "src/sova/adapters/postgres_logical_replication.py",
+                                     root / "tests/qualification_fixture_placement.py"])
     if args.suite == "arrivals":
         tests = ["tests/integration/test_order_arrivals.py"]
         measured_sources.extend([root / tests[-1], root / "tests/handoff_drive.py", root / "tests/handoff_support.py",
@@ -288,9 +304,21 @@ def main():
                                  root / "src/sova/adapters/postgres_handoff_probes.py",
                                  root / "src/sova/adapters/postgres_logical_replication.py"])
     if args.suite == "ai":
-        tests = ["tests/integration/test_hosted_ai_text.py", "tests/security/unit/test_ai_residency.py"]
+        tests = ["tests/integration/test_hosted_ai_text.py", "tests/security/unit/test_ai_residency.py",
+                 "tests/unit/test_azure_arm_inventory.py"]
         measured_sources.extend([*(root / test for test in tests), root / "src/sova/adapters/ai_text_routes.py",
-                                 root / "src/sova/adapters/postgres_ai_dispatch.py", root / "src/sova/service/ai_text.py"])
+                                 root / "src/sova/adapters/postgres_ai_dispatch.py", root / "src/sova/service/ai_text.py",
+                                 root / "src/sova/adapters/azure_text.py", root / "src/sova/adapters/azure_arm_inventory.py",
+                                 root / "src/sova/interfaces/azure_inventory.py"])
+    if args.suite == "phase":
+        tests = ["tests/unit/test_migration_program.py", "tests/integration/test_postgres_migration_programs.py",
+                 "tests/integration/test_migration_phase_runner.py"]
+        measured_sources.extend([*(root / test for test in tests), root / "tests/postgres_fixtures.py",
+                                 root / "src/sova/domain/migration_program.py",
+                                 root / "src/sova/application/migration_readiness.py",
+                                 root / "src/sova/application/migration_phase_runner.py",
+                                 root / "src/sova/application/stored_migration_phases.py",
+                                 root / "src/sova/application/plans.py"])
     if args.suite == "telemetry":
         tests = ["tests/unit/test_otel_collector.py", "tests/unit/test_prometheus_samples.py",
                  "tests/integration/test_otel_collector_runtime.py",
@@ -316,10 +344,18 @@ def main():
                                  root / "src/sova/adapters/harbor_evidence_registry.py",
                                  root / "src/sova/adapters/postgres_registrations.py",
                                  root / "src/sova/adapters/registration/registry_codec.py",
+                                 root / "src/sova/adapters/sandbox/harbor.py",
+                                 root / "src/sova/adapters/sandbox/oci_image.py",
                                  root / "src/sova/adapters/sql/postgres_harbor_patch_registration_v1.sql",
                                  root / "src/sova/domain/sandbox_artifacts.py",
                                  root / "src/sova/service/control_plane.py", root / "src/sova/service/schema.py",
                                  root / "tests/security_patch_support.py"])
+        if args.local_harbor_runtime:
+            measured_sources.extend([root / "tests/qualification_kind_harbor.py",
+                                     root / "tests/qualification_pool.py",
+                                     root / "src/sova/adapters/sandbox/trivy_image.py",
+                                     root / "src/sova/adapters/kubernetes/image_patch.py",
+                                     root / "src/sova/adapters/kubernetes/image_patch_runtime.py"])
     if args.suite == "protection":
         tests = ["tests/integration/test_live_postgres_protection_parity.py",
                  "tests/security/integration/test_postgres_protection_parity.py",
@@ -350,6 +386,9 @@ def main():
                                  root / "src/sova/adapters/sql/postgres_verifier_grant_impact_v1.sql",
                                  root / "src/sova/adapters/sql/postgres_program_observation_v1.sql",
                                  *(root / test for test in tests[2:])])
+        if args.independent_business:
+            measured_sources.extend([root / "tests/integration/test_order_intake.py", root / "tests/postgres_business.py",
+                                     root / "src/sova/adapters/postgres_logical_replication.py"])
     if args.suite in ("runtime", "worker", "startup"):
         tests.append("tests/integration/test_service_runtime_journey.py")
         measured_sources.extend([root / "tests/qualification_runtime.py", root / tests[-1]])
@@ -397,8 +436,8 @@ def main():
                                  root / "src/sova/adapters/postgres_handoff_authority.py",
                                  root / "src/sova/adapters/postgres_handoff_probes.py",
                                  root / "src/sova/adapters/postgres_execution.py",
-                                 root / "src/sova/adapters/s3_authority_witness.py",
                                  root / "src/sova/adapters/file_authority_witness.py",
+                                 root / "src/sova/adapters/s3_authority_witness.py",
                                  root / "tests/qualification_diagnostics.py"])
     if args.suite == "bootstrap":
         tests = ["tests/integration/test_database_bootstrap.py",
@@ -448,12 +487,13 @@ def main():
             root / 'tests/handoff_drive.py', root / 'tests/postgres_fixtures.py', root / 'tests/postgres_business.py',
             root / 'examples/qualification/control-pool-requirements.txt',
             *sorted((root / 'src/sova').rglob('*.py'))])
-        report['external_pool_source_sha256'] = {str(p.relative_to(args.pool_source)): hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in sorted((args.pool_source / 'psycopg_pool').glob('*.py'))}
         if args.suite == 'pool-lifecycle':
             tests.append('tests/integration/test_pool_lifecycle_faults.py')
             measured_sources.extend([root / tests[-1], root / 'tests/qualification_pool_child.py',
                                      root / 'tests/qualification_pool_relay.py'])
+    if args.pool_source:
+        report['external_pool_source_sha256'] = {str(p.relative_to(args.pool_source)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted((args.pool_source / 'psycopg_pool').glob('*.py'))}
     if args.suite == 'settlement':
         tests = ['tests/integration/test_effect_settlement_recovery.py',
                  'tests/integration/test_worker_process_journey.py',
@@ -550,8 +590,9 @@ def main():
     report["test_files"] = tests
     report["working_tree_sources_sha256"] = {
         str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in measured_sources}
-    network_created = container_attempted = restore_attempted = False
+    network_created = container_attempted = restore_attempted = source_attempted = False
     restore_container = container + "-target"
+    source_container = container + "-business-source"
 
     def interrupted(signum, frame):
         raise SystemExit(128 + signum)
@@ -583,15 +624,23 @@ def main():
                 wrapper = wrapper.replace('exec docker-entrypoint.sh "$@"',
                     'install -m 0600 -o postgres -g postgres /sova-input/client.pem '
                     '/sova-input/client-key.pem /run/sova-tls/; exec docker-entrypoint.sh "$@"')
-            def start_database(name, cluster_name, database, directory):
+            def start_database(name, cluster_name, database, directory, *, alias=None, source_certs=False):
+                entry = wrapper
+                if source_certs:
+                    # Only the subscriber receives the replica login's source-CA files.
+                    entry = entry.replace('exec docker-entrypoint.sh "$@"',
+                        'install -m 0600 -o postgres -g postgres /sova-input/source-ca.pem '
+                        '/sova-input/source-client.pem /sova-input/source-client-key.pem /run/sova-tls/; '
+                        'exec docker-entrypoint.sh "$@"')
                 docker("run", "--detach", "--name", name, "--label", "sova.qualification=" + run,
-                       "--network", network, "--publish", "127.0.0.1::5432", "--memory", f"{memory_mib}m", "--cpus", "1",
+                       "--network", network, *(["--network-alias", alias] if alias else []),
+                       "--publish", "127.0.0.1::5432", "--memory", f"{memory_mib}m", "--cpus", "1",
                        "--pids-limit", "128", "--security-opt", "no-new-privileges",
                        "--tmpfs", f"/var/lib/postgresql/data:rw,nosuid,size={data_mib}m",
                        "--tmpfs", "/run/sova-tls:rw,noexec,nosuid,size=1m",
                        "--mount", f"type=bind,src={directory / 'server'},dst=/sova-input,readonly",
                        "--env", "POSTGRES_DB=" + database, "--env", "POSTGRES_HOST_AUTH_METHOD=trust",
-                       "--entrypoint", "sh", args.image, "-ec", wrapper, "qualification",
+                       "--entrypoint", "sh", args.image, "-ec", entry, "qualification",
                        "postgres", "-c", "cluster_name=" + cluster_name, "-c", "ssl=on",
                        "-c", "ssl_cert_file=/run/sova-tls/server.pem", "-c", "ssl_key_file=/run/sova-tls/server-key.pem",
                        "-c", "ssl_ca_file=/run/sova-tls/ca.pem", "-c", "hba_file=/run/sova-tls/pg_hba.conf",
@@ -607,7 +656,9 @@ def main():
             container_attempted = True
             dsn = start_database(container, "sova-persistence-test", "sova_test", tls)
             report["container_created"] = True
-            deadline = time.monotonic() + 45
+            startup_seconds = 120 if args.local_model_config else 45
+            report["postgres_startup_budget_seconds"] = startup_seconds
+            deadline = time.monotonic() + startup_seconds
             while True:
                 try:
                     with psycopg.connect(dsn) as conn:
@@ -634,6 +685,28 @@ def main():
                        AWS_EC2_METADATA_DISABLED="true", SOVA_TEST_POSTGRES_DSN=dsn,
                        SOVA_TEST_QUALIFICATION_ARTIFACTS=str(args.artifacts.resolve()))
             env.update(witness_env)
+            if args.independent_business:
+                source_tls, target_tls = tls / "business-source", tls / "business-target"
+                source_tls.mkdir(mode=0o700)
+                target_tls.mkdir(mode=0o700)
+                peer = "orders-source.sova.test"
+                certificates(source_tls, peer_hostname=peer)
+                certificates(target_tls)
+                for name in ("ca.pem", "client.pem", "client-key.pem"):
+                    copied = target_tls / "server" / ("source-" + name)
+                    copied.write_bytes((source_tls / name).read_bytes())
+                    copied.chmod(0o600)
+                source_attempted = True
+                source_dsn = start_database(source_container, "sova-intake-source", "sova_intake_source", source_tls, alias=peer)
+                restore_attempted = True
+                target_dsn = start_database(restore_container, "sova-intake-target", "sova_intake_target", target_tls,
+                                            source_certs=True)
+                env.update(SOVA_TEST_ORDER_INDEPENDENT_SOURCE_DSN=source_dsn, SOVA_TEST_ORDER_INDEPENDENT_TARGET_DSN=target_dsn,
+                           SOVA_TEST_ORDER_INDEPENDENT_RUN=run, SOVA_TEST_ORDER_INDEPENDENT_SOURCE_CONTAINER=source_container,
+                           DOCKER_CONTEXT=os.environ.get("DOCKER_CONTEXT", ""),
+                           SOVA_TEST_POSTGRES_REPLICATION_CONNINFO=make_conninfo(host=peer, port=5432, connect_timeout=3,
+                               sslmode="verify-full", sslrootcert="/run/sova-tls/source-ca.pem",
+                               sslcert="/run/sova-tls/source-client.pem", sslkey="/run/sova-tls/source-client-key.pem"))
             if args.suite == "arrivals":
                 env["SOVA_TEST_POSTGRES_REPLICATION_CONNINFO"] = make_conninfo(
                     host="localhost", hostaddr="127.0.0.1", user="postgres", connect_timeout=2,
@@ -689,6 +762,11 @@ def main():
                 env['SOVA_TEST_JOURNEY_IDENTITY_SETUP'] = 'realm-import'
             if args.local_model_config:
                 env["SOVA_TEST_LOCAL_MODEL_CONFIG"] = str(args.local_model_config.resolve())
+            if args.local_model_quality:
+                env["SOVA_TEST_LOCAL_MODEL_QUALITY"] = "1"
+            if args.local_harbor_runtime:
+                env.update(SOVA_TEST_LOCAL_HARBOR_RUNTIME=str(args.local_harbor_runtime.resolve()),
+                           DOCKER_CONTEXT=os.environ.get("DOCKER_CONTEXT", ""))
             if args.suite in ("pods", "pod-http"):
                 env.update(SOVA_TEST_QUALIFICATION_RUN=run,
                            SOVA_TEST_QUALIFICATION_DOCKER_NETWORK=network,
@@ -706,6 +784,43 @@ def main():
                                        "--junitxml=" + str(args.artifacts.resolve() / "results.xml")],
                                       cwd=root, env=env, check=False).returncode
                 report["pytest_exit_code"] = code
+                if code == 0 and args.independent_business and args.suite == "intake":
+                    files = {
+                        "durable-order-independent.json": ("three_distinct_servers", "logical_replication_tls",
+                            "source_unavailable", "post_source_stop_confirmed", "independent_order_readback"),
+                        "durable-order-independent-arrivals.json": ("independent_business_servers",
+                            "matching_receipt_ids", "matching_committed_amounts", "accepted_while_old_writer_fenced"),
+                    }
+                    evidence = {}
+                    for filename, required in files.items():
+                        path = args.artifacts / filename
+                        if path.is_file():
+                            raw = path.read_bytes()
+                            outcomes = json.loads(raw)
+                            if (not all(outcomes.get(key) is True for key in required)
+                                    or outcomes.get("handoff_state", outcomes.get("cutover_state")) != "HANDOFF_COMPLETE"):
+                                raise RuntimeError(f"Independent intake evidence failed checks: {filename}")
+                            evidence[filename] = hashlib.sha256(raw).hexdigest()
+                    if not evidence or (not args.case_filter and len(evidence) != len(files)):
+                        raise RuntimeError("Independent intake did not record the requested observations")
+                    report["independent_intake_evidence_sha256"] = evidence
+                if code == 0 and args.independent_business and args.suite == "service":
+                    raw = (args.artifacts / "service-handoff-and-failback-independent.json").read_bytes()
+                    outcomes = json.loads(raw)
+                    if (outcomes["independent_business_servers"] is not True
+                            or outcomes["returned_status"]["state"] != "HANDOFF_COMPLETE"
+                            or outcomes["measurement"]["data_integrity"] != "SATISFIED"
+                            or outcomes["measurement"]["counts"]["confirmed_requests"] != 4):
+                        raise RuntimeError("Independent failback was not reconciled to the original database")
+                    report["independent_failback_evidence_sha256"] = hashlib.sha256(raw).hexdigest()
+                if code == 0 and args.local_harbor_runtime:
+                    raw = (args.artifacts / "harbor-kind-promotion.json").read_bytes()
+                    observations = json.loads(raw)
+                    if not all(observations.get(key) is True for key in (
+                            "exact_http_bytes_confirmed", "signed_guard_admitted", "execution_recorded",
+                            "bound_independent_dependency_scan")):
+                        raise RuntimeError("Harbor trial did not prove its actual Kubernetes promotion")
+                    report["local_harbor_runtime_sha256"] = hashlib.sha256(raw).hexdigest()
                 if code == 0 and args.local_object_witness:
                     result = ElementTree.parse(args.artifacts / "results.xml")
                     completed = [test.get("name") for test in result.findall(".//testcase")
@@ -773,6 +888,7 @@ def main():
     finally:
         # Names alone are not authority to delete anything.
         for attempted, name, key in ((container_attempted, container, "container_removed"),
+                                     (source_attempted, source_container, "business_source_container_removed"),
                                      (restore_attempted, restore_container, "restore_container_removed")):
             if not attempted:
                 continue
