@@ -21,6 +21,7 @@ import { PlanProtection } from "./PlanProtection";
 import { NativePlanView } from "../features/native/NativePlanPanel";
 import { nativeStatus } from "../features/native/status";
 import type { NativeStatus } from "../features/native/status";
+import { programReference } from "./programReference";
 
 type Item = { subject_id: string; revision: number; digest: string };
 type Page<T> = { items: T[]; next_after: string | null };
@@ -118,6 +119,7 @@ export function WorkspaceApp() {
   const [approvalId, setApprovalId] = useState("");
   const [planKind, setPlanKind] = useState("forward");
   const [forwardPlan, setForwardPlan] = useState("");
+  const [programJSON, setProgramJSON] = useState("");
   const [confirmation, setConfirmation] = useState<{
     title: string;
     application: string;
@@ -316,6 +318,7 @@ export function WorkspaceApp() {
     setConfirmation(null);
     setPlanKind("forward");
     setForwardPlan("");
+    setProgramJSON("");
     setFields({
       snapshot_id: "",
       source_profile: "",
@@ -729,7 +732,10 @@ export function WorkspaceApp() {
                       <select
                         aria-label="계획 종류"
                         value={planKind}
-                        onChange={(e) => setPlanKind(e.target.value)}
+                        onChange={(e) => {
+                          setPlanKind(e.target.value);
+                          setProgramJSON("");
+                        }}
                       >
                         <option value="forward">환경 이전</option>
                         <option value="failback">
@@ -796,6 +802,26 @@ export function WorkspaceApp() {
                       />
                     </label>
                   </div>
+                  {planKind === "forward" && (
+                    <details>
+                      <summary>검증 프로그램 연결</summary>
+                      <label>
+                        등록된 프로그램 참조 JSON
+                        <textarea
+                          aria-label="등록된 프로그램 참조 JSON"
+                          value={programJSON}
+                          maxLength={8192}
+                          rows={5}
+                          onChange={(e) => setProgramJSON(e.target.value)}
+                        />
+                      </label>
+                      <p>
+                        서비스 계약이 요구하면 등록 담당자에게 받은 실행 참조를
+                        넣으세요. 서버가 이 계획의 전환·사후 검증과 일치하는지
+                        확인합니다.
+                      </p>
+                    </details>
+                  )}
                   <button
                     className="button primary"
                     disabled={
@@ -807,6 +833,10 @@ export function WorkspaceApp() {
                     }
                     onClick={() =>
                       void run(async () => {
+                        const reference =
+                          planKind === "forward"
+                            ? programReference(programJSON)
+                            : undefined;
                         const result = await api<{
                           status: string;
                           plan_id?: string;
@@ -823,6 +853,9 @@ export function WorkspaceApp() {
                               .split(",")
                               .map((s) => s.trim())
                               .filter(Boolean),
+                            ...(reference
+                              ? { program_reference: reference }
+                              : {}),
                           },
                         );
                         if (result.status !== "COMPILED" || !result.plan_id) {
@@ -1031,6 +1064,7 @@ export function WorkspaceApp() {
                               onClick={() => {
                                 setPlanKind("failback");
                                 setForwardPlan(planId);
+                                setProgramJSON("");
                                 setFields({
                                   snapshot_id: "",
                                   source_profile: "",

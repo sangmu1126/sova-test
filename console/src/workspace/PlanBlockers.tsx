@@ -21,6 +21,11 @@ export function checkedBlockers(value: unknown): PlanBlocker[] {
 }
 
 const descriptions: Record<string, { title: string; action: string }> = {
+  QUALIFICATION_PROGRAM_REQUIRED: {
+    title: "이전 계획과 일치하는 검증 프로그램이 필요합니다.",
+    action:
+      "등록 담당자가 제공한 실행 참조를 연결하세요. 출발·목적지와 계약 버전이 현재 계획과 같아야 합니다.",
+  },
   WRITER_INVENTORY_INCOMPLETE: {
     title: "데이터를 쓸 수 있는 경로의 조사가 끝나지 않았습니다.",
     action:

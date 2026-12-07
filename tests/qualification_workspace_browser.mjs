@@ -60,12 +60,12 @@ async function login(context, user) {
     throw new Error("Persistent token storage detected");
   return page;
 }
-async function post(page, suffix, trigger) {
+async function post(page, suffix, trigger, expected = [200, 201]) {
   const waiting = page.waitForResponse(r => new URL(r.url()).origin === c.origin &&
     new URL(r.url()).pathname.endsWith(suffix) && ["POST", "PUT"].includes(r.request().method()));
   await trigger();
   const response = await waiting;
-  if (![200, 201].includes(response.status())) {
+  if (!expected.includes(response.status())) {
     const body = await response.json().catch(() => ({}));
     const known = new Map([
       ["Approved plan inputs are no longer compilable", "inputs-no-longer-compilable"],
@@ -128,6 +128,21 @@ try {
   await a.getByLabel("앱", { exact: true }).selectOption(c.application);
   await a.getByRole("button", { name: "이전 계획", exact: true }).click();
   await fillPlan(a, c.plan);
+  if (c.outcome === "complete") {
+    await a.getByText("검증 프로그램 연결", { exact: true }).click();
+    const reference = a.getByLabel("등록된 프로그램 참조 JSON", { exact: true });
+    await reference.fill(JSON.stringify({
+      program_sha256: "a".repeat(64),
+      run: { run_id: "unregistered-run", cutover_operation_id: "not-the-plan-cutover",
+        postcheck_operation_id: "not-the-plan-postcheck" },
+    }));
+    const withheld = await post(a, "/plans", () => a.getByRole("button", { name: "계획 만들기", exact: true }).click(), [422]);
+    if (withheld.status !== "NEEDS_EVIDENCE" || withheld.plan_id ||
+        !withheld.blockers.some(item => item.code === "QUALIFICATION_PROGRAM_REQUIRED"))
+      throw new Error("An unregistered program could be used to compile a plan");
+    await a.getByText("이전 계획과 일치하는 검증 프로그램이 필요합니다.", { exact: true }).waitFor();
+    await reference.fill("");
+  }
   const compiled = await post(a, "/plans", () => a.getByRole("button", { name: "계획 만들기", exact: true }).click());
   await a.getByLabel("계획", { exact: true }).selectOption(compiled.plan_id);
   await a.getByRole("button", { name: "승인·실행", exact: true }).click();
@@ -210,7 +225,8 @@ try {
   console.log(JSON.stringify({ executed: true, driver: metadata.version, browser: browser.version(), pkce_logins: pkce,
     token_exchanges: tokenExchanges, page_errors: errors.length, mobile_overflow: overflow,
     self_approval_status: selfApprovalStatus,
-    token_injection: false, persistent_tokens: false, forward_plan_id: compiled.plan_id,
+    token_injection: false, persistent_tokens: false, unregistered_program_denied: c.outcome === "complete",
+    forward_plan_id: compiled.plan_id,
     plan_id: finalPlan.plan_id, unit_digest: finalAdmission.unit_digest,
     independent_subjects: c.users.planner.subject !== c.users.approver.subject, requests }));
 } catch (error) {
