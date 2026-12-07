@@ -9,12 +9,15 @@ from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
+import ssl
 from uuid import uuid4
 
+import httpx
 import pytest
 from qualification_orders import application, observe, serve
 from qualification_service import service_journey
 from test_order_http_handoff import http_business as http_business  # noqa: F401
+from test_order_intake import independent_business, tls_material
 from test_service_control_plane import request_of
 
 from sova.adapters.registration import registry_codec as codecs
@@ -70,10 +73,18 @@ def plan_return(h, compiled, reverse):
     return response.json()
 
 
+@pytest.mark.parametrize("independent", [False, True], ids=["single-server", "logical-cross-server-failback"])
 def test_service_orders_survive_target_writes_and_separately_approved_failback(
-        postgres_database, http_business, tmp_path):
-    b = http_business
-    with service_journey(postgres_database, b, tmp_path) as h:
+        postgres_database, tmp_path, request, independent):
+    b = independent_business(postgres_database[0]) if independent else request.getfixturevalue("http_business")
+    listener, client_tls = {}, None
+    if independent:
+        directory = tmp_path / "business-tls"
+        directory.mkdir(mode=0o700)
+        ca, cert, key = tls_material(directory)
+        listener = {"certificate": cert, "key": key}
+        client_tls = ssl.create_default_context(cafile=ca)
+    with service_journey(postgres_database, b, tmp_path, forward_cdc=independent) as h:
         compiled = h.register_forward()
         admitted = h.approve_and_admit(compiled, "forward-approval")
         profile = Path(__file__).resolve().parents[2] / "examples/qualification/orders-http-postgres-v1.json"
@@ -83,8 +94,9 @@ def test_service_orders_survive_target_writes_and_separately_approved_failback(
         intents = [OrderIntent(key, "service-customer", key, str(amount)) for key, amount in (
             ("before", 10), ("fenced", 20), ("target", 30), ("returned", 40))]
         try:
-            with serve(application(b, h.route, journal.scope, token)) as origin:
-                client = OrderHttpClient(origin, bearer_token=token, journal=journal)
+            with serve(application(b, h.route, journal.scope, token), **listener) as origin:
+                visitor = httpx.Client(verify=client_tls, trust_env=False, follow_redirects=False) if independent else None
+                client = OrderHttpClient(origin, bearer_token=token, journal=journal, client=visitor)
                 try:
                     assert client.submit(intents[0]) == 200
                     def fenced():
@@ -126,6 +138,8 @@ def test_service_orders_survive_target_writes_and_separately_approved_failback(
                     assert client.lookup(intents[2]) == 200  # target-created order now on original source
                 finally:
                     client.close()
+                    if visitor is not None:
+                        visitor.close()
             observation = observe(b, b["names"]["src"], journal)
             result = reconcile(journal.snapshot(), observation)
             assert result["data_integrity"] == "SATISFIED"
@@ -156,10 +170,12 @@ def test_service_orders_survive_target_writes_and_separately_approved_failback(
                 body = response.json()["observation"]
                 assert hashlib.sha256(json.dumps(
                     body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest() == entry["artifact_digest"]
-            h.record("service-handoff-and-failback", forward_status=forward_status,
+            name = "service-handoff-and-failback-independent" if independent else "service-handoff-and-failback"
+            topology = {"environment": "local control HTTP plus TLS business HTTP and three separate PostgreSQL servers"} if independent else {}
+            h.record(name, forward_status=forward_status, independent_business_servers=independent,
                      return_open=return_open, returned_status=returned_status, client_journal=journal.snapshot(),
                      independent_observation=observation, measurement=result,
-                     evidence=evidence, injected_fault="fixture exception before stabilization; not process kill")
+                     evidence=evidence, injected_fault="fixture exception before stabilization; not process kill", **topology)
         finally:
             journal.close()
 

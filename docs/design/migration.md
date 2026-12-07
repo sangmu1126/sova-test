@@ -58,3 +58,7 @@ publication의 전체 테이블·열·변경 종류·row filter, subscription id
 실제 논리 복제와 통제된 상담앱의 DB 전환을 시험했다. 7개 데이터 테이블·별도 파일 bytes·시퀀스 보정·목적지 신규 쓰기·중복 방지를 확인했다. 앱의 advisory drain은 하나의 실제 DB transaction 안에서 수행한다. 단, 연결 설정 digest의 일치는 구독 연결의 실시간 TLS 신원·모든 writer 봉쇄·역방향 복구를 대신하지 않는다. 이 구성 요소의 성공 응답은 `cutover_authorized=false`다.
 
 Snapshot 정규화는 `postgres-lossless-v2`로 구분한다. NUMERIC은 decimal context 반올림 없이 처리하고 JSON/JSONB의 큰 소수·타입·SQL NULL과 JSON null을 보존한다. 중복 JSON key·지원 한도 초과를 차단한다. 서로 다른 정규화 버전의 manifest를 비교하지 않는다. DB 측 textual row cap과 statement timeout을 적용하지만 source CPU·격리·실부하 자격은 별도다.
+
+## 2026-12-07 독립 서버 간 복귀 시험
+
+별도 PostgreSQL 세 대를 업무 출발지·목적지·제어 및 승인 원장으로 사용했다. TLS 논리 복제로 목적지에 넘긴 뒤, 별도 사람이 승인한 복귀 계획을 API로 실행했다. 목적지에서 확정한 주문을 원본에서 동일 번호·금액으로 다시 조회했고, 원본 복귀 후 새 주문을 확정했다. 첫 쓰기 중지 요청은 503을 받았고, 같은 멱등 키로 복귀 뒤 재시도하여 한 번만 확정됐다. 최종 4건의 주문이 원본 DB 조회와 일치했다. 복귀 경로는 TLS 보호된 역방향 오프라인 복사이며, 복귀 실행은 `HANDOFF_COMPLETE`와 데이터 무결성 `SATISFIED`를 기록했다. 실행과 시계 검증·정리는 `local-dev-records/sova-independent-service-failback-20261207-a`에 남겼다. 엣지 공급자와 장애 영역이 다른 운영 환경의 복귀는 별도다.

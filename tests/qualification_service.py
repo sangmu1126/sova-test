@@ -78,7 +78,7 @@ def observe_database_versions(business):
 
 
 class ServiceJourney:
-    def __init__(self, postgres_database, business, directory, *, observed_versions=None):
+    def __init__(self, postgres_database, business, directory, *, observed_versions=None, forward_cdc=False):
         observed = observe_database_versions(business) if observed_versions is None else observed_versions
         if (not isinstance(observed, ObservedDatabaseVersions)
                 or (observed.source_database, observed.target_database) !=
@@ -88,11 +88,13 @@ class ServiceJourney:
         self.connect = lambda: psycopg.connect(dsn, user=role)
         self.clock = lambda: datetime.now(UTC)
         self.tenant = "tenant-" + uuid4().hex
+        self.forward_cdc = forward_cdc
         data = example_service_contract().document
         data["metadata"]["tenant_id"] = self.tenant
         local_budgets(data)  # generous test budgets; never a production SLO
         self.world = build_world(self.clock() - timedelta(seconds=1),
-                                 contract=ServiceContract.from_document(data))
+                                 contract=ServiceContract.from_document(data),
+                                 strategy="snapshot-cdc" if forward_cdc else "offline-copy")
         # Directional test profiles must at least name the actual engine
         # versions, even though inventory/qualification remain synthetic.
         self.database_versions = {self.world["source"].profile_id: observed.source_version,
@@ -215,16 +217,19 @@ class ServiceJourney:
         def resolve(reverse):
             def for_service(tenant, application):
                 assert (tenant, application) == (self.tenant, self.app)
-                return {"connect": b["connect"], "connect_as": b["connect_as"],
+                resources = {"connect": b["connect"], "connect_as": b["connect_as"],
                         "source_db": names["tgt" if reverse else "src"],
                         "target_db": names["src" if reverse else "tgt"],
                         "scratch_db": names["scratch"], "other_db": names["other"],
                         "app_role": b["app"], "writer_roles": (b["app"], b["batch"]),
                         "tables": TABLES, "schema_sql": SCHEMA, "probe_insert": PROBE_INSERT,
                         "route": self.route, "placement": FixturePlacement(tenant, application, control_connect=self.connect)}
+                if self.forward_cdc and not reverse:
+                    resources["source_conninfo"] = b["replication_conninfo"](resources["source_db"])
+                return resources
             return for_service
         forward_id = self.world["manifest"].adapter_id
-        forward = postgres_factory(forward_id, resolve(False))
+        forward = postgres_factory(forward_id, resolve(False), cdc=self.forward_cdc)
         if forward_factory:
             forward = forward_factory(forward)
         reverse_id = "pg-" + FAILBACK_STRATEGY
@@ -253,8 +258,8 @@ class ServiceJourney:
 
 
 @contextmanager
-def service_journey(postgres_database, business, directory, *, observed_versions=None):
-    journey = ServiceJourney(postgres_database, business, directory, observed_versions=observed_versions)
+def service_journey(postgres_database, business, directory, *, observed_versions=None, forward_cdc=False):
+    journey = ServiceJourney(postgres_database, business, directory, observed_versions=observed_versions, forward_cdc=forward_cdc)
     app = create_app(journey.plane, journey.authenticate)
     artifacts = os.environ.get("SOVA_TEST_QUALIFICATION_ARTIFACTS")
     if artifacts:
