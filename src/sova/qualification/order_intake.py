@@ -169,26 +169,27 @@ class PostgresOrderIntake:
         if not isinstance(intent, OrderIntent):
             raise ContractError("Validated idempotent order required")
         with self.connect() as conn:
-            self._clock(conn)
-            conn.execute("SET LOCAL synchronous_commit=on")
+            conn.execute("""SET LOCAL statement_timeout='2000ms';
+                SET LOCAL TIME ZONE 'UTC'; SET LOCAL synchronous_commit=on""")
+            # Take the same lock as the storage trigger in a separate statement.
+            # The subsequent read gets a new snapshot after any earlier insert commits.
             conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s),hashtext(%s))", self.scope)
-            now = utc(conn.execute("SELECT clock_timestamp()").fetchone()[0])
             identity = (*self.scope, intent.customer, intent.idempotency_key)
-            row = conn.execute("SELECT " + _FIELDS + " FROM sova_order_intake.orders "
+            row = conn.execute("SELECT " + _FIELDS + ",clock_timestamp() FROM sova_order_intake.orders "
                 "WHERE (tenant_id,run_id,customer,idempotency_key)=(%s,%s,%s,%s)", identity).fetchone()
             if row is not None:
                 if row[3] != Decimal(intent.amount):
                     raise IntakeConflict("Existing acceptance has a different amount")
             else:
-                used = conn.execute("SELECT count(*) FROM sova_order_intake.orders WHERE tenant_id=%s AND run_id=%s",
-                                    self.scope).fetchone()[0]
-                if used >= self.capacity:
-                    raise IntakeBusy("Intake capacity reached")
                 row = conn.execute("""INSERT INTO sova_order_intake.orders
                     (tenant_id,run_id,customer,idempotency_key,amount,expires_at)
-                    VALUES (%s,%s,%s,%s,%s,clock_timestamp()+%s) RETURNING """ + _FIELDS,
-                    (*identity, Decimal(intent.amount), self.window)).fetchone()
-            result = self._snapshot(row, now)
+                    SELECT %s,%s,%s,%s,%s,clock_timestamp()+%s
+                    WHERE (SELECT count(*) FROM sova_order_intake.orders WHERE tenant_id=%s AND run_id=%s)<%s
+                    RETURNING """ + _FIELDS + ",clock_timestamp()",
+                    (*identity, Decimal(intent.amount), self.window, *self.scope, self.capacity)).fetchone()
+                if row is None:
+                    raise IntakeBusy("Intake capacity reached")
+            result = self._snapshot(row[:-1], utc(row[-1]))
         return result  # Only after the PostgreSQL fsync commitment returns.
 
     def status(self, acceptance_id, customer):
