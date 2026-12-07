@@ -117,7 +117,8 @@ def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, tra
             app.state.slots = asyncio.Semaphore(capacity)
             app.state.connections = asyncio.Semaphore(connections)
             app.state.retry_window = _UpstreamRetryWindow()
-            app.state.intake_slots = asyncio.Semaphore(8)
+            app.state.intake_admissions = asyncio.Semaphore(4)
+            app.state.intake_lookups = asyncio.Semaphore(4)
             yield
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -168,10 +169,10 @@ def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, tra
                 intent = await submitted_order(request)
             except (ValueError, TypeError):
                 return result(422, body={"error": "invalid order"})
-            if app.state.intake_slots.locked():
+            if app.state.intake_admissions.locked():
                 return result(503, body={"error": "order intake capacity reached"})
             try:
-                async with app.state.intake_slots:
+                async with app.state.intake_admissions:
                     row = await run_in_threadpool(intake.accept, intent)
             except IntakeConflict:
                 return result(409, body={"error": "idempotency conflict"})
@@ -180,6 +181,8 @@ def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, tra
             status = {"accepted": 202, "confirmed": 200, "review": 409}[row["state"]]
             response = result(status, body=row)
             response.headers["location"] = "/order-intake/" + row["acceptance_id"]
+            if status == 202:
+                response.headers["retry-after"] = "1"
             return response
 
         @app.get("/order-intake/{acceptance_id}")
@@ -190,16 +193,21 @@ def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, tra
             customers = request.headers.getlist("x-order-customer")
             if not re.fullmatch(r"[a-f0-9]{32}", acceptance_id) or request.query_params or len(customers) != 1:
                 return result(422, body={"error": "invalid acceptance inquiry"})
-            if app.state.intake_slots.locked():
-                return result(503, body={"error": "order intake capacity reached"})
+            if app.state.intake_lookups.locked():
+                return result(503, body={"error": "order status capacity reached"})
             try:
-                async with app.state.intake_slots:
+                async with app.state.intake_lookups:
                     row = await run_in_threadpool(intake.status, UUID(hex=acceptance_id), customers[0])
             except ValueError:
                 return result(422, body={"error": "invalid acceptance inquiry"})
             except PostgresError:
                 return result(503, body={"error": "order status unconfirmed"})
-            return result(200, body=row) if row is not None else result(404, body={"error": "not found"})
+            if row is None:
+                return result(404, body={"error": "not found"})
+            response = result(200, body=row)
+            if row["state"] == "accepted":
+                response.headers["retry-after"] = "1"
+            return response
 
     @app.api_route("/orders", methods=["GET", "POST"])
     async def orders(request: Request):

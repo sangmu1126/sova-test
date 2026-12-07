@@ -178,3 +178,45 @@ def test_a_local_connection_wait_does_not_consume_the_upstream_attempt(monkeypat
         assert peak == 1 and methods == ["POST"] * 4
 
     asyncio.run(exercise())
+
+
+def test_status_backlog_preserves_durable_admission_capacity(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, Lock
+
+    receipt_id = "a" * 32
+    entered, release = Event(), Event()
+    lock = Lock()
+    readers = 0
+    intake = gateway.PostgresOrderIntake(lambda: None, tenant="tenant", run="trial")
+    pending = {"acceptance_id": receipt_id, "state": "accepted"}
+
+    def status(*_):
+        nonlocal readers
+        with lock:
+            readers += 1
+            if readers == 4:
+                entered.set()
+        assert release.wait(5)
+        return pending
+
+    monkeypatch.setattr(intake, "status", status)
+    monkeypatch.setattr(intake, "accept", lambda _: pending)
+    client_token = "c" * 32
+    app = gateway.order_gateway(
+        "https://active.example.test", ca_file=ssl.get_default_verify_paths().cafile, bearer_token=TOKEN,
+        tenant="tenant", run="trial", intake=intake, client_token=client_token,
+    )
+    headers = HEADERS | {"authorization": "Bearer " + client_token, "x-order-customer": "customer"}
+    path = "/order-intake/" + receipt_id
+    with TestClient(app) as client, ThreadPoolExecutor(4) as threads:
+        lookups = [threads.submit(client.get, path, headers=headers) for _ in range(4)]
+        try:
+            assert entered.wait(3)
+            blocked = client.get(path, headers=headers)
+            assert blocked.status_code == 503 and blocked.headers["retry-after"] == "1"
+            accepted = client.post("/order-intake", json=ORDER, headers=headers)
+            assert accepted.status_code == 202 and accepted.headers["retry-after"] == "1"
+        finally:
+            release.set()
+        assert all(future.result(timeout=3).headers["retry-after"] == "1" for future in lookups)
