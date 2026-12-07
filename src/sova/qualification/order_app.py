@@ -5,6 +5,7 @@ and a scoped test client credential; approval, fencing and routing remain in
 the native control plane. Test hooks are never exposed through HTTP.
 """
 
+import asyncio
 from decimal import Decimal
 import hmac
 import json
@@ -12,6 +13,7 @@ import json
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 import psycopg
+from starlette.concurrency import run_in_threadpool
 
 from sova.qualification.requests import OrderIntent
 from sova.service.http_boundary import RequestBodyBoundary
@@ -22,7 +24,8 @@ def receipt(row):
             "amount": str(row[3]), "result": row[4]}
 
 
-def application(business, route, scope, token, *, after_commit=None, paused=None, lookup_retry_after_seconds=None):
+def application(business, route, scope, token, *, after_commit=None, paused=None,
+                lookup_retry_after_seconds=None, database_sides=None):
     # Opt-in fixture policy, not an inferred recovery promise or a client
     # deadline override. Leave historical profiles' response contract intact.
     if lookup_retry_after_seconds is not None and (type(lookup_retry_after_seconds) is not int
@@ -30,9 +33,20 @@ def application(business, route, scope, token, *, after_commit=None, paused=None
         raise ValueError("Bounded integer lookup Retry-After required")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(RequestBodyBoundary, limit=4096, seconds=5)
+    database_slots = asyncio.Semaphore(8)
     select = ("SELECT o.id,o.customer,o.idempotency_key,o.amount,r.result FROM orders o "
               "JOIN idempotency_results r USING(customer,idempotency_key) "
               "WHERE o.customer=%s AND o.idempotency_key=%s")
+
+    def attribute(database, result):
+        if database_sides is None:
+            return result
+        side = database_sides.get(database)
+        if side not in ("source", "target"):
+            return result
+        response = JSONResponse(result) if isinstance(result, dict) else result
+        response.headers["x-sova-side"] = side
+        return response
 
     @app.middleware("http")
     async def authorize(request, call_next):
@@ -59,8 +73,16 @@ def application(business, route, scope, token, *, after_commit=None, paused=None
         if paused and paused.is_set():
             return JSONResponse({"error": "temporarily unavailable"}, status_code=503,
                                 headers={"retry-after": "1"})
+        if database_slots.locked():
+            return JSONResponse({"error": "temporarily unavailable"}, status_code=503,
+                                headers={"retry-after": "1"})
+        async with database_slots:
+            database = route.get()
+            return attribute(database, await run_in_threadpool(store_order, database, intent))
+
+    def store_order(database, intent):
         try:
-            with business["connect_as"](route.get(), business["app"]) as conn:
+            with business["connect_as"](database, business["app"]) as conn:
                 row = conn.execute(
                     "INSERT INTO orders VALUES (nextval('order_number_seq'),%s,%s,%s) "
                     "ON CONFLICT(customer,idempotency_key) DO NOTHING RETURNING id",
@@ -83,13 +105,21 @@ def application(business, route, scope, token, *, after_commit=None, paused=None
         return response
 
     @app.get("/orders")
-    def lookup(customer: str, idempotency_key: str):
+    async def lookup(customer: str, idempotency_key: str):
         try:
             OrderIntent("http-lookup", customer, idempotency_key, "1")
         except ValueError:
             return JSONResponse({"error": "invalid key"}, status_code=422)
+        if database_slots.locked():
+            return JSONResponse({"error": "temporarily unavailable"}, status_code=503,
+                                headers={"retry-after": "1"})
+        async with database_slots:
+            database = route.get()
+            return attribute(database, await run_in_threadpool(find_order, database, customer, idempotency_key))
+
+    def find_order(database, customer, idempotency_key):
         try:
-            with business["connect_as"](route.get(), business["app"]) as conn:
+            with business["connect_as"](database, business["app"]) as conn:
                 row = conn.execute(select, (customer, idempotency_key)).fetchone()
                 return receipt(row) if row else JSONResponse({"error": "not found"}, status_code=404)
         except psycopg.Error:
