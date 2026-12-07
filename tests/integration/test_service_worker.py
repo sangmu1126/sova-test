@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 from handoff_drive import without_transport_control
 from qualification_fixture_placement import FixturePlacement
+from qualification_fixture_clock import observed_database_time
 from postgres_business import PROBE_INSERT, SCHEMA, TABLES, Route
 import psycopg
 import pytest
@@ -195,7 +196,7 @@ def protection_attestations(h):
     policy = h["policy"]
     obligations = [(row.obligation(side), getattr(row, side))
                    for row in policy.requirements for side in ("source", "target")]
-    now = h["clock"]()
+    now = observed_database_time(h["connect"])
     signer = Ed25519EvidenceSigner(Ed25519PrivateKey.generate(), issuer_id="protection-fixture",
                                    key_id="isolated-key")
     trust = VerifierTrust(signer.issuer_id, signer.key_id, signer.public_key_hex,
@@ -275,7 +276,7 @@ def test_revocation_after_route_reservation_is_recorded_and_requires_failback(
             if command.action == "commit_route":
                 validation_calls += 1
                 if validation_calls == 2:
-                    at = h["clock"]()
+                    at = observed_database_time(h["connect"])
                     registry.publish(replace(trust_change, revision=2,
                                              trust=replace(trust_change.trust, revoked=True),
                                              approved_at=at, approval_until=at + timedelta(minutes=1)))

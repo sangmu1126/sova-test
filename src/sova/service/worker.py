@@ -143,16 +143,15 @@ class HandoffWorker:
                 (tenant, blocked)).fetchall()
         return [tuple(r) for r in rows]
 
-    def _plan_of(self, tenant, application_id, plan_digest):
-        lifecycle = PostgresLifecycleRepository(self.connect, tenant_id=tenant, clock=self.clock)
+    def _plan_of(self, lifecycle, application_id, plan_digest):
         with lifecycle.transaction() as conn:
             row = conn.execute(
                 """SELECT plan_id FROM sova_control.plans WHERE tenant_id=%s
                 AND application_id=%s AND digest=%s""",
-                (tenant, application_id, plan_digest)).fetchone()
+                (lifecycle.tenant_id, application_id, plan_digest)).fetchone()
         if row is None:
             raise ContractError("The admitted plan is not stored")
-        return lifecycle, lifecycle.get_plan(application_id, row[0])
+        return lifecycle.get_plan(application_id, row[0])
 
     def _step_times(self, lifecycle, tenant, application_id, operation):
         """When each adapter step was observed applied, from the effect ledger
@@ -166,21 +165,21 @@ class HandoffWorker:
         return {action: datetime.fromisoformat(at) for action, at in rows if action and at}
 
     # -- evidence ----------------------------------------------------------------------
-    def _prove(self, tenant, application_id, plan, obligation_id, passed, observation):
+    def _prove(self, lifecycle, application_id, plan, obligation_id, passed, observation):
+        connect, tenant = lifecycle.connect, lifecycle.tenant_id
         o = next(x for x in plan.obligations if x.obligation_id == obligation_id)
         observed = utc(self.clock()) - timedelta(milliseconds=1)
         # The observation is kept, under the digest the signed record names, so
         # what was measured can be read and checked against the signature.
-        digest = PostgresEvidenceObservations(self.connect, tenant_id=tenant).record(
+        digest = PostgresEvidenceObservations(connect, tenant_id=tenant).record(
             application_id, o.obligation_id, bounded(observation, limit=60000))
         record = EvidenceRecord(
             f"ev-{uuid4().hex[:16]}", o.obligation_id, o.scope, plan.revisions,
             self.settings.evidence_verifier, observed, observed + EVIDENCE_LIFETIME,
             VerificationResult.PASS if passed else VerificationResult.FAIL, "observation",
             digest)
-        registry = PostgresVerifierRegistry(self.connect, tenant_id=tenant,
-                                            application_id=application_id)
-        SignedEvidenceAuthority(PostgresSignedEvidence(self.connect, tenant_id=tenant),
+        registry = PostgresVerifierRegistry(connect, tenant_id=tenant, application_id=application_id)
+        SignedEvidenceAuthority(PostgresSignedEvidence(connect, tenant_id=tenant),
                                 Ed25519EvidenceVerifier(registry.resolve),
                                 clock=self.clock).ingest(self.signer.sign(record,
                                                                           issued_at=observed))
@@ -189,20 +188,23 @@ class HandoffWorker:
     def drive(self, tenant, application_id, unit_digest):
         """Advance one handoff as far as it goes now; returns its authority record,
         or None when another worker holds it."""
-        # A pool lives for exactly one admitted unit. Each authority read
-        # retains its own tenant-scoped transaction and rechecks current data.
+        # The control session is reused for one admitted unit only. Each
+        # authority, journal, and evidence transaction checks current state and
+        # resets the session when it returns it to the pool.
         with closing(ReusedConnections(lambda _: self.connect())) as connections:
-            coordinator, store = self.plane._coordinator(
-                tenant, application_id, connect=lambda: connections("control"),
-            )
-            return self._drive(tenant, application_id, unit_digest, coordinator, store)
+            def control_connect():
+                return connections("control")
 
-    def _drive(self, tenant, application_id, unit_digest, coordinator, store):
+            coordinator, store = self.plane._coordinator(tenant, application_id, connect=control_connect)
+            lifecycle = PostgresLifecycleRepository(control_connect, tenant_id=tenant, clock=self.clock)
+            return self._drive(tenant, application_id, unit_digest, coordinator, store, lifecycle)
+
+    def _drive(self, tenant, application_id, unit_digest, coordinator, store, lifecycle):
         record = store.current(application_id, unit_digest)
         if record is None or record.state in _BLOCKED:
             return record
-        lifecycle, plan = self._plan_of(tenant, application_id, record.plan_digest)
-        revision = PostgresCompiledPlans(self.connect, tenant_id=tenant).load(
+        plan = self._plan_of(lifecycle, application_id, record.plan_digest)
+        revision = PostgresCompiledPlans(lifecycle.connect, tenant_id=tenant).load(
             record.compiled_digest)
         doc = json.loads(revision.canonical)
         operation = "handoff-" + plan.plan_id[-24:]
@@ -267,6 +269,11 @@ class HandoffWorker:
     def _run(self, tenant, application_id, unit_digest, lifecycle, plan, revision, doc,
              operation, ownership, lease, coordinator, store, *, recovered=None):
         obligations = {o["id"]: o for o in doc["obligations"]}
+        # The heartbeat thread may still be finishing after its bounded join.
+        # Use an independent connection so it has no access to a closing pool.
+        heartbeat = PostgresExecutionOwnership(
+            PostgresLifecycleRepository(self.connect, tenant_id=tenant, clock=self.clock),
+        )
         execution = None
         while not self.stopping.is_set():
             self.progressed = time.monotonic()
@@ -275,7 +282,7 @@ class HandoffWorker:
                 return record
             op = doc["operations"][record.next_operation]
             lease = ownership.renew(lease, lease_seconds=self.lease_seconds)
-            with LeaseKeeper(ownership, lease, lease_seconds=self.lease_seconds,
+            with LeaseKeeper(heartbeat, lease, lease_seconds=self.lease_seconds,
                              max_seconds=self.max_step_seconds):
                 record, recovered, execution, done = self._step(
                     tenant, application_id, lifecycle, plan, revision, doc, operation,
@@ -343,7 +350,7 @@ class HandoffWorker:
             if times is None:
                 times = self._step_times(lifecycle, tenant, application_id, operation)
             passed, observation = execution.measure(obligations[oid], times)
-            self._prove(tenant, application_id, plan, oid, passed, observation)
+            self._prove(lifecycle, application_id, plan, oid, passed, observation)
         if op["kind"] == "record_activation_intent":
             if times is None:
                 times = self._step_times(lifecycle, tenant, application_id, operation)
