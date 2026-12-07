@@ -317,6 +317,8 @@ sova plan-explain plan.json --expect-digest <digest>
 
 2026년 12월 7일 S3 권한 기록 조회에서 테넌트·앱·전환 단위와 정확한 객체 버전을 함께 대조하도록 보강했다. compliance 모드에서는 governance 잠금을 거부한다. 한 기록의 읽기는 256 KiB로 제한하고, 쓰기도 경계 설정의 최대 기록 수를 넘지 못한다. 실제 로컬 VersityGW의 Object Lock 시험 14개가 통과했다. 이번 변경의 증거는 `local-dev-records/sova-object-lock-20261207-b`에 있다. AWS 실측은 아래 이전 실행 기록을 참조한다. [S3 버전별 객체 조회](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
 
+동일한 잠금 저장소와 TLS PostgreSQL을 함께 사용한 후속 실행에서 15개 시험이 통과했다. DB의 이전 revision을 복원한 뒤 기존 명령은 거부됐고, 잠긴 권한 기록과 대조한 복구는 새로운 epoch를 부여한 상태에서 `SAFE_HOLD`로 시작했다. 첫 결합 실행에서는 러너가 저장소 설정을 넘기지 않아 모든 사례를 건너뛰었다. 후속 실행에서는 실제 복원 사례를 실행하지 않으면 실패하도록 바꿨다. `local-dev-records/sova-object-lock-20261207-postgres-b`에 결과와 두 자원 정리 기록을 보존했다.
+
 **활성화 뒤 원본 차단 감시(AT-32, §15.4~15.6).** 활성화 가능성이 생긴 뒤에는 인계가 끝나도 원본 폐기 전까지 원본이 업무 쓰기를 다시 받으면 안 된다. 누군가 원본 DB를 과거 snapshot에서 복원해 이전 writer의 권한이 되살아나는 경우도 마찬가지다. 플랫폼은 그런 복원을 막을 수 없지만 알아채고 멈춰야 한다. `SourceFenceWatch.check`는 원본 쓰기 거부 의무의 최신 서명 관측을 기존 게이트 규칙으로 판정한다.
 
 - PASS: 차단 유지

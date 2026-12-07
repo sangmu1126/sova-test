@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 from uuid import uuid4
+from xml.etree import ElementTree
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -171,6 +172,8 @@ def main():
                         help="MQ-02, service, runtime API, or worker process/fault qualification checks")
     parser.add_argument("--local-model-config", "--local-vllm-config", dest="local_model_config", type=Path,
                         help="Private route configuration for a run-owned loopback model endpoint")
+    parser.add_argument("--local-object-witness", action="store_true",
+                        help="Exercise Object Lock and authority restore against a disposable loopback store")
     parser.add_argument("--case-filter", help="Select a named case within the suite; the run records the selection")
     parser.add_argument("--aws-recovery-artifacts", type=Path,
                         help="Opt in to one disposable personal AWS host failure using a new private directory")
@@ -186,11 +189,20 @@ def main():
     parser.add_argument("--browser-node", type=Path)
     parser.add_argument("--keycloak-image", help="Exact cached Keycloak image ID, required only for journey")
     args = parser.parse_args()
-    if args.case_filter and (args.suite not in {"arrivals", "security-patch", "telemetry", "service"}
+    if args.case_filter and (args.suite not in {"arrivals", "authority", "security-patch", "telemetry", "service"}
                              or not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", args.case_filter)):
-        parser.error("Case filtering requires one test or profile name in arrivals, security-patch, telemetry or service")
+        parser.error("Case filtering requires one name in arrivals, authority, security-patch, telemetry or service")
     if args.local_model_config and (args.suite != "ai" or not args.local_model_config.is_file()):
         parser.error("A local model configuration file requires the AI suite")
+    witness_env = {}
+    if args.local_object_witness:
+        names = ("SOVA_TEST_S3_ENDPOINTS", "SOVA_TEST_S3_ROOT", "SOVA_TEST_S3_WRITERS")
+        witness_env = {key: os.environ.get(key, "") for key in names}
+        endpoint = witness_env[names[0]]
+        if (args.suite != "authority" or args.case_filter != "test_s3_authority_witness"
+                or not re.fullmatch(r"https?://127\.0\.0\.1:[0-9]{1,5}", endpoint)
+                or not all(witness_env.values())):
+            parser.error("Object Lock requires the isolated authority test file and one registered loopback store")
     browser_options = (args.browser_tools, args.browser_executable, args.browser_node)
     if any(browser_options):
         if not all(browser_options) or args.suite not in ('settlement', 'journey', 'history'):
@@ -359,6 +371,8 @@ def main():
     if args.suite == "authority":
         tests = ["tests/integration/test_authority_read_concurrency.py",
                  "tests/integration/test_postgres_handoff_authority.py",
+                 "tests/integration/test_postgres_probe_views.py",
+                 "tests/integration/test_s3_authority_witness.py",
                  "tests/unit/test_authority_witness.py",
                  "tests/unit/test_file_witness_concurrency.py",
                  "tests/integration/test_qualification_diagnostics.py",
@@ -367,7 +381,9 @@ def main():
                  "tests/integration/test_postgres_handoff_audit_retention.py"]
         measured_sources.extend([*(root / t for t in tests), root / "tests/handoff_support.py",
                                  root / "src/sova/adapters/postgres_handoff_authority.py",
+                                 root / "src/sova/adapters/postgres_handoff_probes.py",
                                  root / "src/sova/adapters/postgres_execution.py",
+                                 root / "src/sova/adapters/s3_authority_witness.py",
                                  root / "src/sova/adapters/file_authority_witness.py",
                                  root / "tests/qualification_diagnostics.py"])
     if args.suite == "bootstrap":
@@ -603,6 +619,7 @@ def main():
             env.update(PYTHONPATH=str(root / "src") + os.pathsep + str(args.security_source.resolve()),
                        AWS_EC2_METADATA_DISABLED="true", SOVA_TEST_POSTGRES_DSN=dsn,
                        SOVA_TEST_QUALIFICATION_ARTIFACTS=str(args.artifacts.resolve()))
+            env.update(witness_env)
             if args.suite == "arrivals":
                 env["SOVA_TEST_POSTGRES_REPLICATION_CONNINFO"] = make_conninfo(
                     host="localhost", hostaddr="127.0.0.1", user="postgres", connect_timeout=2,
@@ -675,6 +692,13 @@ def main():
                                        "--junitxml=" + str(args.artifacts.resolve() / "results.xml")],
                                       cwd=root, env=env, check=False).returncode
                 report["pytest_exit_code"] = code
+                if code == 0 and args.local_object_witness:
+                    result = ElementTree.parse(args.artifacts / "results.xml")
+                    completed = [test.get("name") for test in result.findall(".//testcase")
+                                 if all(test.find(outcome) is None for outcome in ("skipped", "failure", "error"))]
+                    if "test_a_restored_authority_database_is_caught_by_the_locked_witness" not in completed:
+                        raise RuntimeError("Object Lock run did not execute the database restore control")
+                    report["object_lock_restore_control_checked"] = True
                 if code == 0 and args.suite == "control-restore":
                     raw = (args.artifacts / "control-restore.json").read_bytes()
                     restored = json.loads(raw)
