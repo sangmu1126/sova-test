@@ -30,6 +30,8 @@ def main(argv=None):
     add_commands(commands)
     from sova.interfaces.security_intake import add_commands as add_intake_commands
     add_intake_commands(commands)
+    from sova.interfaces.security_image_scan import add_command as add_scan_command
+    add_scan_command(commands)
     commands.add_parser(
         "service-contract-example",
         help="Print synthetic service requirements; no registration or live resources",
@@ -190,6 +192,9 @@ def main(argv=None):
         if args.command == "security-intake-plan":
             from sova.interfaces.security_intake import run as run_intake
             return run_intake(args, now)
+        if args.command == "security-project-debian-python-scan":
+            from sova.interfaces.security_image_scan import run as run_image_scan
+            return run_image_scan(args, now)
         if args.command.startswith("security-program-"):
             from sova.interfaces.security_program import run
             return run(args, now)

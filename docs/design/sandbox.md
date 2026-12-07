@@ -94,3 +94,11 @@ TLS PostgreSQL 등록·승인·효과 원장을 통해 전용 kind의 Deployment
 원본 스캔과 검사 결과는 `local-dev-records/sova-scanner-correction-20261207-ISpIUw/typed-reassessment.json`을 참고한다.
 
 앞선 실행은 동일 요청 ID 재사용으로 거부됐고, 다음 실행에서는 적용 후 Kubernetes 읽기 연결이 끊겨 미확인 상태로 끝났다. 복구 요청에는 새 ID를 쓰고, 인증·정책 응답은 그대로 실패 처리하면서 전송 중 끊긴 읽기만 제한 시간 안에서 다시 확인한다. 변경 명령의 재실행은 허용하지 않는다.
+
+### Debian·Python 앱 이미지의 오프라인 검사
+
+`sova security-project-debian-python-scan --registration <경로> --output <새 파일>`은 독립 CycloneDX SBOM과 Trivy 결과를 같은 단일 플랫폼 OCI 이미지에 결속한다. 등록에는 OCI 경로, 아키텍처, manifest digest, Debian 버전, `sbom`·`report`의 `{file, sha256}`, `database`의 파일·SHA-256·메타데이터 핀을 넣는다. `profile`에는 스캐너 버전·DB 지문·패키지 범위·예외 설정·심각도 목록을, `inventory`에는 적용 범위·revision·소스와 설정 지문·수집 주체·관측과 만료·범위를 넣는다. 입력과 출력은 소유자 전용 파일을 사용한다.
+
+Debian의 epoch·버전·릴리스와 Python 패키지 버전을 각각 대조한다. 등록에서 빠진 패키지, 다른 이미지 레이어, 분류되지 않은 대상 또는 예외로 수정한 결과는 거부한다. 결과에는 알려지지 않은 심각도의 발견을 유지하고, 등록한 인벤토리의 검증 범위를 그대로 반영한다. 이 명령은 로컬 관측 파일을 쓰며 별도 검토·서명과 승인·배포는 기존 절차를 따른다. [Trivy 이미지 검사 옵션](https://trivy.dev/docs/latest/guide/references/configuration/cli/trivy_image/) · [Trivy 오프라인 실행](https://trivy.dev/docs/v0.56/advanced/air-gap/)
+
+로컬 ARM64 Python 이미지의 레이어에서 Debian 87개·Python 1개 패키지를 독립 추출했다. 외부 통신을 차단한 Trivy 0.76.2의 결과와 88개가 모두 일치했다. 결과에는 HIGH 55건, MEDIUM 114건, LOW 92건, UNKNOWN 12건이 포함됐다. 실제 CLI가 소유자 전용 관측 파일을 생성했고, 보고서 지문이 다른 등록은 출력 없이 거부했다. CLI 결과 지문은 `868e9afd19c576456a1d7554f3a0f97335919e2f9177756bffd65245f9c8fdf6`이다. 원문은 `local-dev-records/sova-layered-image-scan-20261208-OcT88g`에 있다.

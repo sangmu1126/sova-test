@@ -8,7 +8,7 @@ from sova.adapters.sandbox.harbor import review_exported_harbor_candidate
 from sova.domain.contracts import ContractError, ResourceScope
 from sova.domain.sandbox import SandboxRequest
 from sova.adapters.sandbox.oci_image import image_identity
-from sova.adapters.sandbox.trivy_image import project_go_scan, verify_scratch_go_scan
+from sova.adapters.sandbox.trivy_image import project_debian_python_scan, project_go_scan, verify_scratch_go_scan
 from sova_security.domain.assessment import AssetInventory, Component, Coverage, ScannerProfile, Severity
 
 
@@ -148,3 +148,45 @@ def test_scanner_advisories_require_registered_go_packages_and_keep_coverage(tmp
     finding["InstalledVersion"] = "v1.27.4"
     with pytest.raises(ContractError, match="findings do not match"):
         project()
+
+
+@pytest.mark.parametrize("case", ["good", "missing-python", "changed-deb-epoch", "foreign-finding", "suppressed"])
+def test_layered_scan_requires_exact_os_and_application_package_evidence(tmp_path, layout, now, case):
+    manifest, config, _ = layout
+    inventory = AssetInventory(
+        ResourceScope("tenant", "app", "source", "image"), "revision-one", "1" * 64, manifest["digest"][7:],
+        "2" * 64, "3" * 64, "collector", Coverage.PARTIAL,
+        (Component("apt-runtime", "apt", "1:2.0-3", "deb"), Component("python-lib", "library", "1.0", "pypi")),
+        now - timedelta(seconds=1), now + timedelta(minutes=2),
+    )
+    profile = ScannerProfile("trivy", "0.76.2", "a" * 64, True, False, case == "suppressed", tuple(Severity))
+    finding = {"VulnerabilityID": "TEST-FINDING", "PkgName": "apt", "InstalledVersion": "1:2.0-3", "Severity": "UNKNOWN"}
+    deb = {"Name": "apt", "Version": "2.0", "Epoch": 1, "Release": "3"}
+    results = [{"Target": "fixture", "Class": "os-pkgs", "Type": "debian", "Packages": [deb], "Vulnerabilities": [finding]},
+               {"Target": "Python", "Class": "lang-pkgs", "Type": "python-pkg", "Packages": [{"Name": "library", "Version": "1.0"}]}]
+    if case == "missing-python":
+        results.pop()
+    if case == "changed-deb-epoch":
+        deb["Epoch"] = 2
+    if case == "foreign-finding":
+        finding["PkgName"] = "library"
+    document = {"SchemaVersion": 2, "CreatedAt": now.isoformat(), "Trivy": {"Version": "0.76.2"},
+                "ArtifactType": "container_image", "Metadata": {"ImageID": config["digest"],
+                    "DiffIDs": ["sha256:" + "1" * 64], "OS": {"Family": "debian", "Name": "13.7"}}, "Results": results}
+    database = json.dumps({"Version": 2, "UpdatedAt": (now - timedelta(hours=1)).isoformat(),
+                           "NextUpdate": (now + timedelta(days=1)).isoformat()}).encode()
+    report = json.dumps(document).encode()
+
+    def project():
+        return project_debian_python_scan(tmp_path, inventory=inventory, profile=profile,
+            database_content_sha256=profile.database_digest, debian_version="13.7", architecture="arm64",
+            manifest_digest=manifest["digest"], report=report, report_digest=hashlib.sha256(report).hexdigest(),
+            database_metadata=database, database_digest=hashlib.sha256(database).hexdigest(), now=now)
+
+    if case == "good":
+        result = project()
+        assert result.coverage == Coverage.PARTIAL and result.valid_until == inventory.valid_until
+        assert len(result.findings) == 1 and result.findings[0].severity == Severity.UNKNOWN
+    else:
+        with pytest.raises(ContractError):
+            project()
