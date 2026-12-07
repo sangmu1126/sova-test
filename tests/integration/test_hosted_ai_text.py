@@ -421,7 +421,9 @@ def test_local_dispatch_reaches_the_registered_model_once(postgres_database, tmp
     before = completion_counter()
     with TestClient(app) as api:
         headers = {"authorization": "local-synthetic-test"}
-        route = api.get(live_url, headers=headers).json()
+        registered = api.get(live_url, headers=headers)
+        assert registered.status_code == 200, registered.text
+        route = registered.json()
         body = {"request_id": "local-inference", "text": prompt,
                 **{field: route[field] for field in ("deployment_revision", "policy_digest")}}
         denied = json.loads(json.dumps(good))
@@ -501,7 +503,9 @@ def test_local_model_quality_for_synthetic_ticket_classification(postgres_databa
     results = []
     with TestClient(create_app(ControlPlane(connect, settings=None, clock=lambda: now), lambda _: actor, ai_text=local)) as api:
         headers = {"authorization": "local-synthetic-classification"}
-        route = api.get(url, headers=headers).json()
+        registered = api.get(url, headers=headers)
+        assert registered.status_code == 200, registered.text
+        route = registered.json()
         binding = {field: route[field] for field in ("deployment_revision", "policy_digest")}
         for index, (text, label) in enumerate(cases):
             case = f"ticket-{index + 1}"

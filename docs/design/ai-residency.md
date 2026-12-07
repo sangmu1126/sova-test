@@ -86,8 +86,9 @@ PostgreSQL은 같은 앱의 요청 ID를 한 번만 예약한다. 재전송, 리
 | Qwen2.5 0.5B, 로컬 컨테이너 | 5/6 | 1/6 | 미달 |
 | Qwen2.5 1.5B, 로컬 컨테이너 | 0/6 | 0/6 | 기한 초과 |
 | Qwen2.5 1.5B, 로컬 Mac Metal | 6/6 | 3/6 | 미달 |
+| Qwen2.5 7B, 로컬 Mac Metal | 6/6 | 5/6 | 합성 기준 충족 |
 
-Metal 실행은 로컬 TLS와 프로세스 외부 연결 차단을 사용했고 응답 시간은 약 0.30~1.02초였다. 요청 한도는 정상 작동했다. 네 실행 모두 분류 품질과 고객 데이터 위치 자격을 발급하지 않았다. 원본은 `local-dev-records/sova-llama-cpp-20261207/trial-quality-c`, `sova-qwen-cpu-20261207`과 `sova-llama-metal-20261207/native-b`에 있다. [Qwen 고정 모델 리비전](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/blob/dd26da440ef0330c47919d1ecae0966d24022222/qwen2.5-1.5b-instruct-q4_k_m.gguf) · [llama.cpp b13026](https://github.com/ggml-org/llama.cpp/releases/tag/b13026)
+Metal 실행은 로컬 TLS와 프로세스의 외부 IPv4·IPv6 연결 차단을 사용했다. 7B 실행의 응답 시간은 약 0.72~1.30초였으며 일곱 번째 요청은 차단됐다. 고정 주제 6건 중 5건에 대한 합격 기준이다. 고객 품질 또는 데이터 위치 자격은 발급하지 않았다. 앞선 7B 초기 실행에서는 전용 DB 준비 시간과 비공개 파일의 모드·경로 검증에서 중단됐고 설정을 바로잡은 뒤에 모델 요청을 비교했다. 원본은 `local-dev-records/sova-llama-cpp-20261207/trial-quality-c`, `sova-qwen-cpu-20261207`, `sova-llama-metal-20261207/native-b`, `sova-qwen-7b-metal-20261207/native-d`에 있다. [Qwen 7B 고정 모델 리비전](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF/commit/293ca9a10157b0e5fc5cb32af8b636a88bede891) · [llama.cpp b13026](https://github.com/ggml-org/llama.cpp/releases/tag/b13026)
 
 추가 호출은 별도 승인을 받은 뒤에만 실행한다. [옵트인 실환경 시험](../../tests/integration/test_bedrock_text_personal_live.py)은 정확한 개인 계정, 전용 PostgreSQL, 비공개 시도 파일, 보존된 목적지 리전 목록을 요구한다. 시도 파일은 최초 전송 직전에 생성하며 같은 파일을 쓰는 실행은 다시 전송하지 않는다.
 
