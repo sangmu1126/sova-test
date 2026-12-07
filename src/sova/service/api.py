@@ -144,6 +144,12 @@ def create_app(plane, authenticate, *, ready=lambda: True, operational_reads=Non
             raise NotFound("No approved AI text routes are configured")
         return ai_text.describe(who, ResourceScope(who.tenant_id, application, environment, endpoint))
 
+    @app.get("/v1/tenants/{tenant}/applications/{application}/environments/{environment}/ai/{endpoint}/receipt")
+    def ai_receipt(application: str, environment: str, endpoint: str, request_id: str, who=Depends(principal)):
+        if ai_text is None:
+            raise NotFound("No AI receipt store is configured")
+        return ai_text.receipt(who, ResourceScope(who.tenant_id, application, environment, endpoint), request_id)
+
     @app.post("/v1/tenants/{tenant}/applications/{application}/environments/{environment}/ai/{endpoint}")
     def ai_complete(application: str, environment: str, endpoint: str, body: dict = Body(...),
                     who=Depends(principal)):

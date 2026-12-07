@@ -60,6 +60,7 @@ MIGRATIONS = (
     "postgres_harbor_patch_registration_v1.sql",
     "postgres_ai_text_validation_v1.sql",
     "postgres_program_evidence_barrier_v1.sql",
+    "postgres_ai_dispatch_environment_v1.sql",
 )
 # (table, columns) the runtime role may UPDATE; None means the whole row.
 RUNTIME_UPDATES = (

@@ -130,6 +130,14 @@ class HostedTextAI:
                 "deployment_revision": binding.endpoint.deployment_revision, "purpose": binding.purpose,
                 "valid_until": min(binding.policy.valid_until, binding.endpoint.valid_until).isoformat()}
 
+    def receipt(self, principal, scope, request_id):
+        if Role.AUDITOR not in principal.roles or principal.tenant_id != scope.tenant_id:
+            raise Forbidden("AI receipt requires the tenant's auditor role")
+        result = self.ledger.read_receipt(scope, request_id)
+        if result is None:
+            raise NotFound("No reservation in this AI endpoint scope")
+        return result
+
     def complete(self, principal, scope, body):
         _exact(body, "request_id deployment_revision policy_digest text")
         binding, limit = self._binding(principal, scope)

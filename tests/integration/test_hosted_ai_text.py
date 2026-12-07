@@ -163,6 +163,21 @@ def test_authenticated_route_checks_residency_tls_and_at_most_once_dispatch(
         assert result.json()["response"] == "합성 상담 요약"
         assert "합성" not in str(result.json()["receipt"])
         validated_at = result.json()["receipt"]["validated_at"]
+        auditor = {"authorization": "no-role"}
+        receipt_url = URL + "/receipt"
+        first_id = {"request_id": "case-first"}
+        assert api.get(receipt_url, params=first_id, headers=headers).status_code == 403
+        receipt = api.get(receipt_url, params=first_id, headers=auditor)
+        assert receipt.status_code == 200 and receipt.headers["cache-control"] == "no-store"
+        assert receipt.json()["state"] == "validated" and receipt.json()["validated_at"] == validated_at
+        assert receipt.json()["delivery_confirmed"] is False and "합성" not in receipt.text
+        assert receipt.json()["policy_digest"] == first["policy_digest"]
+        for wrong in (receipt_url.replace(f"/{APP}/", "/other-app/"),
+                      receipt_url.replace(f"/{ENV}/", "/other-environment/"),
+                      receipt_url.replace(f"/{ROUTE}/", "/other-endpoint/")):
+            assert api.get(wrong, params=first_id, headers=auditor).status_code == 404
+        assert api.get(receipt_url.replace(TENANT, "another-tenant"), params=first_id, headers=auditor).status_code == 403
+        assert api.get(receipt_url, params={"request_id": "case-denied"}, headers=auditor).status_code == 404
         assert api.post(URL, json=first, headers=headers).status_code == 409
         assert len(calls) == 1 and calls[0][0] == "/v1/chat/completions"
         assert calls[0][2]["max_tokens"] == 32 and "tools" not in calls[0][2]
@@ -171,6 +186,9 @@ def test_authenticated_route_checks_residency_tls_and_at_most_once_dispatch(
         assert api.post(URL, json=second, headers=headers).status_code == 422
         assert api.post(URL, json=second, headers=headers).status_code == 409
         assert api.post(URL, json=body("case-over-limit"), headers=headers).status_code == 422
+        unresolved = api.get(receipt_url, params={"request_id": "case-uncertain"}, headers=auditor)
+        assert unresolved.status_code == 200 and unresolved.json()["state"] == "reserved"
+        assert unresolved.json()["validated_at"] is None and unresolved.json()["delivery_confirmed"] is False
         assert len(calls) == 2
         doc["daily_dispatch_limit"] = 3
         save()
