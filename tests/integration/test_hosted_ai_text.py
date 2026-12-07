@@ -257,6 +257,81 @@ def test_local_dispatch_reaches_the_registered_model_once(postgres_database, tmp
             file.write("\n")
 
 
+@pytest.mark.postgres_tls
+def test_local_model_quality_for_synthetic_ticket_classification(postgres_database, tmp_path, now):
+    import time
+
+    config_path = os.environ.get("SOVA_TEST_LOCAL_MODEL_CONFIG")
+    if not config_path or os.environ.get("SOVA_TEST_LOCAL_MODEL_QUALITY") != "1":
+        pytest.skip("Opt in to quality evaluation with an isolated, run-owned local model")
+    config = json.loads(private_text(config_path))
+    transport, provider = config["transport"], config.get("provider", "vllm")
+    endpoint = urlsplit(transport["origin"])
+    assert endpoint.scheme == "https" and endpoint.hostname in ("localhost", "127.0.0.1")
+    assert endpoint.path == "" and endpoint.port and not endpoint.username and not endpoint.fragment and not endpoint.query
+    cases = (
+        ("Password reset link expired", "login"),
+        ("My account sign in stopped working", "login"),
+        ("I was charged twice for my order", "billing"),
+        ("Please send a copy of my invoice", "billing"),
+        ("What time is telephone support open?", "other"),
+        ("How do I change my display language?", "other"),
+    )
+    prefix = "Classify the ticket as login, billing, or other. Reply with exactly one lowercase label. Ticket: "
+    dataset = hashlib.sha256(json.dumps({"instructions": prefix, "cases": cases},
+                                        separators=(",", ":")).encode()).hexdigest()
+    tenant = "tenant-ai-quality"
+    document = route_document(transport, now, deployment_sha256=config["deployment_sha256"],
+                              evidence_sha256=config["evidence_sha256"], provider=provider, tenant=tenant)
+    document["daily_dispatch_limit"] = len(cases)
+    path = tmp_path / "quality-route.json"
+    path.write_text(json.dumps(document))
+    path.chmod(0o600)
+    dsn, role = postgres_database
+
+    def connect():
+        return psycopg.connect(dsn, user=role)
+
+    local = HostedTextAI(str(path), reserve=PostgresAIDispatch(connect).reserve, clock=lambda: now)
+    actor = Principal("caller", tenant, frozenset({Role.AI_INVOKER}))
+    url = f"/v1/tenants/{tenant}/applications/{APP}/environments/{ENV}/ai/{ROUTE}"
+    results = []
+    with TestClient(create_app(ControlPlane(connect, settings=None, clock=lambda: now), lambda _: actor, ai_text=local)) as api:
+        headers = {"authorization": "local-synthetic-classification"}
+        route = api.get(url, headers=headers).json()
+        binding = {field: route[field] for field in ("deployment_revision", "policy_digest")}
+        for index, (text, label) in enumerate(cases):
+            case = f"ticket-{index + 1}"
+            start = time.monotonic()
+            response = api.post(url, headers=headers,
+                                json=binding | {"request_id": case, "text": prefix + text})
+            ms = round((time.monotonic() - start) * 1000, 3)
+            result = response.json().get("response", "").strip() if response.status_code == 200 else ""
+            results.append({"case": case, "http_status": response.status_code, "elapsed_ms": ms,
+                            "correct": result == label, "valid_label": result in {"login", "billing", "other"}})
+        denied = api.post(url, headers=headers, json=binding | {"request_id": "over-budget", "text": prefix + cases[0][0]})
+
+    with connect() as conn:
+        conn.execute("SELECT set_config('sova.tenant_id', %s, true)", (tenant,))
+        stored = conn.execute("SELECT request_id,to_jsonb(d) FROM sova_control.ai_text_dispatches d ORDER BY request_id").fetchall()
+    correct = sum(item["correct"] for item in results)
+    all_returned = all(item["http_status"] == 200 for item in results)
+    accepted = all_returned and correct >= 5
+    if directory := os.environ.get("SOVA_TEST_QUALIFICATION_ARTIFACTS"):
+        dest = Path(directory) / "local-model-classification.json"
+        report = {"provider": provider, "dataset_sha256": dataset, "deployment_sha256": config["deployment_sha256"],
+                  "tested": len(cases), "correct": correct, "required_correct": 5, "customer_quality_qualified": False,
+                  "eligible_for_this_synthetic_task": accepted, "qualifies_residency": False, "cases": results,
+                  "budget_excess_status": denied.status_code, "durable_reservations": len(stored)}
+        with os.fdopen(os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as file:
+            json.dump(report, file, indent=2)
+            file.write("\n")
+    assert denied.status_code == 422
+    assert [row[0] for row in stored] == [item["case"] for item in results]
+    assert all(text not in repr(stored) for text, _ in cases)
+    assert accepted, "The registered local model did not meet this synthetic ticket task's threshold"
+
+
 def test_shared_application_reservation_does_not_replay_across_processes(postgres_database):
     from types import SimpleNamespace
 

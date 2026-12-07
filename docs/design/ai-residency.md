@@ -76,6 +76,19 @@ PostgreSQL은 같은 앱의 요청 ID를 한 번만 예약한다. 재전송, 리
 
 후속 시험에서 로컬 모델 HTTPS 요청 전체 시간을 최대 15초로 제한했다. 엔드포인트 증거의 남은 시간이 더 짧으면 그 시각에 중단한다. 실제 TLS 서버가 헤더를 보낸 뒤 본문을 지연시켰을 때 호출은 실패하고 PostgreSQL 예약이 남아 재전송을 막았다. 실제 로컬 모델을 포함한 22개 시험이 통과했다. 원문은 `local-dev-records/sova-llama-cpp-20261207/trial-c`에 있다.
 
+### 문서 분류 품질의 최소 시험
+
+동일한 인증 API와 PostgreSQL 예약을 통해 합성 고객지원 문장 6건을 고정 분류표로 시험했다. 합격 조건은 전체 응답과 정확한 분류 5건 이상이다. 일곱 번째 요청은 한도에서 거부된다. 결과에는 응답 상태·시간·정오만 남기고 입력과 출력 원문은 제외한다.
+
+| 실행 | HTTP 200 | 정확한 분류 | 판정 |
+| --- | ---: | ---: | --- |
+| SmolLM2 135M, 로컬 컨테이너 | 6/6 | 0/6 | 미달 |
+| Qwen2.5 0.5B, 로컬 컨테이너 | 5/6 | 1/6 | 미달 |
+| Qwen2.5 1.5B, 로컬 컨테이너 | 0/6 | 0/6 | 기한 초과 |
+| Qwen2.5 1.5B, 로컬 Mac Metal | 6/6 | 3/6 | 미달 |
+
+Metal 실행은 로컬 TLS와 프로세스 외부 연결 차단을 사용했고 응답 시간은 약 0.30~1.02초였다. 요청 한도는 정상 작동했다. 네 실행 모두 분류 품질과 고객 데이터 위치 자격을 발급하지 않았다. 원본은 `local-dev-records/sova-llama-cpp-20261207/trial-quality-c`, `sova-qwen-cpu-20261207`과 `sova-llama-metal-20261207/native-b`에 있다. [Qwen 고정 모델 리비전](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/blob/dd26da440ef0330c47919d1ecae0966d24022222/qwen2.5-1.5b-instruct-q4_k_m.gguf) · [llama.cpp b13026](https://github.com/ggml-org/llama.cpp/releases/tag/b13026)
+
 추가 호출은 별도 승인을 받은 뒤에만 실행한다. [옵트인 실환경 시험](../../tests/integration/test_bedrock_text_personal_live.py)은 정확한 개인 계정, 전용 PostgreSQL, 비공개 시도 파일, 보존된 목적지 리전 목록을 요구한다. 시도 파일은 최초 전송 직전에 생성하며 같은 파일을 쓰는 실행은 다시 전송하지 않는다.
 
 ## Azure Foundry 배포 선언 수집
