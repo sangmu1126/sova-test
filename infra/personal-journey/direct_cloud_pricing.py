@@ -9,11 +9,17 @@ import os
 from pathlib import Path
 import re
 
-from sova.service.direct_cloud_reads import PROFILES, _rates
+from sova.service.direct_cloud_reads import RATE_PROFILES, _rates
 
 AWS_PROFILE = {
     "regionCode": "ap-northeast-2", "instanceType": "t3.small", "operatingSystem": "Linux",
     "tenancy": "Shared", "preInstalledSw": "NA", "capacitystatus": "Used", "operation": "RunInstances",
+}
+AZURE_PROFILE = {
+    "armRegionName": "koreacentral", "armSkuName": "Standard_D2as_v5",
+    "skuName": "Standard_D2as_v5", "productName": "Virtual Machines Dasv5 Series",
+    "meterId": "5e632418-e627-5399-9d74-54bacca85db2", "currencyCode": "USD",
+    "serviceName": "Virtual Machines", "unitOfMeasure": "1 Hour", "type": "Consumption",
 }
 
 
@@ -39,7 +45,7 @@ def aws_price(catalog, now):
 def gcp_price(snapshot, now):
     observed = datetime.fromisoformat(snapshot["retrieved_at"])
     headings, cells = snapshot["heading"], snapshot["values"]
-    if (snapshot["url"] != PROFILES["gcp"][2].split("#", 1)[0]
+    if (snapshot["url"] != RATE_PROFILES["gcp"][2].split("#", 1)[0]
             or snapshot["region"] != "Seoul (asia-northeast3)" or not observed <= now
             or len(headings) != len(cells) or len(cells) < 4
             or cells[:3] not in (["e2-small", "2", "2GiB"], ["e2-small", "2", "2 GiB"])):
@@ -52,32 +58,63 @@ def gcp_price(snapshot, now):
     return match[1], observed
 
 
+def azure_price(catalog, observed):
+    items = catalog.get("Items") if type(catalog) is dict else None
+    if (type(items) is not list or not 1 <= len(items) <= 1000 or catalog.get("NextPageLink") is not None
+            or type(catalog.get("Count")) is not int or catalog["Count"] != len(items)):
+        raise ValueError("One complete Azure retail price response required")
+    matches = {}
+    for row in items:
+        if type(row) is not dict or any(row.get(key) != expected for key, expected in AZURE_PROFILE.items()):
+            continue
+        price, minimum = row.get("retailPrice"), row.get("tierMinimumUnits")
+        if (row.get("isPrimaryMeterRegion") is not True or type(minimum) not in (Decimal, int) or minimum != 0
+                or type(price) not in (Decimal, int) or type(row.get("unitPrice")) not in (Decimal, int)
+                or not Decimal(price).is_finite() or not 0 < price < 1000 or price != row["unitPrice"]
+                or row.get("reservationTerm") is not None):
+            raise ValueError("Invalid Azure pay-as-you-go meter terms")
+        effective = datetime.fromisoformat(row["effectiveStartDate"])
+        if effective.tzinfo is None or effective in matches:
+            raise ValueError("Azure meter effective time must be unambiguous")
+        matches[effective] = price
+    eligible = [date for date in matches if date <= observed]
+    if not eligible:
+        raise ValueError("Registered Azure meter has no current hourly price")
+    return matches[max(eligible)]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aws", type=Path)
     parser.add_argument("--gcp", type=Path)
+    parser.add_argument("--azure", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    if args.aws is None and args.gcp is None:
+    if args.aws is None and args.gcp is None and args.azure is None:
         parser.error("Supply at least one independently captured provider source")
     os.umask(0o077)
     now = datetime.now(UTC)
     dates = []
     rows = []
-    for provider, path in (("aws", args.aws), ("gcp", args.gcp)):
+    for provider, path in (("aws", args.aws), ("gcp", args.gcp), ("azure", args.azure)):
         if path is None:
             continue
         with path.open("rb") as file:
             source = file.read(1_048_577)
         if len(source) > 1_048_576:
             raise ValueError("Public price source exceeds the bound")
-        decoded = json.loads(source)
+        decoded = json.loads(source, parse_float=Decimal if provider == "azure" else float)
         captured = datetime.fromtimestamp(path.stat().st_mtime, UTC)
-        hourly, observed = (aws_price(decoded, captured), captured) if provider == "aws" else gcp_price(decoded, now)
+        if provider == "aws":
+            hourly, observed = aws_price(decoded, captured), captured
+        elif provider == "azure":
+            hourly, observed = azure_price(decoded, captured), captured
+        else:
+            hourly, observed = gcp_price(decoded, now)
         if not observed <= now:
             raise ValueError("Future price observation")
         dates.append(observed)
-        region, machine, url = PROFILES[provider]
+        region, machine, url = RATE_PROFILES[provider]
         rows.append({
             "provider": provider, "region": region, "machine": machine,
             "hourly_usd": format(Decimal(hourly).normalize(), "f"),

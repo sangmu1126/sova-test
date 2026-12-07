@@ -6,6 +6,7 @@ import {
 import type { BillingFrame, PeriodicFrame } from "./CloudOperations";
 
 export type Provider = "aws" | "gcp";
+type RateProvider = Provider | "azure";
 type Phase = "before" | "after_cutover" | "after_failback";
 export type Frame = {
   state: "fresh" | "historical" | "unavailable";
@@ -23,7 +24,7 @@ type Window = {
   response_p95_ms: number | null;
 };
 type Rate = {
-  provider: Provider;
+  provider: RateProvider;
   region: string;
   machine: string;
   hourly_usd: string;
@@ -44,14 +45,20 @@ const providers: Record<Provider, string> = {
   aws: "AWS EC2",
   gcp: "GCP Compute Engine",
 };
+const rateProviders: Record<RateProvider, string> = {
+  ...providers,
+  azure: "Azure VM",
+};
 const phases: Record<Phase, string> = {
   before: "이전 전",
   after_cutover: "이전 후",
   after_failback: "복귀 후",
 };
-const sources: Record<Provider, string> = {
+const sources: Record<RateProvider, string> = {
   aws: "https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/price-changes.html",
   gcp: "https://cloud.google.com/products/compute/pricing/general-purpose#e2-shared-core-machine-types",
+  azure:
+    "https://learn.microsoft.com/en-us/rest/api/cost-management/retail-prices/azure-retail-prices",
 };
 const rows = Object.keys(providers) as Provider[];
 const validState = (frame?: Frame) =>
@@ -97,11 +104,12 @@ export function checkDirectCloud(input: unknown): DirectCloud {
     value.public_compute.state !== "unavailable" &&
     (value.public_compute.hours !== 730 ||
       !Array.isArray(rates) ||
-      rates.length > 2 ||
+      rates.length < 1 ||
+      rates.length > 3 ||
       new Set(rates.map((r) => r.provider)).size !== rates.length ||
       rates.some(
         (r) =>
-          !rows.includes(r.provider) ||
+          !Object.hasOwn(rateProviders, r.provider) ||
           r.source_url !== sources[r.provider] ||
           !/^\d+\.\d{1,12}$/.test(r.hourly_usd) ||
           Number(r.hourly_usd) <= 0 ||
@@ -140,6 +148,11 @@ export function DirectCloudPanel({
   const windows =
     monitoring.state === "unavailable" ? [] : monitoring.windows || [];
   const rates = pricing.state === "unavailable" ? [] : pricing.rates || [];
+  const rateRows: RateProvider[] = rates.some(
+    (rate) => rate.provider === "azure",
+  )
+    ? [...rows, "azure"]
+    : rows;
   const observedRoutes = (Object.keys(phases) as Phase[]).map((phase) => ({
     phase,
     observed: windows.filter((w) => w.kind === "orders" && w.phase === phase),
@@ -239,11 +252,11 @@ export function DirectCloudPanel({
           </tr>
         </thead>
         <tbody>
-          {rows.map((provider) => {
+          {rateRows.map((provider) => {
             const rate = rates.find((r) => r.provider === provider);
             return (
               <tr key={provider}>
-                <td>{providers[provider]}</td>
+                <td>{rateProviders[provider]}</td>
                 <td>{rate?.machine ?? "미확인"}</td>
                 <td>{rate?.hourly_usd ?? "미확인"}</td>
                 <td>

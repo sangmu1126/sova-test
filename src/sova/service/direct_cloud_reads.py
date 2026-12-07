@@ -13,6 +13,9 @@ PROFILES = {
     "aws": ("ap-northeast-2", "t3.small", "https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/price-changes.html"),
     "gcp": ("asia-northeast3", "e2-small", "https://cloud.google.com/products/compute/pricing/general-purpose#e2-shared-core-machine-types"),
 }
+RATE_PROFILES = PROFILES | {
+    "azure": ("koreacentral", "Standard_D2as_v5", "https://learn.microsoft.com/en-us/rest/api/cost-management/retail-prices/azure-retail-prices"),
+}
 PHASES = ("before", "after_cutover", "after_failback")
 HOURS = 730
 
@@ -77,15 +80,15 @@ def _rates(raw):
     _keys(raw, "version observed_at kind currency rates")
     if raw["kind"] != "public_vm_hourly_rates" or raw["currency"] != "USD":
         raise ContractError("Expected USD public compute rates")
-    if type(raw["rates"]) is not list or len(raw["rates"]) > len(PROFILES):
+    if type(raw["rates"]) is not list or not 1 <= len(raw["rates"]) <= len(RATE_PROFILES):
         raise ContractError("Bounded provider rate list required")
     found = {}
     for row in raw["rates"]:
         _keys(row, "provider region machine hourly_usd source_url source_sha256")
         provider = row["provider"]
-        if provider not in PROFILES or provider in found or (
+        if provider not in RATE_PROFILES or provider in found or (
             row["region"], row["machine"], row["source_url"]
-        ) != PROFILES[provider]:
+        ) != RATE_PROFILES[provider]:
             raise ContractError("Unrecognized direct-cloud rate profile")
         price = row["hourly_usd"]
         if type(price) is not str or not re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,12}", price):
@@ -94,8 +97,9 @@ def _rates(raw):
         if not item.amount:
             raise ContractError("A missing public rate is not zero")
         found[provider] = {**row, "compute_730h_usd": format(item.amount * HOURS, "f")}
+    expected = RATE_PROFILES if "azure" in found else PROFILES
     return {"currency": "USD", "hours": HOURS, "rates": list(found.values()),
-            "missing_providers": sorted(PROFILES.keys() - found.keys()), "complete_tco": False}
+            "missing_providers": sorted(expected.keys() - found.keys()), "complete_tco": False}
 
 
 def _billing(raw, scope, run_id):

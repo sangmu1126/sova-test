@@ -93,3 +93,8 @@ AWS는 [Price List](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2
 출발지·목적지의 `GET /health` 200 표본을 실제 OpenTelemetry Collector가 별도 Prometheus 저장소로 보냈다. 저장소를 재시작한 뒤 재시작 전의 동일 시각으로 조회하여 환경별 시계열과 값이 유지되는 것을 확인했다. 인증서가 없거나 허용 SAN이 없는 주체는 TLS에서 거부됐다. 이 구성에서는 운영자가 지정한 단일 테넌트 경계로 인증서를 제한한다. 로그·trace 기반 이벤트는 별도 PostgreSQL에 보존한다.
 
 12월 7일 통합 시험은 29개가 통과했고 전용 PostgreSQL·네트워크를 정리했다. 동시에 실행된 스위트에서 시계 표본 두 개가 DB 연결 시간 초과로 누락되어 해당 실행의 시계 검증은 실패했다. 기존 공식 arm64 이미지에서 Trivy가 HIGH 2개, MEDIUM 4개, UNKNOWN 2개 항목을 보고했다. 고정 소스와 갱신된 모듈로 다시 빌드한 시험 이미지는 같은 데이터베이스에서 발견 항목 0개였다. 이는 해당 스캔의 결과다. 시험 원문은 `local-dev-records/sova-otel-storage-20261207-prom-minimal`, 빌드·스캔은 `local-dev-records/sova-prometheus-20261207`에 보존했다. [실행 구성 및 범위](../../deploy/observability/metrics/README.md)
+## Azure의 공개 컴퓨팅 단가
+
+2026년 12월 7일 Microsoft 공개 Retail Prices API에서 Korea Central의 `Standard_D2as_v5` 항목을 조회했다. Linux 계열 기본 시간제 미터를 상품·리전·미터 ID로 고정해, 같은 목록의 Windows·Spot·Low Priority 항목을 사용하지 않는다. 기본 컴퓨팅은 시간당 0.106 USD이며, 730시간 가정은 77.38 USD다. 공개 단가는 견적 입력으로 보존한다. 청구 귀속·데이터 전송·저장·약정·운영 비용은 별도 항목이다. [Azure Retail Prices API](https://learn.microsoft.com/en-us/rest/api/cost-management/retail-prices/azure-retail-prices)
+
+기존 `direct_cloud_pricing.py --azure <수집한 응답>`으로 가격과 응답 파일 지문을 생성한다. 미터가 없거나 응답 일부만 확보한 경우 해당 단가는 미확인으로 남긴다. 콘솔은 이 단가를 기존 공개 컴퓨팅 표에 표시한다. AWS·GCP 운영 HTTP 횡단 관측이나 Azure 실제 청구 범위는 이 등록으로 바뀌지 않는다. 수집 원문과 정규화 결과는 `local-dev-records/sova-azure-retail-{sample,report}-20261207.json`에 있다.
