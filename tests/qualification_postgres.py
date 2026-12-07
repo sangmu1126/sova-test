@@ -33,6 +33,13 @@ import psycopg
 from psycopg.conninfo import make_conninfo
 
 
+INTAKE_LOAD_PROFILES = {
+    "baseline": (120, 0.75),
+    "moderate": (360, 0.25),
+    "high": (720, 0.125),
+}
+
+
 def certificates(directory, *, valid_until=None, peer_hostname=None):
     now = datetime.now(UTC)
     expires = valid_until or now + timedelta(days=1)
@@ -188,6 +195,8 @@ def main():
                         help="Use the production PostgreSQL catalog's administrative connection pool for isolated order arrivals")
     parser.add_argument("--intake-control-pool", action="store_true",
                         help="Reuse tenant-scoped control-plane sessions in addition to the handoff admin pool")
+    parser.add_argument("--intake-load-profile", choices=INTAKE_LOAD_PROFILES,
+                        help="Select a fixed offered load for the isolated logical order intake test")
     parser.add_argument("--case-filter", help="Select a named case within the suite; the run records the selection")
     parser.add_argument("--aws-recovery-artifacts", type=Path,
                         help="Opt in to one disposable personal AWS host failure using a new private directory")
@@ -229,6 +238,8 @@ def main():
         parser.error("Independent workers and administrative pooling require the isolated logical order intake case")
     if args.intake_control_pool and not args.intake_admin_pool:
         parser.error("The control pool comparison requires the administrative pool")
+    if args.intake_load_profile and not (args.independent_dispatchers and args.intake_control_pool):
+        parser.error("Fixed-load comparison requires the independent workers and both connection pools")
     witness_env = {}
     if args.local_object_witness:
         names = ("SOVA_TEST_S3_ENDPOINTS", "SOVA_TEST_S3_ROOT", "SOVA_TEST_S3_WRITERS")
@@ -284,6 +295,8 @@ def main():
     report = {"run_id": run, "image_id": args.image, "shared_environment_used": False,
               "qualification_issued": False, "network_created": False, "container_created": False,
               "suite": args.suite, "http_mode": args.http_mode, "case_filter": args.case_filter}
+    if args.intake_load_profile:
+        report["intake_load_profile"] = args.intake_load_profile
     # The worker regression fixtures leave their many tiny databases for the
     # run-owned container to dispose of. Account for template DBs and WAL, not
     # only business rows; never reset a shared database to make room.
@@ -804,6 +817,8 @@ def main():
                 env["SOVA_TEST_INTAKE_ADMIN_POOL"] = "1"
             if args.intake_control_pool:
                 env["SOVA_TEST_INTAKE_CONTROL_POOL"] = "1"
+            if args.intake_load_profile:
+                env["SOVA_TEST_INTAKE_LOAD_PROFILE"] = args.intake_load_profile
             if args.local_harbor_runtime:
                 env.update(SOVA_TEST_LOCAL_HARBOR_RUNTIME=str(args.local_harbor_runtime.resolve()),
                            DOCKER_CONTEXT=os.environ.get("DOCKER_CONTEXT", ""))
@@ -867,6 +882,12 @@ def main():
                                 raise RuntimeError("The administrative connection pool was not exercised")
                             if args.intake_control_pool and outcomes.get("handoff_control_pool") is not True:
                                 raise RuntimeError("The tenant-scoped control plane connection pool was not exercised")
+                            if args.intake_load_profile and (
+                                outcomes.get("load_profile") != args.intake_load_profile
+                                or outcomes.get("scheduled") != INTAKE_LOAD_PROFILES[args.intake_load_profile][0]
+                                or outcomes.get("offered_schedule_met") is not True
+                            ):
+                                raise RuntimeError("The requested independent offered load was not exercised")
                             if (not all(outcomes.get(key) is True for key in required)
                                     or outcomes.get("handoff_state", outcomes.get("cutover_state")) != "HANDOFF_COMPLETE"):
                                 raise RuntimeError(f"Independent intake evidence failed checks: {filename}")

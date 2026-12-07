@@ -247,8 +247,13 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
     route = Route(b["names"]["src"])
     tenant, run = handoff["tenant"], uuid4().hex
     scope = {"tenant_id": tenant, "run_id": run}
-    intake, _ = intake_roles(tenant, run, capacity=160, window=240)
-    dispatch, dispatch_role = intake_roles(tenant, run, dispatch=True)
+    from qualification_postgres import INTAKE_LOAD_PROFILES
+
+    profile = os.environ.get("SOVA_TEST_INTAKE_LOAD_PROFILE", "baseline")
+    count, interval = INTAKE_LOAD_PROFILES[profile]
+    capacity, completion_window = count + 40, 240
+    intake, _ = intake_roles(tenant, run, capacity=capacity, window=completion_window)
+    dispatch, dispatch_role = intake_roles(tenant, run, dispatch=True, capacity=capacity, window=completion_window)
     separate_dispatchers = independent and os.environ.get("SOVA_TEST_INDEPENDENT_DISPATCHERS") == "1"
     use_admin_pool = independent and os.environ.get("SOVA_TEST_INTAKE_ADMIN_POOL") == "1"
     ca, cert, key = tls_material(tmp_path)
@@ -258,7 +263,6 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
     states = {b["names"]["src"]: "source", b["names"]["tgt"]: "target"}
     tls = ssl.create_default_context(cafile=ca)
     before_cutover, fenced, accepted_under_fence = Event(), Event(), Event()
-    count, interval = 120, .75
 
     def while_fenced(step):
         if step == ("apply_final_changes" if independent else "copy_content"):
@@ -291,8 +295,11 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
                     if result in (None, "lease_lost"):
                         await asyncio.sleep(.2)
 
-            async def user_order(number):
+            loop = asyncio.get_running_loop()
+
+            async def user_order(number, offered_at):
                 started = time.monotonic()
+                launch_delay_ms = max(0, (loop.time() - offered_at) * 1000)
                 key = f"cutover-{number:03d}"
                 statuses = []
                 accepted_status = None
@@ -310,7 +317,8 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
                     except httpx.TransportError:
                         statuses.append(None)
                     await asyncio.sleep(.2 * (attempt + 1))
-                timings[key] = {"accepted": accepted_status is not None, "attempt_statuses": statuses}
+                timings[key] = {"accepted": accepted_status is not None, "attempt_statuses": statuses,
+                                "launch_delay_ms": round(launch_delay_ms, 2)}
                 if accepted_status is None:
                     return key, None
 
@@ -339,14 +347,14 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
                 timings[key]["unavailable_status_polls"] = unavailable_polls
                 return key, None
 
-            loop = asyncio.get_running_loop()
             running = None if separate_dispatchers else asyncio.create_task(dispatch_orders())
             try:
                 start = loop.time()
                 tasks = []
                 for n in range(count):
-                    await asyncio.sleep(max(0, start + interval * n - loop.time()))
-                    tasks.append(asyncio.create_task(user_order(n)))
+                    offered_at = start + interval * n
+                    await asyncio.sleep(max(0, offered_at - loop.time()))
+                    tasks.append(asyncio.create_task(user_order(n, offered_at)))
                 final = {key: result for key, result in await asyncio.gather(*tasks) if result is not None}
                 return timings, final
             finally:
@@ -368,13 +376,13 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
             token_path = tmp_path / "dispatch.token"
             token_path.touch(mode=0o600)
             token_path.write_text(service_token)
-            _, second_role = intake_roles(tenant, run, dispatch=True)
+            _, second_role = intake_roles(tenant, run, dispatch=True, capacity=capacity, window=completion_window)
             for number, role in enumerate((dispatch_role, second_role)):
                 config_path = tmp_path / f"dispatch-{number}.json"
                 config_path.touch(mode=0o600)
                 config_path.write_text(json.dumps({
                     "origin": origin, "ca_file": ca, "token_file": str(token_path), "tenant": tenant, "run": run,
-                    "intake": {"dsn_file": str(tmp_path / role), "capacity": 160, "window_seconds": 240},
+                    "intake": {"dsn_file": str(tmp_path / role), "capacity": capacity, "window_seconds": completion_window},
                 }))
                 log = stack.enter_context((tmp_path / f"worker-{number}.log").open("w"))
                 proc = subprocess.Popen(
@@ -397,7 +405,11 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
     write_pause_ms = (actual_activation - paused).total_seconds() * 1000 if actual_activation and paused else None
     waits = [timings[key]["completion_wait_ms"] for key in settled]
     first_valid = sum(item["attempt_statuses"][0] in (200, 202) for item in timings.values())
+    max_launch_delay = max((item["launch_delay_ms"] for item in timings.values()), default=None)
     summary = {"scheduled": count, "accepted": sum(item["accepted"] for item in timings.values()),
+               "load_profile": profile, "offered_interval_ms": round(interval * 1000),
+               "maximum_schedule_delay_ms": max_launch_delay,
+               "offered_schedule_met": len(timings) == count and max_launch_delay <= interval * 1000,
                "confirmed": len(settled), "independent_database_rows": len(rows),
                "matching_receipt_ids": settled == {key: order_id for key, (order_id, _) in rows.items()},
                "matching_committed_amounts": all(amount == Decimal("12.34") for _, amount in rows.values()),
