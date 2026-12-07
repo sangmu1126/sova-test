@@ -9,8 +9,16 @@ import sys
 import httpx
 
 
+def retry_delay(response, default):
+    value = response.headers.get("retry-after", "")
+    return min(4, max(1, int(value))) if value.isascii() and value.isdecimal() and len(value) <= 2 else default
+
+
 async def observe_intake(entry, *, tls, headers, count, interval, accepted, confirmed):
-    async with httpx.AsyncClient(verify=tls, trust_env=False, timeout=3) as visitor:
+    async with (
+        httpx.AsyncClient(verify=tls, trust_env=False, timeout=3, limits=httpx.Limits(max_connections=16)) as writer,
+        httpx.AsyncClient(verify=tls, trust_env=False, timeout=3, limits=httpx.Limits(max_connections=8)) as reader,
+    ):
         loop = asyncio.get_running_loop()
         timings = {}
 
@@ -21,7 +29,7 @@ async def observe_intake(entry, *, tls, headers, count, interval, accepted, conf
             admitted = None
             for attempt in range(3):
                 try:
-                    response = await visitor.post(
+                    response = await writer.post(
                         entry + "/order-intake", headers=headers | {"idempotency-key": key},
                         json={"customer": "load-test", "amount": "12.34"},
                     )
@@ -38,9 +46,12 @@ async def observe_intake(entry, *, tls, headers, count, interval, accepted, conf
                     } else "unknown")
                     if response.status_code != 503:
                         break
+                    paused = retry_delay(response, 1)
                 except httpx.TransportError:
                     statuses.append(None)
-                await asyncio.sleep(.2 * (attempt + 1))
+                    paused = 1
+                if attempt < 2:
+                    await asyncio.sleep(paused + (number % 11) / 50)
             timing = {
                 "accepted": admitted is not None, "attempt_statuses": statuses, "refusals": refused,
                 "launch_delay_ms": round(max(0, (started - offered_at) * 1000), 2),
@@ -54,22 +65,29 @@ async def observe_intake(entry, *, tls, headers, count, interval, accepted, conf
             acceptance_uri = admitted.headers["location"]
             deadline = started + 110
             unavailable_polls = 0
-            while loop.time() < deadline:
+            failed_polls = 0
+            pause = retry_delay(admitted, 1)
+            while deadline - loop.time() > pause:
+                await asyncio.sleep(pause)
                 try:
-                    response = await visitor.get(entry + acceptance_uri, headers=headers)
+                    response = await reader.get(entry + acceptance_uri, headers=headers)
                     if response.status_code == 200:
                         report = response.json()
+                        failed_polls = 0
+                        pause = retry_delay(response, 1)
                         if report["state"] in ("confirmed", "review"):
                             timing["completion_wait_ms"] = round((loop.time() - started) * 1000, 2)
                             timing["unavailable_status_polls"] = unavailable_polls
                             if report["state"] == "confirmed":
                                 confirmed(report)
                             return key, report
-                    else:
-                        unavailable_polls += 1
+                        continue
+                    retry = retry_delay(response, 1)
                 except httpx.TransportError:
-                    unavailable_polls += 1
-                await asyncio.sleep(1)
+                    retry = 1
+                unavailable_polls += 1
+                failed_polls += 1
+                pause = max(retry, 2 ** min(failed_polls, 2)) + (number % 11) / 50
             timing["unavailable_status_polls"] = unavailable_polls
             return key, None
 
