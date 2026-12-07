@@ -30,6 +30,71 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.postgres_tls
+def test_actual_database_login_failure_alerts_through_collector(postgres_database, tmp_path):
+    configured = os.environ.get("SOVA_TEST_LOCAL_ALERT_RUNTIME")
+    if not configured:
+        pytest.skip("Explicit metric, Collector and alert runtime images required")
+    import psycopg
+    from psycopg import sql
+    from fastapi.testclient import TestClient
+    from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from examples.consultation.objects import LocalObjects
+    from examples.consultation.operator import prepare
+    from examples.consultation.service import create_app
+    from examples.consultation.storage import ConsultationStore
+    from examples.consultation.telemetry import WorkloadTelemetry
+    from qualification_alert_delivery import main
+
+    dsn, _ = postgres_database
+    namespace = "alert_" + uuid4().hex[:16]
+    role = namespace + "_app"
+    out = Path(os.environ["SOVA_TEST_QUALIFICATION_ARTIFACTS"]) / "application-alert-delivery"
+    runtime = json.loads(Path(configured).read_text())
+    assert type(runtime) is dict and set(runtime) == {"prometheus", "alertmanager", "haproxy", "python", "collector"}
+    args = ["--artifacts", str(out)]
+    for name, image in runtime.items():
+        args.extend(("--" + name, image))
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        principal = sql.Identifier(role)
+        admin.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOINHERIT").format(principal))
+        try:
+            prepare(admin, schema=namespace, app_role=role, valid_until=datetime.now(UTC) + timedelta(minutes=5))
+            spans = InMemorySpanExporter()
+            telemetry = WorkloadTelemetry(application_id="orders", environment="source",
+                                           deployment_revision="a" * 64, exporter=spans)
+            store = ConsultationStore(lambda: psycopg.connect(dsn, user=role), environment="source", schema=namespace)
+            with TestClient(create_app(store, origin="http://127.0.0.1:8799", telemetry=telemetry,
+                                       objects=LocalObjects(tmp_path / "objects")),
+                            base_url="http://127.0.0.1:8799") as client:
+                def capture(phase):
+                    if phase == "first-failure":
+                        admin.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(principal))
+                    if phase == "recovered":
+                        admin.execute(sql.SQL("ALTER ROLE {} LOGIN").format(principal))
+                    expected = [503] if phase == "first-failure" else ([503] * 4 if phase == "repeated-failure" else [200])
+                    responses = [client.get("/health").status_code for _ in expected]
+                    assert responses == expected
+                    assert telemetry.provider.force_flush(timeout_millis=4000)
+                    current = spans.get_finished_spans()
+                    assert len(current) == len(expected)
+                    assert all(span.attributes["http.route"] == "/health" for span in current)
+                    payload = encode_spans(current).SerializeToString()
+                    spans.clear()
+                    return payload, responses
+
+                main(args, capture_health=capture)
+        finally:
+            admin.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(namespace)))
+            admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(principal))
+    receipt = json.loads((out / "qualification.json").read_text())
+    assert receipt["application_http_responses"] == [200, 503, 503, 503, 503, 503, 200]
+    assert receipt["delivery"][:3] == [["firing", 503], ["firing", 204], ["resolved", 204]]
+    assert receipt["scoped_api_firing_seen"] and receipt["containers_removed"] and receipt["network_removed"]
+
+
 def certificates(root, *, extra_names=()):
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
@@ -95,7 +160,7 @@ def certificates(root, *, extra_names=()):
                         x509.DNSName("localhost"),
                         x509.DNSName("host.docker.internal"),
                         x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
-                        *([x509.DNSName("collector.sova.internal")] if name == "metrics-collector" else []),
+                        *([x509.DNSName("collector.sova.internal")] if name in {"collector", "metrics-collector"} else []),
                         *([x509.DNSName("observer.sova.internal")] if name == "observer" else []),
                         *([x509.DNSName(name + ".sova.internal")] if name in extra_names else []),
                     ]

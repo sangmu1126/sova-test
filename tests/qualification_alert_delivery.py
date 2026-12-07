@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -61,8 +62,13 @@ ctx = ssl.create_default_context(cafile='/tls/ca.pem')
 if sys.argv[2] != 'anonymous':
     ctx.load_cert_chain('/tls/' + sys.argv[2] + '.pem', '/tls/' + sys.argv[2] + '.key')
 client = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx))
-data = open('/exchange/metrics.pb', 'rb').read() if sys.argv[3] == 'otlp' else (b'{}' if sys.argv[3] == 'json' else None)
-req = urllib.request.Request(sys.argv[1], data, headers={'Content-Type':'application/x-protobuf' if sys.argv[3] == 'otlp' else 'application/json'})
+trace = sys.argv[3] == 'trace'
+payload = '/exchange/health.pb' if trace else '/exchange/metrics.pb'
+data = open(payload, 'rb').read() if sys.argv[3] in ('otlp', 'trace') else (b'{}' if sys.argv[3] == 'json' else None)
+headers = {'Content-Type':'application/x-protobuf' if sys.argv[3] in ('otlp', 'trace') else 'application/json'}
+if trace:
+    headers['Authorization'] = 'Bearer ' + open('/exchange/source.token').read().strip()
+req = urllib.request.Request(sys.argv[1], data, headers=headers)
 try:
     with client.open(req, timeout=3) as response:
         print(response.read(32769).decode() if sys.argv[3] == 'query' else response.status)
@@ -73,7 +79,7 @@ except (urllib.error.URLError, ssl.SSLError, http.client.RemoteDisconnected, Tim
 """
 
 
-def main():
+def main(argv=None, *, capture_health=None):
     sys.path.insert(0, str(ROOT / "tests/integration"))
     from test_otel_collector_runtime import certificates
 
@@ -81,14 +87,19 @@ def main():
     parser.add_argument("--artifacts", required=True, type=Path)
     for label in ("prometheus", "alertmanager", "python", "haproxy"):
         parser.add_argument("--" + label, required=True)
-    args = parser.parse_args()
-    for image in (args.prometheus, args.alertmanager, args.python, args.haproxy):
+    parser.add_argument("--collector")
+    args = parser.parse_args(argv)
+    if bool(args.collector) != bool(capture_health):
+        parser.error("A Collector image and an owned HTTP workload must be supplied together")
+    images = {name: getattr(args, name) for name in ("prometheus", "alertmanager", "python", "haproxy", "collector")
+              if getattr(args, name) is not None}
+    for image in images.values():
         if not re.fullmatch(r"(?:[a-z0-9./_-]+@)?sha256:[0-9a-f]{64}", image):
             parser.error("Exactly pinned local test images are required")
     args.artifacts.mkdir(mode=0o700)
     out = args.artifacts.resolve()
     owner = "sova-alert-" + uuid4().hex[:12]
-    result = {"images": {key: getattr(args, key) for key in ("prometheus", "alertmanager", "python", "haproxy")},
+    result = {"images": images,
               "shared_environment_used": False, "qualification_issued": False}
     uid = f"{os.getuid()}:{os.getgid()}"
 
@@ -153,7 +164,8 @@ def main():
             receiver = run("receiver", args.python, ["/scripts/receiver.py"], files({
                 ROOT / "tests/qualification_alert_receiver.py": "/scripts/receiver.py",
                 **{tls / name: "/tls/" + name for name in ("ca.pem", "receiver.pem", "receiver.key",
-                                                             "metrics-collector.pem", "metrics-collector.key")},
+                                                             "metrics-collector.pem", "metrics-collector.key",
+                                                             "producer.pem", "producer.key")},
                 **{collector_tls / ("metrics-collector." + suffix): "/tls/collector." + suffix for suffix in ("pem", "key")},
                 **{observer_tls / ("observer." + suffix): "/tls/observer." + suffix for suffix in ("pem", "key")},
             }) + mount(out, "/proof", readonly=False) + mount(exchange, "/exchange"), flags=("--entrypoint", "python3"))
@@ -178,6 +190,31 @@ def main():
                 collector_tls / "ca.pem": "/tls/collector-ca.pem",
                 observer_tls / "ca.pem": "/tls/observer-ca.pem",
             }) + mount(listener, "/tls/observer-listener.pem"), flags=("--entrypoint", "haproxy"), peer=prometheus)
+
+            if args.collector:
+                from sova.adapters.otel_collector import TelemetryProducer, collector_configuration
+
+                producer = TelemetryProducer("source", ResourceScope("tenant-qualification", "orders", "source", "app"),
+                    revision, 4318, "/secrets/source.token", ("/health",), now + timedelta(minutes=5),
+                    operational_signals=True)
+                tokens = private / "secrets"
+                tokens.mkdir(mode=0o700)
+                for token in (exchange / "source.token", tokens / "backend.token", tokens / "metrics-backend.token"):
+                    token.touch(mode=0o600)
+                    token.write_text(secrets.token_hex(32))
+                profile = collector_configuration((producer,), backend_endpoint="https://receiver.sova.internal:9443",
+                    metrics_backend_endpoint="https://prometheus.sova.internal:9443/api/v1/otlp", now=now)
+                collector_config = config / "collector.json"
+                collector_config.write_text(json.dumps(profile))
+                run("collector", args.collector, ["--config=/config/collector.json"], files({
+                    collector_config: "/config/collector.json",
+                    exchange / "source.token": "/secrets/source.token",
+                    tokens / "backend.token": "/secrets/backend.token",
+                    tokens / "metrics-backend.token": "/secrets/metrics-backend.token",
+                    **{tls / name: "/tls/" + name for name in ("ca.pem", "collector.pem", "collector.key")},
+                    collector_tls / "metrics-collector.pem": "/tls/metrics-client.pem",
+                    collector_tls / "metrics-collector.key": "/tls/metrics-client.key",
+                }) + mount(tls / "ca.pem", "/tls/metrics-ca.pem"))
 
             def send(host, port, path, mode, *, client="metrics-collector"):
                 return docker("exec", receiver, "python3", "-c", SEND,
@@ -208,9 +245,29 @@ def main():
                 "collector_query_denied": "403", "observer_post_denied": "403", "observer_admin_denied": "403",
                 "direct_backend_denied": "tls_or_transport_denied"}, limits
             result["separate_prometheus_roles"] = limits
-            otlp_payload(exchange / "metrics.pb", revision)
-            assert send("prometheus", 9443, ingest_path, "otlp", client="collector") == "200"
-            deadline = time.monotonic() + 125
+            if capture_health:
+                statuses = []
+
+                def send_health(phase):
+                    payload, responses = capture_health(phase)
+                    (exchange / "health.pb").write_bytes(payload)
+                    outcome = send("collector", 4318, "v1/traces", "trace", client="producer")
+                    assert outcome == "200", outcome
+                    statuses.extend(responses)
+
+                send_health("healthy")
+                send_health("first-failure")
+                # The real span-metrics connector needs two distinct flushes for increase().
+                time.sleep(6)
+                send_health("repeated-failure")
+                send_health("recovered")
+                result["application_http_responses"] = statuses
+                result["source_samples"] = "application-http-through-collector"
+            else:
+                otlp_payload(exchange / "metrics.pb", revision)
+                assert send("prometheus", 9443, ingest_path, "otlp", client="collector") == "200"
+                result["source_samples"] = "synthetic-otlp"
+            deadline = time.monotonic() + (185 if capture_health else 125)
             evidence = out / "notifications.jsonl"
             labels = sampled_health_labels(ResourceScope("tenant-qualification", "orders", "source", "app"), revision)
             saw_pending, saw_firing = False, False
@@ -240,7 +297,7 @@ def main():
     finally:
         result["network_removed"] = docker("network", "inspect", owner, check=False).returncode != 0
         result["containers_removed"] = all(docker("inspect", result[role], check=False).returncode != 0
-            for role in ("prometheus", "metrics-proxy", "alertmanager", "receiver") if role in result)
+            for role in (*images, "metrics-proxy", "receiver") if role in result)
         (out / "qualification.json").write_text(json.dumps(result, indent=2) + "\n")
     assert result["network_removed"] and result["containers_removed"]
 

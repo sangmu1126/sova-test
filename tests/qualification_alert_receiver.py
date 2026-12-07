@@ -14,6 +14,24 @@ class Receiver(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
+        if self.path == "/v1/traces":
+            cert = self.connection.getpeercert()
+            if ((('commonName', 'collector'),) not in cert.get('subject', ())
+                    or not self.headers.get("Authorization", "").startswith("Bearer ")):
+                self.send_error(403)
+                return
+            try:
+                size = int(self.headers["Content-Length"])
+                if not 0 < size <= 65536 or len(self.rfile.read(size)) != size:
+                    raise ValueError()
+            except (TypeError, ValueError):
+                self.send_error(400)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-protobuf")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.path != "/alerts":
             self.send_error(404)
             return
