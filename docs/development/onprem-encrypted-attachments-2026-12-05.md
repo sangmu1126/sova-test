@@ -87,3 +87,9 @@ ARM64 Versity의 전용 버킷과 실제 TLS OpenBao Agent를 같은 시험에 �
 
 
 별도의 네이티브 Agent·Transit 시험은 80분 동안 매 회차 현재 토큰으로 기존 암호문과 새 암호문을 확인했다. 성공 398회, 응답 불가 0회, 자격 파일 교체 112회였고 pytest가 정상 종료했다. 이 실행의 연속 관측에는 S3가 포함되지 않는다. 원문은 `local-dev-records/sova-openbao-native-agent-20261207-long`에 있다.
+
+### 읽기 실패의 구분
+
+12월 8일에는 자격 파일 부재·권한 오류, Transit의 인증서 오류와 서비스 거부, S3 읽기 권한 거부·개체 부재·전송·체크섬 검증을 내부 코드로 구분했다. 공개 앱 응답은 일반적인 첨부 오류를 반환한다. 장시간 결과에는 단계별 허용 목록의 코드와 횟수만 남긴다.
+
+진단을 적용한 실제 Agent·OpenBao·Versity의 30분 시험은 145회 모두 성공했고 43회 토큰 교체가 관측됐다. 후속 90초 시험도 8회 모두 성공했다. 후속 시험에서는 다른 저장소 사용자의 읽기 거부, 없는 개체와 잘못된 TLS 이름, 자격 파일 부재·공개 권한을 각각 확인했다. 두 실행의 전용 S3 컨테이너와 볼륨은 제거했다. 원문은 각각 `local-dev-records/sova-encrypted-soak-20261207/diagnostic-attachment-20261207-ypvbPf`, `local-dev-records/sova-encrypted-soak-20261207/read-cause-20261208-ScIAhb`에 있다.

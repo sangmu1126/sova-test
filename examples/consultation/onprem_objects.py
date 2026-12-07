@@ -75,13 +75,18 @@ class TransitCipher:
     def _post(self, operation, data):
         # Read a rotating credential at call time. No redirect, proxy, or
         # provider SDK credential discovery is used for the key service.
+        try:
+            token = private_text(self._token_file)
+        except ValueError:
+            raise ObjectUnavailable("transit_credential_invalid") from None
+        except OSError:
+            raise ObjectUnavailable("transit_credential_unavailable") from None
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,4096}", token):
+            raise ObjectUnavailable("transit_credential_invalid")
         connection = http.client.HTTPSConnection(
             self._host, self._port, timeout=5, context=self._tls
         )
         try:
-            token = private_text(self._token_file)
-            if not re.fullmatch(r"[A-Za-z0-9._-]{1,4096}", token):
-                raise ObjectUnavailable("transit_credential_invalid")
             connection.request(
                 "POST",
                 f"/v1/{self._mount}/{operation}/{self._key}",
@@ -101,6 +106,8 @@ class TransitCipher:
             return result
         except TimeoutError:
             raise ObjectUnavailable("transit_timeout") from None
+        except ssl.SSLError:
+            raise ObjectUnavailable("transit_tls") from None
         except (OSError, http.client.HTTPException):
             raise ObjectUnavailable("transit_transport") from None
         except (ValueError, TypeError, KeyError):
@@ -120,24 +127,24 @@ class TransitCipher:
         )
         ciphertext = result.get("ciphertext")
         if type(ciphertext) is not str or not ciphertext.isascii():
-            raise ObjectUnavailable()
+            raise ObjectUnavailable("transit_invalid_reply")
         ciphertext = ciphertext.encode("ascii")
         if len(ciphertext) > MAX_CIPHERTEXT or not CIPHERTEXT.fullmatch(ciphertext):
-            raise ObjectUnavailable()
+            raise ObjectUnavailable("transit_invalid_reply")
         return ciphertext
 
     def decrypt(self, key, ciphertext):
         if not CIPHERTEXT.fullmatch(ciphertext):
-            raise ObjectUnavailable()
+            raise ObjectUnavailable("attachment_ciphertext_invalid")
         result = self._post(
             "decrypt", {**self._binding(key), "ciphertext": ciphertext.decode("ascii")}
         )
         try:
             plaintext = base64.b64decode(result["plaintext"], validate=True)
         except (ValueError, TypeError, KeyError):
-            raise ObjectUnavailable() from None
+            raise ObjectUnavailable("transit_invalid_reply") from None
         if not 1 <= len(plaintext) <= MAX_ATTACHMENT:
-            raise ObjectUnavailable()
+            raise ObjectUnavailable("transit_invalid_reply")
         return plaintext
 
 
@@ -220,14 +227,24 @@ class OnPremS3Objects:
                     or not 1 <= length <= MAX_CIPHERTEXT
                     or type(checksum) is not str
                 ):
-                    raise ObjectUnavailable()
+                    raise ObjectUnavailable("s3_read_metadata_invalid")
                 ciphertext = body.read(MAX_CIPHERTEXT + 1)
                 if len(ciphertext) != length or not hmac.compare_digest(
                     encode(hashlib.sha256(ciphertext).digest()), checksum
                 ):
-                    raise ObjectUnavailable()
-        except (BotoCoreError, ClientError, OSError, ValueError, TypeError, KeyError):
-            raise ObjectUnavailable() from None
+                    raise ObjectUnavailable("s3_read_integrity_failed")
+        except ClientError as exc:
+            status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            error = exc.response.get("Error", {}).get("Code")
+            if status == 403 or error in {"403", "AccessDenied"}:
+                raise ObjectUnavailable("s3_read_denied") from None
+            if status == 404 or error in {"404", "NoSuchKey"}:
+                raise ObjectUnavailable("s3_read_not_found") from None
+            raise ObjectUnavailable("s3_read_unavailable") from None
+        except (BotoCoreError, OSError):
+            raise ObjectUnavailable("s3_read_transport") from None
+        except (ValueError, TypeError, KeyError):
+            raise ObjectUnavailable("s3_read_metadata_invalid") from None
         return self._cipher.decrypt(key, ciphertext)
 
 

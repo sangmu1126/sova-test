@@ -20,7 +20,7 @@ from botocore.exceptions import ClientError, ConnectionClosedError
 import pytest
 
 from examples.consultation.objects import ObjectUnavailable
-from examples.consultation.onprem_objects import TransitCipher
+from examples.consultation.onprem_objects import OnPremS3Objects, TransitCipher
 from examples.consultation.storage import Conflict
 from test_consultation_workload import consultation as consultation_fixture
 
@@ -257,6 +257,19 @@ def until(check, *, seconds, message):
     pytest.fail(message)
 
 
+def unavailable_reason(error):
+    code = error.args[0] if isinstance(error, ObjectUnavailable) and error.args else None
+    if isinstance(code, str) and code in {
+        "transit_credential_invalid", "transit_denied", "transit_unavailable", "transit_invalid_reply",
+        "transit_timeout", "transit_transport", "transit_tls", "transit_credential_unavailable",
+        "s3_write_denied", "s3_write_unavailable", "s3_write_transport", "s3_write_unconfirmed",
+        "s3_read_metadata_invalid", "s3_read_integrity_failed", "s3_read_denied", "s3_read_not_found",
+        "s3_read_unavailable", "s3_read_transport", "attachment_ciphertext_invalid",
+    }:
+        return code
+    return "other_io"
+
+
 def verify_agent_during_expiry(cipher, token, identity, content, ciphertext, *, check_objects=None):
     raw_seconds = os.environ.get("SOVA_TEST_AGENT_SOAK_SECONDS")
     if not raw_seconds:
@@ -268,7 +281,7 @@ def verify_agent_during_expiry(cipher, token, identity, content, ciphertext, *, 
     began = time.monotonic()
     previous = token.read_bytes()
     rounds = changes = unavailable = 0
-    failures = {}
+    failures, reasons = {}, {}
     last_round = began
     max_probe_gap = 0.0
     state = "running"
@@ -277,6 +290,7 @@ def verify_agent_during_expiry(cipher, token, identity, content, ciphertext, *, 
         result = {"state": state, "planned_seconds": seconds, "elapsed_seconds": int(time.monotonic() - began),
                   "successful_rounds": rounds, "unavailable_rounds": unavailable, "credential_changes_observed": changes,
                   "s3_attachment_rounds": check_objects is not None, "unavailable_by_step": failures,
+                  "unavailable_reasons_by_step": reasons,
                   "maximum_probe_gap_seconds": round(max_probe_gap, 3)}
         temporary = path.with_suffix(".tmp")
         with temporary.open("x", encoding="utf-8") as output:
@@ -304,9 +318,12 @@ def verify_agent_during_expiry(cipher, token, identity, content, ciphertext, *, 
                     step = "attachment_roundtrip"
                     check_objects(rounds)
                 rounds += 1
-            except (ObjectUnavailable, OSError):
+            except (ObjectUnavailable, OSError) as exc:
                 unavailable += 1
                 failures[step] = failures.get(step, 0) + 1
+                reason = unavailable_reason(exc)
+                observed_reasons = reasons.setdefault(step, {})
+                observed_reasons[reason] = observed_reasons.get(reason, 0) + 1
             record()
             remaining = began + seconds - time.monotonic()
             if remaining > 0:
@@ -698,13 +715,19 @@ def test_real_ciphertext_scope_rotation_and_token_revocation(protected_store, tr
 def test_unauthorized_storage_principal_and_wrong_cert_hostname(
     protected_store, s3_stores, transit
 ):
-    objects, _, bucket = protected_store
+    objects, root, bucket = protected_store
     attachment = str(uuid4())
     objects.put(attachment, b"sova-synthetic")
     other = s3_stores["as"]("target", "other")
     with pytest.raises(ClientError) as denied:
         other.get_object(Bucket=bucket, Key=f"{PREFIX}/{attachment}")
     assert denied.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+    other_objects = OnPremS3Objects(other, bucket=bucket, prefix=PREFIX, cipher=objects._cipher)
+    with pytest.raises(ObjectUnavailable, match="^s3_read_denied$"):
+        other_objects.get(attachment)
+    root_objects = OnPremS3Objects(root, bucket=bucket, prefix=PREFIX, cipher=objects._cipher)
+    with pytest.raises(ObjectUnavailable, match="^s3_read_not_found$"):
+        root_objects.get(str(uuid4()))
     endpoint, _, ca_file, _, token_file, _, _, _ = transit
     direct_ip = endpoint.replace("localhost", "127.0.0.1")
     cipher = TransitCipher(
@@ -715,8 +738,23 @@ def test_unauthorized_storage_principal_and_wrong_cert_hostname(
         key=KEY,
         scope=SCOPE,
     )
-    with pytest.raises(ObjectUnavailable, match="^transit_transport$"):
+    with pytest.raises(ObjectUnavailable, match="^transit_tls$"):
         cipher.encrypt(attachment, b"sova-synthetic")
+    original = token_file.read_bytes()
+    token_file.unlink()
+    try:
+        with pytest.raises(ObjectUnavailable, match="^transit_credential_unavailable$"):
+            objects.get(attachment)
+        token_file.write_bytes(original)
+        token_file.chmod(0o644)
+        with pytest.raises(ObjectUnavailable, match="^transit_credential_invalid$"):
+            objects.get(attachment)
+    finally:
+        if token_file.exists():
+            token_file.unlink()
+        token_file.touch(mode=0o600)
+        token_file.write_bytes(original)
+    assert objects.get(attachment) == b"sova-synthetic"
 
 
 @pytest.fixture
@@ -910,13 +948,7 @@ def test_encrypted_path_soak(request):
             except (ObjectUnavailable, TimeoutError, ConnectionError) as exc:
                 not_ready += 1
                 unavailable_by_step[step] = unavailable_by_step.get(step, 0) + 1
-                code = exc.args[0] if isinstance(exc, ObjectUnavailable) and exc.args else None
-                reason = code if code in {
-                    "transit_credential_invalid", "transit_denied", "transit_unavailable",
-                    "transit_invalid_reply", "transit_timeout", "transit_transport",
-                    "s3_write_denied", "s3_write_unavailable", "s3_write_transport",
-                    "s3_write_unconfirmed",
-                } else "other_io"
+                reason = unavailable_reason(exc)
                 unavailable_by_reason[reason] = unavailable_by_reason.get(reason, 0) + 1
             snapshot("running")
             next_round = now + interval
