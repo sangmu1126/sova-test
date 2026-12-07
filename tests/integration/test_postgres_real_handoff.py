@@ -483,6 +483,25 @@ def test_equal_content_in_a_different_row_order_is_equal(business):
     assert observation.status == EffectStatus.APPLIED, observation.evidence
 
 
+def test_final_sequence_check_includes_the_first_unissued_value(business):
+    from postgres_business import Route
+
+    names = business["names"]
+    adapter, _ = pieces(business, "postgres-offline-copy", source="src", target="tgt", route=Route(names["src"]))
+    with business["connect"](names["src"]) as conn:
+        conn.execute("SELECT setval('public.order_number_seq',51,false)")
+    adapter.apply(_command(adapter.adapter_id, "copy_content"))
+    verify = _command(adapter.adapter_id, "verify_final_state")
+    with business["connect"](names["tgt"]) as conn:
+        assert conn.execute("SELECT last_value,is_called FROM public.order_number_seq").fetchone() == (51, False)
+        conn.execute("SELECT setval('public.order_number_seq',1,false)")
+    assert adapter.readback(verify, datetime.now(UTC)).status == EffectStatus.UNKNOWN
+    adapter.apply(_command(adapter.adapter_id, "copy_content"))
+    assert adapter.readback(verify, datetime.now(UTC)).status == EffectStatus.APPLIED
+    with business["connect"](names["tgt"]) as conn:
+        assert conn.execute("SELECT nextval('public.order_number_seq')").fetchone() == (51,)
+
+
 def _command(adapter_id, action):
     return EffectCommand(
         ResourceScope("tenant-a", "app-a", "env-a", "unit-a"), "op", action, adapter_id,

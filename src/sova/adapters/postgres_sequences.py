@@ -17,6 +17,13 @@ from sova.domain.contracts import ContractError, ResourceScope, utc
 from sova.domain.evidence import RevisionSet
 
 
+def read_sequence_state(conn, schema, name):
+    """Read even the first, not-yet-issued value that pg_sequences hides."""
+    return conn.execute(sql.SQL("SELECT last_value,is_called FROM {}").format(
+        sql.Identifier(schema, name),
+    )).fetchone()
+
+
 @dataclass(frozen=True, slots=True)
 class SequenceObservation:
     scope: ResourceScope
@@ -121,11 +128,7 @@ class PostgresSequenceObserver:
                 )
             oid, schema, name, _, _, maximum, _ = states[0]
             require_select_only(conn, oid, sequence=True)
-            last, called = conn.execute(
-                sql.SQL("SELECT last_value,is_called FROM {}.{}").format(
-                    sql.Identifier(schema), sql.Identifier(name)
-                )
-            ).fetchone()
+            last, called = read_sequence_state(conn, schema, name)
             rowmax = conn.execute(
                 sql.SQL("SELECT max({}) FROM {}.{}").format(
                     sql.Identifier(r.primary_key[0]),

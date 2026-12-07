@@ -39,6 +39,7 @@ from psycopg import sql
 
 from sova.adapters.evidence_bounds import bounded
 from sova.adapters.postgres_digest import client_digest, table_digest
+from sova.adapters.postgres_sequences import read_sequence_state
 from sova.domain.contracts import ContractError, EffectObservation, EffectStatus, canonical_json
 
 ACTIONS = frozenset({"stage_target", "verify_return_target", "start_sync", "pause_admission",
@@ -164,9 +165,8 @@ class PostgresOfflineCopyAdapter:
 
     def _sequences(self, which):
         with self.connect(self._db(which)) as conn:
-            return {name: [last, called] for name, last, called in conn.execute(
-                "SELECT sequencename, last_value, last_value IS NOT NULL FROM pg_sequences "
-                "WHERE schemaname='public' ORDER BY sequencename")}
+            return {name: list(read_sequence_state(conn, "public", name)) for (name,) in conn.execute(
+                "SELECT sequencename FROM pg_catalog.pg_sequences WHERE schemaname='public' ORDER BY sequencename")}
 
     def _no_access(self, which, *, connect_too):
         statements = [sql.SQL("REVOKE {} ON ALL TABLES IN SCHEMA public FROM PUBLIC, {}").format(
@@ -303,10 +303,8 @@ class PostgresOfflineCopyAdapter:
     def _copy_sequences(self, target):
         """Every sequence's position, so identifiers are never issued twice (AT-24)."""
         for name, (last, called) in self._sequences("source").items():
-            target.execute(sql.SQL(
-                "SELECT setval({}, coalesce(%s, (SELECT start_value FROM pg_sequences "
-                "WHERE schemaname='public' AND sequencename=%s)), %s)").format(
-                    sql.Literal(name)), (last, name, called))
+            target.execute("SELECT pg_catalog.setval(%s::pg_catalog.regclass,%s,%s)",
+                           (sql.Identifier("public", name).as_string(target), last, called))
 
     def _check_copy_content(self):
         source, target = self._digests("source"), self._digests("target")
