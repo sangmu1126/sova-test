@@ -28,6 +28,24 @@ export interface ReadinessArea {
   requirements: ReadinessRequirement[];
   fully_verified?: boolean;
 }
+const runLedgerReasons = [
+  "cutover_unverified",
+  "postcheck_unverified",
+  "active_security_hold",
+  "hold_state_unverified",
+] as const;
+
+export type RunVerification = {
+  run_id: string;
+} & (
+  | { status: "verified"; reason: null; phase_receipts: { cutover: string; postcheck: string } }
+  | {
+      status: "incomplete";
+      reason: "evidence_missing" | "client_completion_missing" | (typeof runLedgerReasons)[number];
+      phase_receipts: null;
+    }
+);
+
 export interface Readiness {
   status: "connected" | "unavailable";
   catalog: ReadinessArea[];
@@ -40,6 +58,7 @@ export interface Readiness {
     gate: number;
     carry_forward: string[];
     areas: ReadinessArea[];
+    run_verification?: RunVerification;
   };
   observed_at?: string;
   expires_at?: string;
@@ -138,6 +157,37 @@ function currentProof(
   );
 }
 
+function validRunVerification(
+  value: unknown,
+  actual: ReadinessRequirement[],
+  allPassed: boolean,
+) {
+  if (
+    !object(value) ||
+    Object.keys(value).length !== 4 ||
+    typeof value.run_id !== "string" ||
+    value.run_id !== value.run_id.trim() ||
+    !value.run_id ||
+    /[\x00-\x1f\x7f]/.test(value.run_id) ||
+    value.run_id.length > 128
+  ) return false;
+  const hasClientProof = actual.some((req) =>
+    req.id.startsWith("migration:") && req.due_gate === 8 && req.proof?.client_completion,
+  );
+  if (value.status === "verified") {
+    return allPassed && hasClientProof && value.reason === null &&
+      object(value.phase_receipts) && Object.keys(value.phase_receipts).length === 2 &&
+      [value.phase_receipts.cutover, value.phase_receipts.postcheck].every(
+        (receipt) => typeof receipt === "string" && /^[a-f0-9]{64}$/.test(receipt),
+      ) && value.phase_receipts.cutover !== value.phase_receipts.postcheck;
+  }
+  if (value.status !== "incomplete" || value.phase_receipts !== null)
+    return false;
+  if (!allPassed) return value.reason === "evidence_missing";
+  if (!hasClientProof) return value.reason === "client_completion_missing";
+  return (runLedgerReasons as readonly unknown[]).includes(value.reason);
+}
+
 export function readiness(value: unknown, now = Date.now()): Readiness {
   if (
     !object(value) ||
@@ -214,7 +264,9 @@ export function readiness(value: unknown, now = Date.now()): Readiness {
         ),
     ) ||
     r.all_areas_verified !==
-      r.areas.every((area) => area.fully_verified === true)
+      r.areas.every((area) => area.fully_verified === true) ||
+    (r.run_verification !== undefined &&
+      (!native || gate !== 8 || !validRunVerification(r.run_verification, actual, r.all_areas_verified)))
   )
     throw new ApiError("계획 요구사항과 검증 결과의 연결이 다릅니다.");
   return value as unknown as Readiness;

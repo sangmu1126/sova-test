@@ -181,3 +181,42 @@ it("shows only current measured client completions within the registered budgets
   Object.assign(req, { proof: { ...proof, client_completion: { ...client_completion, write_admission_pause_ms: 5001 } } });
   expect(() => readiness(f, now)).toThrow();
 });
+
+it("accepts a same-run result only with all evidence and both phase receipts", () => {
+  const f = {
+    ...fixture(),
+    evidence_boundary: "registered_program_signed_observations",
+  };
+  const run = { run_id: "run-one", status: "verified", reason: null,
+    phase_receipts: {cutover: "c".repeat(64), postcheck: "d".repeat(64)} };
+  f.report.gate = 8;
+  Object.assign(f.report, { run_verification: run });
+  expect(() => readiness(f, now)).toThrow();
+  Object.assign(f.report, { run_verification: {
+    ...run, status: "incomplete", reason: "evidence_missing", phase_receipts: null,
+  } });
+  expect(readiness(f, now).report?.run_verification?.status).toBe("incomplete");
+
+  for (const [index, area] of f.report.areas.entries()) {
+    const req = area.requirements[0];
+    const verifier = index === 0 ? "resource-client-completion-budget-v1" : "control-verifier";
+    area.fully_verified = true;
+    Object.assign(f.catalog[index].requirements[0], { verifier });
+    Object.assign(req, { result: "pass", evidence_id: "record-" + index, proof: {
+      artifact_digest: "b".repeat(64), verifier, observed_at: new Date(now - 1000).toISOString(),
+      valid_until: new Date(now + 9000).toISOString(),
+      ...(index === 0 ? { client_completion: {
+        requests: 120, maximum_completion_ms: 200, completion_budget_ms: 300,
+        write_admission_pause_ms: 20, write_pause_budget_ms: 30,
+      } } : {}),
+    } });
+  }
+  Object.assign(f.report, { all_areas_verified: true, gate_accepted: true, run_verification: run });
+  expect(() => readiness(f, now)).toThrow();
+  f.catalog[0].requirements[0].due_gate = f.report.areas[0].requirements[0].due_gate = 8;
+  expect(readiness(f, now).report?.run_verification).toEqual(run);
+  const fixtureBoundary = { ...f, evidence_boundary: "preview" };
+  expect(() => readiness(fixtureBoundary, now)).toThrow();
+  run.phase_receipts.postcheck = "not-a-receipt";
+  expect(() => readiness(f, now)).toThrow();
+});

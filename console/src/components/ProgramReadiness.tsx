@@ -2,7 +2,16 @@ import { useEffect, useState } from "react";
 import { CircleHelp, FileCheck2 } from "lucide-react";
 import { request } from "../api";
 import { readiness } from "../readiness";
-import type { Readiness } from "../readiness";
+import type { Readiness, RunVerification } from "../readiness";
+
+const runReasons: Record<Extract<RunVerification, {status: "incomplete"}>["reason"], string> = {
+  evidence_missing: "같은 실행의 필수 검증 근거 누락",
+  client_completion_missing: "독립 클라이언트 완료 영수증 미확인",
+  cutover_unverified: "전환 영수증 미확인",
+  postcheck_unverified: "전환 후 검증 영수증 미확인",
+  active_security_hold: "활성 보안 보류",
+  hold_state_unverified: "보안 보류 원장 미확인",
+};
 
 const loadPreview = (signal: AbortSignal) =>
   request<unknown>("/api/migration/readiness", undefined, signal);
@@ -66,6 +75,7 @@ export function ProgramReadiness({
     data?.status === "connected" &&
     tick < Date.parse(data.expires_at || "");
   const areas = current ? data.report!.areas : data?.catalog || [];
+  const run = current && data.report?.run_verification;
   return (
     <section
       className="panel program-readiness"
@@ -85,6 +95,24 @@ export function ProgramReadiness({
           <CircleHelp size={14} />
           현재 근거 미확인 · 목록과 과거 이력이 있더라도 통과로 표시하지
           않습니다.
+        </p>
+      )}
+      {native && current && (
+        <p aria-label="동일 실행 검증">
+          {run ? (
+            <>
+              동일 실행 <code>{run.run_id}</code> ·{" "}
+              {run.status === "verified" ? "검증 완료" : runReasons[run.reason]}
+              {run.status === "verified" && (
+                <small>
+                  <br />
+                  전환 영수증 <code>{run.phase_receipts.cutover}</code>
+                  <br />
+                  전환 후 검증 영수증 <code>{run.phase_receipts.postcheck}</code>
+                </small>
+              )}
+            </>
+          ) : "동일 실행 결속 미등록"}
         </p>
       )}
       <div className="readiness-grid">
