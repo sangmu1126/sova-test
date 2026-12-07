@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api } from "./auth";
 import type { Identity } from "./auth";
 import { checkDirectCloud, DirectCloudPanel } from "./DirectCloudPanel";
@@ -14,6 +14,7 @@ import { checkCostComparison, CostComparison } from "./CostComparison";
 import type { CostComparisonFrame } from "./CostComparison";
 import { checkWorkloadHealth, WorkloadHealth } from "./WorkloadHealth";
 import type { WorkloadHealthFrame } from "./WorkloadHealth";
+import { ProgramReadiness } from "../components/ProgramReadiness";
 
 type Frame = {
   state: "fresh" | "historical" | "unavailable";
@@ -121,6 +122,16 @@ export function OperationalPanel({
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
   const [tick, setTick] = useState(Date.now());
+  const loadReadiness = useCallback(
+    (signal: AbortSignal) =>
+      api<unknown>(
+        `/applications/${encodeURIComponent(application)}/migration-readiness`,
+        undefined,
+        undefined,
+        signal,
+      ),
+    [application],
+  );
   useEffect(() => {
     const timer = window.setInterval(() => setTick(Date.now()), 1000);
     return () => clearInterval(timer);
@@ -182,6 +193,17 @@ export function OperationalPanel({
       </button>
       {!identity.roles.includes("auditor") && (
         <p>이 앱 관측을 보려면 감사 조회 권한이 필요합니다.</p>
+      )}
+      {application && identity.roles.includes("auditor") && (
+        <ProgramReadiness
+          key={JSON.stringify([
+            identity.tenant_id,
+            identity.subject,
+            application,
+          ])}
+          loadReadiness={loadReadiness}
+          native
+        />
       )}
       {error && <p role="alert">{error}</p>}
       {value && (

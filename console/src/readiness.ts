@@ -24,11 +24,13 @@ export interface Readiness {
     execution_authorized: false;
     all_areas_verified: boolean;
     gate_accepted: boolean;
+    gate: number;
     carry_forward: string[];
     areas: ReadinessArea[];
   };
   observed_at?: string;
   expires_at?: string;
+  evidence_boundary?: string;
 }
 
 const areaIds = [
@@ -94,6 +96,14 @@ export function readiness(value: unknown, now = Date.now()): Readiness {
     r.status !== "assessment-only" ||
     r.execution_authorized !== false ||
     !/^[a-f0-9]{64}$/.test(String(r.program_digest)) ||
+    typeof r.gate !== "number" ||
+    !Number.isInteger(r.gate) ||
+    r.gate < 0 ||
+    r.gate > 8 ||
+    typeof r.gate_accepted !== "boolean" ||
+    typeof r.all_areas_verified !== "boolean" ||
+    !Array.isArray(r.carry_forward) ||
+    new Set(r.carry_forward).size !== r.carry_forward.length ||
     !areas(r.areas) ||
     typeof value.observed_at !== "string" ||
     typeof value.expires_at !== "string" ||
@@ -105,22 +115,31 @@ export function readiness(value: unknown, now = Date.now()): Readiness {
   )
     throw new ApiError("현재 이전 계획의 근거를 확인하지 못했습니다.");
   const expected = new Map(
-    value.catalog.flatMap((a) =>
-      a.requirements.map((r) => [r.id, r.due_gate] as const),
-    ),
+    value.catalog.flatMap((a) => a.requirements.map((r) => [r.id, r] as const)),
   );
   const actual = r.areas.flatMap((a) => a.requirements);
   if (
     actual.length !== expected.size ||
     actual.some(
       (req) =>
-        expected.get(req.id) !== req.due_gate ||
+        expected.get(req.id)?.due_gate !== req.due_gate ||
+        expected.get(req.id)?.objective !== req.objective ||
         !["pass", "fail", "unknown", "not_applicable"].includes(
           String(req.result),
         ) ||
         ((req.result === "pass" || req.result === "not_applicable") &&
           (typeof req.evidence_id !== "string" || !req.evidence_id)),
-    )
+    ) ||
+    r.carry_forward.some((id) => typeof id !== "string" || !expected.has(id)) ||
+    r.areas.some(
+      (area) =>
+        area.fully_verified !==
+        area.requirements.every(
+          (req) => req.result === "pass" || req.result === "not_applicable",
+        ),
+    ) ||
+    r.all_areas_verified !==
+      r.areas.every((area) => area.fully_verified === true)
   )
     throw new ApiError("계획 요구사항과 검증 결과의 연결이 다릅니다.");
   return value as unknown as Readiness;

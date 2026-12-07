@@ -29,9 +29,11 @@ function fixture() {
       execution_authorized: false,
       all_areas_verified: false,
       gate_accepted: false,
+      gate: 7,
       carry_forward: [],
       areas: catalog.map((a) => ({
         ...a,
+        fully_verified: false,
         requirements: a.requirements.map((r) => ({
           ...r,
           result: "unknown",
@@ -81,4 +83,12 @@ it("rejects a changed gate or execution authority claim", () => {
       now,
     ),
   ).toThrow();
+});
+it("rejects an all-verified claim with missing evidence in an area", () => {
+  const f = fixture();
+  f.report.all_areas_verified = true;
+  expect(() => readiness(f, now)).toThrow();
+  f.report.all_areas_verified = false;
+  f.report.areas[0].fully_verified = true;
+  expect(() => readiness(f, now)).toThrow();
 });

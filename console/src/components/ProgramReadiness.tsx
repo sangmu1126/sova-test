@@ -4,7 +4,16 @@ import { request } from "../api";
 import { readiness } from "../readiness";
 import type { Readiness } from "../readiness";
 
-export function ProgramReadiness() {
+const loadPreview = (signal: AbortSignal) =>
+  request<unknown>("/api/migration/readiness", undefined, signal);
+
+export function ProgramReadiness({
+  loadReadiness = loadPreview,
+  native = false,
+}: {
+  loadReadiness?: (signal: AbortSignal) => Promise<unknown>;
+  native?: boolean;
+} = {}) {
   const [data, setData] = useState<Readiness | null>(null);
   const [received, setReceived] = useState(0);
   const [tick, setTick] = useState(Date.now());
@@ -19,13 +28,13 @@ export function ProgramReadiness() {
       controller = new AbortController();
       const timer = setTimeout(() => controller?.abort(), 9000);
       try {
-        const next = readiness(
-          await request<unknown>(
-            "/api/migration/readiness",
-            undefined,
-            controller.signal,
-          ),
-        );
+        const next = readiness(await loadReadiness(controller.signal));
+        if (
+          native &&
+          next.status === "connected" &&
+          next.evidence_boundary !== "registered_program_signed_observations"
+        )
+          throw new Error("등록된 프로그램의 서명 근거를 확인하지 못했습니다.");
         if (active) {
           setData(next);
           setError("");
@@ -50,7 +59,7 @@ export function ProgramReadiness() {
       clearInterval(poll);
       clearInterval(clock);
     };
-  }, []);
+  }, [loadReadiness, native]);
   const current =
     !!received &&
     tick - received < 12000 &&
@@ -81,15 +90,18 @@ export function ProgramReadiness() {
       <div className="readiness-grid">
         {areas.map((area) => {
           const verified = current
-            ? area.requirements.filter(
-                (r) => r.result === "pass" || r.result === "not_applicable",
-              ).length
+            ? area.requirements.filter((r) => r.result === "pass").length
+            : 0;
+          const excluded = current
+            ? area.requirements.filter((r) => r.result === "not_applicable")
+                .length
             : 0;
           return (
             <article key={area.id} className="readiness-area">
               <h3>{area.title}</h3>
               <strong>
-                {verified} / {area.requirements.length} 조건 근거
+                {verified} / {area.requirements.length} 검증 통과
+                {excluded > 0 && <small> · 적용 제외 {excluded}</small>}
               </strong>
               <details>
                 <summary>요구사항·근거 보기</summary>
@@ -123,9 +135,9 @@ export function ProgramReadiness() {
         })}
       </div>
       <p className="panel-note">
-        현재 AWS·VM 시험의 실제 요청 응답만 이 실행의 근거로 연결합니다. 다른
-        로컬 Kubernetes 앱의 보안 결과나 단위시험 결과를 이 앱의 검증 통과로
-        재사용하지 않습니다.
+        {native
+          ? "이 앱에 등록된 이전 프로그램과 현재 유효한 서명 검증을 표시합니다."
+          : "AWS·VM 시험의 실제 요청 응답을 연결합니다. 운영 이전 자격은 별도로 확인합니다."}
       </p>
     </section>
   );

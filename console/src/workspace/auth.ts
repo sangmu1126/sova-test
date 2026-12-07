@@ -95,6 +95,7 @@ export async function api<T>(
   path: string,
   body?: unknown,
   method?: "POST" | "PUT",
+  signal?: AbortSignal,
 ): Promise<T> {
   if (!config || !manager) throw new Error("먼저 로그인하세요.");
   const user = await manager.getUser();
@@ -117,7 +118,7 @@ export async function api<T>(
       credentials: "omit",
       cache: "no-store",
       redirect: "error",
-      signal: AbortSignal.timeout(15000),
+      signal: signal || AbortSignal.timeout(15000),
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
   } catch {
