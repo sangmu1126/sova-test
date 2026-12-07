@@ -370,12 +370,43 @@ def test_a_change_not_yet_reconciled_or_failed_is_not_stopped():
     adapter = CloudRunServiceCompute("run-src", rest=rest(service.routes()),
                                      region="asia-northeast3", service="orders")
     for change in ({"observedGeneration": "2"}, {"reconciling": True},
-                   {"terminalCondition": {"state": "CONDITION_FAILED"}}):
+                   {"terminalCondition": {"state": "CONDITION_FAILED"}},
+                   {"generation": None, "observedGeneration": None},
+                   {"reconciling": "false"},
+                   {"scaling": {"scalingMode": "MANUAL"}},
+                   {"scaling": {"scalingMode": "MANUAL", "manualInstanceCount": False}}):
         saved = dict(service.state)
         service.state.update(change)
         assert adapter.observe()[0] is False, change
         service.state = saved
     assert adapter.observe()[0] is True
+
+
+@pytest.mark.parametrize("routing", [
+    {"traffic": [{"tag": "old-revision"}]},
+    {"trafficStatuses": [{"tag": "retained-revision"}]},
+    {"trafficStatuses": [None]},
+])
+def test_cloud_run_tagged_or_unknown_routes_block_stop(routing):
+    service = RunService()
+    service.state.update(routing)
+    adapter = CloudRunServiceCompute("run-src", rest=rest(service.routes()),
+                                     region="asia-northeast3", service="orders")
+    with pytest.raises(ContractError, match="tagged Cloud Run routes"):
+        adapter.apply(compute_command(adapter))
+    assert service.patches == []
+    service.state.update(scaling={"scalingMode": "MANUAL", "manualInstanceCount": 0})
+    assert adapter.readback(compute_command(adapter), datetime.now(UTC)).status == EffectStatus.UNKNOWN
+
+
+def test_cloud_run_never_patches_without_an_etag():
+    service = RunService()
+    del service.state["etag"]
+    adapter = CloudRunServiceCompute("run-src", rest=rest(service.routes()),
+                                     region="asia-northeast3", service="orders")
+    with pytest.raises(ContractError, match="ETag"):
+        adapter.apply(compute_command(adapter))
+    assert service.patches == []
 
 
 # -- Audit log collector ------------------------------------------------------------------------
