@@ -6,6 +6,7 @@ type Source = {
   period_start: string;
   period_end_exclusive: string;
   valid_until: string;
+  charge_window?: { start: string; end: string };
 } & (
   | { state: "unavailable" | "expired" }
   | {
@@ -56,6 +57,19 @@ export function checkFocusBilling(raw: unknown) {
       throw new Error("비용 내보내기의 환경과 날짜가 올바르지 않습니다.");
     }
     environments.add(row.environment_id);
+    const window = row.charge_window;
+    if (window !== undefined && (
+      !window ||
+      typeof window.start !== "string" ||
+      typeof window.end !== "string" ||
+      !window.start.endsWith("+00:00") ||
+      !window.end.endsWith("+00:00") ||
+      !(Date.parse(row.period_start) <= Date.parse(window.start) &&
+        Date.parse(window.start) < Date.parse(window.end) &&
+        Date.parse(window.end) <= Date.parse(row.period_end_exclusive))
+    )) {
+      throw new Error("비용 내보내기의 실제 과금 기간이 올바르지 않습니다.");
+    }
     if (
       row.state === "observed" &&
       (!/^[A-Z]{3}$/.test(row.currency) ||
@@ -111,6 +125,13 @@ export function FocusBilling({
                 </td>
                 <td>
                   {row.period_start}–{row.period_end_exclusive} (종료일 제외)
+                  {row.charge_window && (
+                    <small>
+                      <br />
+                      과금 범위 (UTC){" "}
+                      {row.charge_window.start.slice(0, -6).replace("T", " ")}–{row.charge_window.end.slice(0, -6).replace("T", " ")}
+                    </small>
+                  )}
                 </td>
                 <td>
                   {current ? `${row.currency} ${row.billed_cost}` : status}
