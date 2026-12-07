@@ -74,7 +74,8 @@ def identity_provider(h, *, startup_seconds=100, security_roles=False):
     report = {"run_id": run, "image_id": image, "architecture": "arm64", "version": "26.8.2",
               "base_image_id": IMAGE, "prebuilt_augmentation": optimized, "realm_setup": setup,
               "transport": "loopback HTTP; local test only", "operational_idp_qualified": False,
-              "direct_password_grant_for_spa": False, "pkce_method": "S256"}
+              "direct_password_grant_for_spa": False, "pkce_method": "S256",
+              "cold_start_budget_seconds": startup_seconds}
     try:
         # Docker Desktop does not publish a port on an internal bridge. Use a
         # separate bridge with an explicit loopback-only published address.
@@ -110,10 +111,12 @@ def identity_provider(h, *, startup_seconds=100, security_roles=False):
                 except httpx.TransportError:
                     pass
                 if time.monotonic() >= deadline:
+                    report["cold_start_seconds"] = round(time.monotonic() - started, 3)
+                    report["readiness_observed"] = False
                     raise RuntimeError("Run-owned Keycloak did not become ready")
                 time.sleep(0.5)
         report["cold_start_seconds"] = round(time.monotonic() - started, 3)
-        report["cold_start_budget_seconds"] = startup_seconds
+        report["readiness_observed"] = True
         if imported:
             report["administrator_token_issues"] = 0
             report["administrator_token_cached_with_server_expiry"] = False

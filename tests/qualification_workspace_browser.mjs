@@ -65,7 +65,28 @@ async function post(page, suffix, trigger) {
     new URL(r.url()).pathname.endsWith(suffix) && ["POST", "PUT"].includes(r.request().method()));
   await trigger();
   const response = await waiting;
-  if (![200, 201].includes(response.status())) throw new Error(`Native mutation rejected: ${response.status()} ${suffix}`);
+  if (![200, 201].includes(response.status())) {
+    const body = await response.json().catch(() => ({}));
+    const known = new Map([
+      ["Approved plan inputs are no longer compilable", "inputs-no-longer-compilable"],
+      ["Approved plan differs from the current compiled plan", "current-plan-changed"],
+      ["Compiler result does not match its frozen plan", "frozen-plan-mismatch"],
+      ["Approval was revoked", "approval-revoked"],
+      ["The plan is no longer within its validity period", "plan-expired"],
+    ]);
+    const error = body?.error;
+    let reason = known.get(error) || "unclassified";
+    let impact = [];
+    if (typeof error === "string" && error.startsWith("Plan must be re-evaluated: ")) {
+      reason = "change-impact";
+      const codes = ["PLAN_VERIFIER_CHANGED", "CHANGE_FEED_INCOMPLETE", "CHANGE_FEED_UNAVAILABLE",
+        "PLAN_INPUT_SUPERSEDED", "UNIT_RESOURCE_CHANGED", "UNCLASSIFIED_CHANGE"];
+      impact = codes.filter(code => error.includes(code));
+    }
+    await writeFile(join(c.directory, "rejection.json"),
+      JSON.stringify({ status: response.status(), route: suffix, reason, impact }), { mode: 0o600 });
+    throw new Error(`Native mutation rejected: ${response.status()} ${suffix} (${reason})`);
+  }
   return response.json();
 }
 async function gate(name) {

@@ -189,6 +189,10 @@ class ServiceJourney:
         response = self.call("POST", plan_path + "/approvals", role="approver",
                              body={"approval_id": approval, "valid_minutes": 30})
         assert response.status_code == 201, response.text
+        return self.prepare_evidence(compiled)
+
+    def prepare_evidence(self, compiled):
+        """Install fixture verifier scope and feeds without approving or admitting."""
         plan = PostgresLifecycleRepository(self.connect, tenant_id=self.tenant).get_plan(
             self.app, compiled["plan_id"])
         self.scopes.update(o.scope for o in plan.obligations)

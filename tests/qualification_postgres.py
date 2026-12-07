@@ -203,7 +203,7 @@ def main():
     parser.add_argument("--browser-node", type=Path)
     parser.add_argument("--keycloak-image", help="Exact cached Keycloak image ID, required only for journey")
     args = parser.parse_args()
-    if args.case_filter and (args.suite not in {"arrivals", "intake", "authority", "security-patch", "telemetry", "service", "phase"}
+    if args.case_filter and (args.suite not in {"arrivals", "intake", "authority", "security-patch", "telemetry", "service", "phase", "journey"}
                              or not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", args.case_filter)):
         parser.error("Case filtering requires a named case in a supported suite")
     if args.local_model_config and (args.suite != "ai" or not args.local_model_config.is_file()):
@@ -246,12 +246,12 @@ def main():
                 or not args.browser_executable.is_file() or not args.browser_node.is_file()
                 or not (args.browser_tools/'node_modules/playwright-core/index.mjs').is_file()):
             parser.error('Explicit local browser driver, executable and node required')
-    if args.suite == 'journey':
-        if not all(browser_options) or args.keycloak_image != 'sha256:923a431c08971d49727a857e64870d8d63b5bf294a730e5dde729b5138c26c9e':
-            parser.error('Journey requires explicit browser tools and the pinned native Keycloak image')
-    elif args.suite == 'history':
-        if not all(browser_options) or args.keycloak_image != 'sha256:9ff9180b6120c45f43f3bb4b9706eaf5fc250115581ee7c5cee067500f727e5c':
-            parser.error('History requires explicit browser tools and the pinned optimized Keycloak image')
+    if args.suite in {"journey", "history"}:
+        from qualification_workspace_oidc import IMAGE as KEYCLOAK_IMAGE, OPTIMIZED_IMAGE
+
+        accepted_images = {OPTIMIZED_IMAGE} if args.suite == "history" else {KEYCLOAK_IMAGE, OPTIMIZED_IMAGE}
+        if not all(browser_options) or args.keycloak_image not in accepted_images:
+            parser.error("Browser qualification requires explicit tools and a pinned native Keycloak image")
     elif args.keycloak_image:
         parser.error('Identity container is used only by the journey suite')
     if args.http_mode and args.suite != "pod-http":
@@ -788,8 +788,8 @@ def main():
                            SOVA_TEST_RECOVERY_BROWSER_NODE=str(args.browser_node))
             if args.keycloak_image:
                 env['SOVA_TEST_JOURNEY_KEYCLOAK_IMAGE'] = args.keycloak_image
-            if args.suite == 'history':
-                env['SOVA_TEST_JOURNEY_IDENTITY_SETUP'] = 'realm-import'
+            if args.suite in {"history", "journey"} and args.keycloak_image == OPTIMIZED_IMAGE:
+                env["SOVA_TEST_JOURNEY_IDENTITY_SETUP"] = "realm-import"
             if args.local_model_config:
                 env["SOVA_TEST_LOCAL_MODEL_CONFIG"] = str(args.local_model_config.resolve())
             if args.local_model_quality:

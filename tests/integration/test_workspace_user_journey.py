@@ -15,18 +15,17 @@ import time
 
 import pytest
 from contract_world import build_world
+from qualification_fixture_clock import observed_database_time
 from qualification_orders import observe
 from qualification_runtime import RuntimeJourney, private_file
 from qualification_worker import WorkerProcess
 from qualification_workspace_oidc import identity_provider
 from test_order_http_handoff import http_business as http_business  # noqa: F401
-from test_service_control_plane import feeds_complete, request_of
+from test_service_control_plane import request_of
 from test_worker_process_journey import applied_copy_once, orders
 
 from sova.adapters.postgres_compiled_plans import PostgresCompiledPlans
-from sova.adapters.postgres_plans import PostgresLifecycleRepository
 from sova.adapters.registration import registry_codec as codecs
-from sova.domain.signed_evidence import VerifierTrust
 from sova.domain.plan_compiler import FAILBACK_STRATEGY
 from sova.adapters.postgres_governance import PostgresSecurityHolds
 from sova.domain.contracts import ResourceScope
@@ -47,24 +46,6 @@ def checkpoint(path, process, timeout=60):
     raise AssertionError("Browser checkpoint timed out")
 
 
-def bootstrap_evidence(h, compiled):
-    """Same explicit fixture trust/feed bootstrap as the earlier service suite.
-
-    Does not approve or admit; those actions must come from browser users.
-    """
-    lifecycle = PostgresLifecycleRepository(h.connect, tenant_id=h.tenant)
-    plan = lifecycle.get_plan(h.app, compiled["plan_id"])
-    at = h.clock() - timedelta(seconds=1)
-    h.scopes.update(o.scope for o in plan.obligations)
-    h.trust_version += 1
-    h.publish_trust(VerifierTrust(h.signer.issuer_id, h.signer.key_id,
-        h.signer.public_key_hex, tuple(sorted(h.scopes,
-            key=lambda s: (s.environment_id, s.resource_id))), (h.settings.evidence_verifier,),
-        at - timedelta(minutes=1), at + timedelta(hours=1)), version=h.trust_version)
-    feeds_complete({"connect": h.connect, "tenant": h.tenant}, compiled)
-    return plan
-
-
 @pytest.mark.parametrize("outcome", ("complete", "unknown", "failback"))
 def test_browser_registers_compiles_independently_approves_and_observes_real_effects(
         postgres_database, http_business, tmp_path, outcome):
@@ -80,7 +61,10 @@ def test_browser_registers_compiles_independently_approves_and_observes_real_eff
     report = {"fixture_inventory_and_trust": True, "fixture_route": True,
               "operational_qualification": False, "aws_vm_migration": False}
     try:
-        with identity_provider(h) as idp:
+        imported = os.environ.get("SOVA_TEST_JOURNEY_IDENTITY_SETUP") == "realm-import"
+        # Local identity startup is measured separately from user traffic and
+        # the operation lease, which start only after an authenticated browser.
+        with identity_provider(h, startup_seconds=600 if imported else 100) as idp:
             h.start_api()
             w = h.world
             config = {"origin": h.origin, "idpOrigin": idp["origin"], "users": idp["users"],
@@ -115,7 +99,7 @@ def test_browser_registers_compiles_independently_approves_and_observes_real_eff
                 browser.stdin.close()
                 browser.stdin = None
                 compiled = checkpoint(visible / "compiled.json", browser)
-                plan = bootstrap_evidence(h, compiled)
+                plan = h.prepare_evidence(compiled)
                 assert plan.created_by == idp["users"]["planner"]["subject"]
                 private_file(visible / "bootstrap.ready", "{}")
                 admitted = checkpoint(visible / "admitted.json", browser)
@@ -147,7 +131,7 @@ def test_browser_registers_compiles_independently_approves_and_observes_real_eff
                     hold_scope = ResourceScope(h.tenant, h.app, h.world["source"].profile_id, "database")
                     PostgresSecurityHolds(h.connect, tenant_id=h.tenant).open_hold(SecurityHold(
                         "workspace-incident", hold_scope, "test-security-collector",
-                        "Explicit local incident fixture after committed copy", h.clock()))
+                        "Explicit local incident fixture after committed copy", observed_database_time(h.connect)))
                     # Same ledger, no quiescence proof: lease expiry cannot
                     # authorize replay or silently clear a security incident.
                     time.sleep(2.5)
@@ -163,16 +147,20 @@ def test_browser_registers_compiles_independently_approves_and_observes_real_eff
                 private_file(visible / "execution.ready", "{}")
                 if outcome == "failback":
                     returned = checkpoint(visible / "reverse-compiled.json", browser)
-                    return_plan = bootstrap_evidence(h, returned)
+                    return_plan = h.prepare_evidence(returned)
                     assert return_plan.created_by == idp["users"]["planner"]["subject"]
                     assert return_plan.plan_id != plan.plan_id
                     private_file(visible / "reverse-bootstrap.ready", "{}")
                     reverse_admission = checkpoint(visible / "reverse-admitted.json", browser)
                     h.world = reverse
                     returned_worker = WorkerProcess(h, label="workspace-return-worker", reverse=True)
+                    started = time.monotonic()
+                    # Browser and DB use a dedicated local fixture. This limit
+                    # is below the browser's parent gate and is not an SLO.
                     returned_worker.wait(lambda: any(e["event"] == "drive_returned" and
                         e["owner"] == returned_worker.owner and e.get("state") == "HANDOFF_COMPLETE"
-                        for e in returned_worker.events()))
+                        for e in returned_worker.events()), timeout=45)
+                    report["return_worker_wait_seconds"] = round(time.monotonic() - started, 3)
                     assert h.route.get() == http_business["names"]["src"]
                     assert client.submit(OrderIntent("returned", "ui-customer", "returned", "40")) == 200
                     assert client.lookup(OrderIntent("after", "ui-customer", "after", "30")) == 200
@@ -220,6 +208,10 @@ def test_browser_registers_compiles_independently_approves_and_observes_real_eff
             report["successor_cleanup"] = successor.stop()
         if returned_worker:
             report["returned_worker_cleanup"] = returned_worker.stop()
+            report["returned_worker_trace"] = [
+                {key: event[key] for key in ("event", "state", "action") if key in event}
+                for event in returned_worker.events() if event["owner"] == returned_worker.owner
+            ]
         h.stop_api()
         report["api_starts"] = h.starts
         report["api_exits"] = h.exits
