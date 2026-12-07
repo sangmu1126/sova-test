@@ -29,6 +29,9 @@ ATTEMPT_SECONDS = 2
 MAX_ATTEMPTS = 16
 RETRY_INTERVAL_SECONDS = .9
 UPSTREAM_CONNECTIONS = 4
+INTAKE_ACTIVE_ADMISSIONS = 4
+INTAKE_WAITING_ADMISSIONS = 8
+INTAKE_QUEUE_WAIT_SECONDS = .75
 _TRANSIENT = (502, 503, 504)
 _FORWARDED_ERRORS = {
     400: "bad request", 401: "unauthorized", 403: "scope mismatch",
@@ -119,7 +122,8 @@ def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, tra
             app.state.slots = asyncio.Semaphore(capacity)
             app.state.connections = asyncio.Semaphore(connections)
             app.state.retry_window = _UpstreamRetryWindow()
-            app.state.intake_admissions = asyncio.Semaphore(4)
+            app.state.intake_admissions = asyncio.Semaphore(INTAKE_ACTIVE_ADMISSIONS)
+            app.state.intake_queue = asyncio.Semaphore(INTAKE_ACTIVE_ADMISSIONS + INTAKE_WAITING_ADMISSIONS)
             app.state.intake_lookups = asyncio.Semaphore(4)
             yield
 
@@ -171,11 +175,19 @@ def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, tra
                 intent = await submitted_order(request)
             except (ValueError, TypeError):
                 return result(422, body={"error": "invalid order"})
-            if app.state.intake_admissions.locked():
+            if app.state.intake_queue.locked():
                 return result(503, body={"error": "order intake capacity reached"})
             try:
-                async with app.state.intake_admissions:
-                    row = await run_in_threadpool(intake.accept, intent)
+                async with app.state.intake_queue:
+                    try:
+                        async with asyncio.timeout(INTAKE_QUEUE_WAIT_SECONDS):
+                            await app.state.intake_admissions.acquire()
+                    except TimeoutError:
+                        return result(503, body={"error": "order intake wait exceeded"})
+                    try:
+                        row = await run_in_threadpool(intake.accept, intent)
+                    finally:
+                        app.state.intake_admissions.release()
             except IntakeConflict:
                 return result(409, body={"error": "idempotency conflict"})
             except (IntakeBusy, PostgresError):

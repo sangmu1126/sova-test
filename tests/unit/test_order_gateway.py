@@ -220,3 +220,56 @@ def test_status_backlog_preserves_durable_admission_capacity(monkeypatch):
         finally:
             release.set()
         assert all(future.result(timeout=3).headers["retry-after"] == "1" for future in lookups)
+
+
+def test_intake_only_waits_within_the_queue_budget_and_never_writes_after_timeout(monkeypatch):
+    from threading import Event
+
+    monkeypatch.setattr(gateway, "INTAKE_ACTIVE_ADMISSIONS", 1)
+    monkeypatch.setattr(gateway, "INTAKE_WAITING_ADMISSIONS", 1)
+    monkeypatch.setattr(gateway, "INTAKE_QUEUE_WAIT_SECONDS", .25)
+    entered, release = Event(), Event()
+    written = []
+    intake = gateway.PostgresOrderIntake(lambda: None, tenant="tenant", run="trial")
+
+    def persist(intent):
+        written.append(intent.idempotency_key)
+        if intent.idempotency_key == "active":
+            entered.set()
+            assert release.wait(3)
+        return {"acceptance_id": "a" * 32, "state": "accepted"}
+
+    monkeypatch.setattr(intake, "accept", persist)
+    client_token = "c" * 32
+    app = gateway.order_gateway(
+        "https://active.example.test", ca_file=ssl.get_default_verify_paths().cafile, bearer_token=TOKEN,
+        tenant="tenant", run="trial", intake=intake, client_token=client_token,
+    )
+    headers = HEADERS | {"authorization": "Bearer " + client_token}
+
+    async def exercise():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://test",
+        ) as client:
+            def submit(key):
+                return client.post("/order-intake", json=ORDER, headers=headers | {"idempotency-key": key})
+
+            active = asyncio.create_task(submit("active"))
+            try:
+                assert await asyncio.to_thread(entered.wait, 1)
+                queued = asyncio.create_task(submit("queued"))
+                async with asyncio.timeout(1):
+                    while not app.state.intake_queue.locked():
+                        await asyncio.sleep(.001)
+                refused = await submit("outside")
+                timed_out = await queued
+                assert refused.status_code == timed_out.status_code == 503
+                assert refused.json()["error"] == "order intake capacity reached"
+                assert timed_out.json()["error"] == "order intake wait exceeded"
+            finally:
+                release.set()
+            assert (await active).status_code == 202
+            assert (await submit("next")).status_code == 202
+            assert written == ["active", "next"]
+
+    asyncio.run(exercise())
