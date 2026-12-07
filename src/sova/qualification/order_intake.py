@@ -1,0 +1,224 @@
+"""Durable admission for the opt-in idempotent order workload."""
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from decimal import Decimal
+from uuid import UUID, uuid4
+
+import psycopg
+from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict
+from psycopg.types.json import Jsonb
+
+from sova.adapters.kubernetes.https import private_text
+from sova.adapters.sql_resources import migration_sql
+from sova.domain.contracts import ContractError, utc
+from sova.qualification.requests import OrderIntent, identifier, receipt_matches
+
+
+class IntakeBusy(ContractError):
+    """The registered run reached its record limit."""
+
+
+class IntakeConflict(ContractError):
+    """This customer and key already bind a different order."""
+
+
+class IntakeLeaseLost(ContractError):
+    """A stale dispatcher may not publish a result."""
+
+
+_MAX_ATTEMPTS = 16
+_FIELDS = "acceptance_id,customer,idempotency_key,amount,state,receipt,served_by,expires_at,attempts,lease_until"
+
+
+def open_intake(config, *, tenant, run):
+    if type(config) is not dict or set(config) != {"dsn_file", "capacity", "window_seconds"}:
+        raise ContractError("Private intake database configuration required")
+    parameters = conninfo_to_dict(private_text(config["dsn_file"], limit=8192).strip())
+    required = {"dbname", "host", "port", "user", "sslmode", "sslrootcert"}
+    client_certificate = {"sslcert", "sslkey"}
+    optional = client_certificate | {"password", "hostaddr"}
+    if (not required <= set(parameters) <= required | optional or parameters["sslmode"] != "verify-full"
+            or client_certificate.intersection(parameters) not in (set(), client_certificate)
+            or ("password" not in parameters and not client_certificate <= set(parameters))
+            or parameters["host"].startswith("/") or "," in parameters["host"]):
+        raise ContractError("One explicitly configured hostname-verified intake database required")
+
+    def connect():
+        conn = psycopg.connect(**parameters, connect_timeout=3, gssencmode="disable", options="-c search_path=pg_catalog")
+        if not conn.pgconn.ssl_in_use:
+            conn.close()
+            raise ContractError("Intake database connection must use TLS")
+        return conn
+
+    return PostgresOrderIntake(connect, tenant=tenant, run=run, capacity=config["capacity"],
+                               window_seconds=config["window_seconds"])
+
+
+def install_order_intake(conn):
+    with conn.transaction():
+        conn.execute(migration_sql("postgres_order_intake_v1.sql"))
+
+
+def bind_order_intake_role(conn, role, *, tenant, run, dispatch):
+    """Use existing dedicated login roles, separately for ingestion and dispatch."""
+    who = sql.Identifier(identifier(role))
+    binding = identifier(tenant), identifier(run), dispatch
+    if len(role.encode()) > 63 or type(dispatch) is not bool:
+        raise ContractError("Dedicated intake login and explicit permission required")
+    with conn.transaction():
+        valid = conn.execute("""SELECT oid, rolcanlogin AND NOT rolsuper AND NOT rolbypassrls
+            AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolreplication
+            AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member=pg_roles.oid)
+            AND NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname='sova_order_intake' AND nspowner=pg_roles.oid)
+            AND NOT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                            WHERE n.nspname='sova_order_intake' AND c.relowner=pg_roles.oid)
+            FROM pg_roles WHERE rolname=%s""", (role,)).fetchone()
+        if not valid or not valid[1]:
+            raise ContractError("Dedicated, non-owner intake login required")
+        conn.execute("""INSERT INTO sova_order_intake.run_roles VALUES (%s,%s,%s,%s,%s)
+            ON CONFLICT DO NOTHING""", (role, valid[0], *binding))
+        current = conn.execute("""SELECT role_oid,tenant_id,run_id,can_dispatch FROM sova_order_intake.run_roles
+            WHERE role_name=%s""", (role,)).fetchone()
+        if current != (valid[0], *binding):
+            raise ContractError("Intake login already belongs to another scope or duty")
+        conn.execute(sql.SQL("GRANT USAGE ON SCHEMA sova_order_intake TO {}").format(who))
+        conn.execute(sql.SQL("GRANT EXECUTE ON FUNCTION sova_order_intake.run_allowed(text,text,boolean) TO {}").format(who))
+        conn.execute(sql.SQL("GRANT SELECT ON sova_order_intake.orders TO {}").format(who))
+        if dispatch:
+            conn.execute(sql.SQL("GRANT UPDATE (state,attempts,lease_token,lease_until,ready_at,receipt,served_by) "
+                                 "ON sova_order_intake.orders TO {}").format(who))
+        else:
+            conn.execute(sql.SQL("GRANT INSERT (tenant_id,run_id,customer,idempotency_key,amount,expires_at) "
+                                 "ON sova_order_intake.orders TO {}").format(who))
+
+
+@dataclass(frozen=True, slots=True)
+class IntakeLease:
+    acceptance_id: UUID
+    token: UUID
+    intent: OrderIntent
+    expires_at: datetime
+    attempt: int
+
+
+class PostgresOrderIntake:
+    def __init__(self, connect, *, tenant, run, capacity=1024, window_seconds=300):
+        if not callable(connect) or (type(capacity) is not int or not 1 <= capacity <= 4096
+                or type(window_seconds) is not int or not 1 <= window_seconds <= 3600):
+            raise ContractError("Bounded intake database, run capacity and completion window required")
+        self.connect, self.scope = connect, (identifier(tenant), identifier(run))
+        self.capacity, self.window = capacity, timedelta(seconds=window_seconds)
+
+    @staticmethod
+    def _clock(conn):
+        conn.execute("SET LOCAL statement_timeout='2000ms'")
+        conn.execute("SET LOCAL TIME ZONE 'UTC'")
+        return utc(conn.execute("SELECT clock_timestamp()").fetchone()[0])
+
+    @staticmethod
+    def _snapshot(row, now):
+        receipt_id, customer, key, _amount, state, receipt, side, expires_at, attempts, lease_until = row
+        if state in ("pending", "leased"):
+            exhausted = attempts >= _MAX_ATTEMPTS and (lease_until is None or lease_until <= now)
+            state = "review" if expires_at <= now or exhausted else "accepted"
+        response = {"acceptance_id": receipt_id.hex, "customer": customer, "idempotency_key": key,
+                    "state": state, "expires_at": expires_at.isoformat()}
+        if state == "confirmed":
+            response.update(receipt=receipt, served_by=side)
+        return response
+
+    def accept(self, intent):
+        if not isinstance(intent, OrderIntent):
+            raise ContractError("Validated idempotent order required")
+        with self.connect() as conn:
+            self._clock(conn)
+            conn.execute("SET LOCAL synchronous_commit=on")
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s),hashtext(%s))", self.scope)
+            now = utc(conn.execute("SELECT clock_timestamp()").fetchone()[0])
+            identity = (*self.scope, intent.customer, intent.idempotency_key)
+            row = conn.execute("SELECT " + _FIELDS + " FROM sova_order_intake.orders "
+                "WHERE (tenant_id,run_id,customer,idempotency_key)=(%s,%s,%s,%s)", identity).fetchone()
+            if row is not None:
+                if row[3] != Decimal(intent.amount):
+                    raise IntakeConflict("Existing acceptance has a different amount")
+            else:
+                used = conn.execute("SELECT count(*) FROM sova_order_intake.orders WHERE tenant_id=%s AND run_id=%s",
+                                    self.scope).fetchone()[0]
+                if used >= self.capacity:
+                    raise IntakeBusy("Intake capacity reached")
+                row = conn.execute("""INSERT INTO sova_order_intake.orders
+                    (tenant_id,run_id,customer,idempotency_key,amount,expires_at)
+                    VALUES (%s,%s,%s,%s,%s,clock_timestamp()+%s) RETURNING """ + _FIELDS,
+                    (*identity, Decimal(intent.amount), self.window)).fetchone()
+            result = self._snapshot(row, now)
+        return result  # Only after the PostgreSQL fsync commitment returns.
+
+    def status(self, acceptance_id, customer):
+        if not isinstance(acceptance_id, UUID):
+            raise ContractError("Valid acceptance ID required")
+        with self.connect() as conn:
+            now = self._clock(conn)
+            row = conn.execute("SELECT " + _FIELDS + " FROM sova_order_intake.orders "
+                "WHERE tenant_id=%s AND run_id=%s AND acceptance_id=%s AND customer=%s",
+                (*self.scope, acceptance_id, identifier(customer))).fetchone()
+            return self._snapshot(row, now) if row else None
+
+    def claim(self, *, lease_seconds=20):
+        if type(lease_seconds) is not int or not 1 <= lease_seconds <= 60:
+            raise ContractError("Bounded intake dispatch lease required")
+        token = uuid4()
+        with self.connect() as conn:
+            self._clock(conn)
+            row = conn.execute("""WITH candidate AS (
+                   SELECT tenant_id,run_id,acceptance_id FROM sova_order_intake.orders
+                   WHERE tenant_id=%s AND run_id=%s AND expires_at>clock_timestamp()
+                     AND ready_at<=clock_timestamp() AND attempts<%s
+                     AND (state='pending' OR (state='leased' AND lease_until<=clock_timestamp()))
+                   ORDER BY ready_at,accepted_at,acceptance_id LIMIT 1 FOR UPDATE SKIP LOCKED
+                ) UPDATE sova_order_intake.orders o
+                   SET state='leased', attempts=o.attempts+1, lease_token=%s,
+                       lease_until=least(o.expires_at,clock_timestamp()+%s)
+                FROM candidate c WHERE (o.tenant_id,o.run_id,o.acceptance_id)=(c.tenant_id,c.run_id,c.acceptance_id)
+                RETURNING o.acceptance_id,o.customer,o.idempotency_key,o.amount,o.lease_until,o.attempts""",
+                (*self.scope, _MAX_ATTEMPTS, token, timedelta(seconds=lease_seconds))).fetchone()
+            if row is None:
+                return None
+            acceptance_id, customer, key, amount, deadline, attempt = row
+            return IntakeLease(acceptance_id, token, OrderIntent(acceptance_id.hex, customer, key, str(amount)), deadline, attempt)
+
+    def allows_submission(self, lease, *, reserve_seconds=3):
+        if not isinstance(lease, IntakeLease) or type(reserve_seconds) is not int or not 1 <= reserve_seconds <= 5:
+            raise ContractError("Current intake lease and bounded submission time required")
+        with self.connect() as conn:
+            self._clock(conn)
+            return conn.execute("""SELECT EXISTS(SELECT 1 FROM sova_order_intake.orders
+                WHERE tenant_id=%s AND run_id=%s AND acceptance_id=%s AND lease_token=%s
+                  AND state='leased' AND lease_until>clock_timestamp()+%s)""",
+                (*self.scope, lease.acceptance_id, lease.token, timedelta(seconds=reserve_seconds))).fetchone()[0]
+
+    def settle(self, lease, *, receipt=None, served_by=None, retry_seconds=1, review_required=False):
+        if not isinstance(lease, IntakeLease) or type(retry_seconds) is not int or not 1 <= retry_seconds <= 10:
+            raise ContractError("Current intake lease and bounded retry delay required")
+        request = {"customer": lease.intent.customer, "idempotency_key": lease.intent.idempotency_key,
+                   "amount": lease.intent.amount}
+        if (type(review_required) is not bool or (receipt is None) != (served_by is None)
+                or (receipt is not None and (review_required or served_by not in ("source", "target")
+                                             or not receipt_matches(receipt, request)))):
+            raise ContractError("Authenticated result does not match the accepted order")
+        target = "review" if review_required else ("pending" if receipt is None else "confirmed")
+        with self.connect() as conn:
+            self._clock(conn)
+            changed = conn.execute("""UPDATE sova_order_intake.orders
+                SET state=CASE WHEN %s='pending' AND (attempts>=%s OR expires_at<=clock_timestamp()+%s)
+                               THEN 'review' ELSE %s END,
+                    receipt=%s, served_by=%s, lease_token=NULL, lease_until=NULL,
+                    ready_at=clock_timestamp()+%s
+                WHERE tenant_id=%s AND run_id=%s AND acceptance_id=%s AND lease_token=%s
+                  AND state='leased' AND lease_until>clock_timestamp()
+                RETURNING acceptance_id""", (target, _MAX_ATTEMPTS, timedelta(seconds=retry_seconds), target,
+                    Jsonb(receipt) if receipt is not None else None, served_by, timedelta(seconds=retry_seconds),
+                    *self.scope, lease.acceptance_id, lease.token)).fetchone()
+            if changed is None:
+                raise IntakeLeaseLost("Intake dispatch lease is expired or no longer current")

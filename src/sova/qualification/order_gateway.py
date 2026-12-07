@@ -9,14 +9,18 @@ import re
 import ssl
 import time
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 import httpx
+from psycopg import Error as PostgresError
+from starlette.concurrency import run_in_threadpool
 
 from sova.adapters.kubernetes.https import private_text
 from sova.domain.json_documents import json_document
-from sova.qualification.http_orders import fixed_origin
+from sova.qualification.http_orders import fixed_origin, order_response
+from sova.qualification.order_intake import IntakeBusy, IntakeConflict, PostgresOrderIntake, open_intake
 from sova.qualification.requests import OrderIntent, identifier, receipt_matches
 from sova.service.http_boundary import RequestBodyBoundary
 
@@ -76,17 +80,25 @@ class _UpstreamRetryWindow:
             self.changed.notify_all()
 
 
-def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, transport=None):
-    """Serve a bounded in-memory wait. Committed results live in the application DB."""
+def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, transport=None,
+                  intake=None, client_token=None):
+    """Serve bounded synchronous orders and optional durable acceptance."""
     origin = fixed_origin(origin)
     if urlsplit(origin).scheme != "https":
         raise ValueError("Registered HTTPS upstream required")
     if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", bearer_token):
         raise ValueError("A scoped order credential is required")
+    if client_token is not None and not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", client_token):
+        raise ValueError("A scoped client credential is required")
+    if intake is not None and (client_token is None or hmac.compare_digest(client_token, bearer_token)):
+        raise ValueError("Durable intake requires a client credential separate from the upstream credential")
+    supplied_credential = ("Bearer " + (client_token if client_token is not None else bearer_token)).encode()
     identifier(tenant)
     identifier(run)
     if type(capacity) is not int or not 1 <= capacity <= 64:
         raise ValueError("A bounded gateway capacity is required")
+    if intake is not None and (not isinstance(intake, PostgresOrderIntake) or intake.scope != (tenant, run)):
+        raise ValueError("Durable intake must match the registered order scope")
     context = ssl.create_default_context(cafile=ca_file)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
 
@@ -105,6 +117,7 @@ def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, tra
             app.state.slots = asyncio.Semaphore(capacity)
             app.state.connections = asyncio.Semaphore(connections)
             app.state.retry_window = _UpstreamRetryWindow()
+            app.state.intake_slots = asyncio.Semaphore(8)
             yield
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -125,55 +138,78 @@ def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, tra
         return {"status": "ok"}
 
     async def upstream(intent, method, timeout):
-        headers = {
-            "authorization": "Bearer " + bearer_token,
-            "x-qualification-tenant": tenant, "x-qualification-run": run,
-            "idempotency-key": intent.idempotency_key, "accept-encoding": "identity",
-        }
-        key = {"customer": intent.customer, "idempotency_key": intent.idempotency_key}
-        inputs = {"params": key} if method == "GET" else {
-            "json": {"customer": intent.customer, "amount": intent.amount},
-        }
-        try:
-            async with asyncio.timeout(timeout):
-                async with app.state.upstream.stream(
-                    method, origin + "/orders", timeout=timeout, headers=headers, **inputs,
-                ) as response:
-                    side = response.headers.get("x-sova-side")
-                    side = side if side in ("source", "target") else None
-                    if response.status_code not in (200, 201):
-                        return response.status_code, side, None, response.headers.get("retry-after")
-                    if response.headers.get("content-encoding", "identity") != "identity":
-                        return 500, None, None, None
-                    body = bytearray()
-                    async for chunk in response.aiter_bytes(chunk_size=4096):
-                        body.extend(chunk)
-                        if len(body) > 4096:
-                            return 500, None, None, None
-                    return response.status_code, side, json_document(body.decode(), 4096), None
-        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError, TimeoutError):
-            return 503, None, None, None
-        except (ValueError, TypeError):
-            return 500, None, None, None
+        return await order_response(app.state.upstream, origin, bearer_token=bearer_token, tenant=tenant,
+                                    run=run, intent=intent, method=method, timeout=timeout)
 
-    @app.api_route("/orders", methods=["GET", "POST"])
-    async def orders(request: Request):
+    def authorization_error(request):
         authorization = request.headers.getlist("authorization")
         if len(authorization) != 1 or not hmac.compare_digest(
-            authorization[0].encode("latin-1"), ("Bearer " + bearer_token).encode(),
+            authorization[0].encode("latin-1"), supplied_credential,
         ):
             return result(401, body={"error": "unauthorized"})
         if (request.headers.getlist("x-qualification-tenant") != [tenant]
                 or request.headers.getlist("x-qualification-run") != [run]):
             return result(403, body={"error": "scope mismatch"})
+
+    async def submitted_order(request):
+        keys = request.headers.getlist("idempotency-key")
+        payload = json_document((await request.body()).decode(), 4096)
+        if len(keys) != 1 or type(payload) is not dict or set(payload) != {"customer", "amount"}:
+            raise ValueError("Exact order request required")
+        return OrderIntent("gateway", payload["customer"], keys[0], payload["amount"])
+
+    if intake is not None:
+        @app.post("/order-intake")
+        async def accept_order(request: Request):
+            error = authorization_error(request)
+            if error is not None:
+                return error
+            try:
+                intent = await submitted_order(request)
+            except (ValueError, TypeError):
+                return result(422, body={"error": "invalid order"})
+            if app.state.intake_slots.locked():
+                return result(503, body={"error": "order intake capacity reached"})
+            try:
+                async with app.state.intake_slots:
+                    row = await run_in_threadpool(intake.accept, intent)
+            except IntakeConflict:
+                return result(409, body={"error": "idempotency conflict"})
+            except (IntakeBusy, PostgresError):
+                return result(503, body={"error": "order acceptance unconfirmed"})
+            status = {"accepted": 202, "confirmed": 200, "review": 409}[row["state"]]
+            response = result(status, body=row)
+            response.headers["location"] = "/order-intake/" + row["acceptance_id"]
+            return response
+
+        @app.get("/order-intake/{acceptance_id}")
+        async def order_status(request: Request, acceptance_id: str):
+            error = authorization_error(request)
+            if error is not None:
+                return error
+            customers = request.headers.getlist("x-order-customer")
+            if not re.fullmatch(r"[a-f0-9]{32}", acceptance_id) or request.query_params or len(customers) != 1:
+                return result(422, body={"error": "invalid acceptance inquiry"})
+            if app.state.intake_slots.locked():
+                return result(503, body={"error": "order intake capacity reached"})
+            try:
+                async with app.state.intake_slots:
+                    row = await run_in_threadpool(intake.status, UUID(hex=acceptance_id), customers[0])
+            except ValueError:
+                return result(422, body={"error": "invalid acceptance inquiry"})
+            except PostgresError:
+                return result(503, body={"error": "order status unconfirmed"})
+            return result(200, body=row) if row is not None else result(404, body={"error": "not found"})
+
+    @app.api_route("/orders", methods=["GET", "POST"])
+    async def orders(request: Request):
+        error = authorization_error(request)
+        if error is not None:
+            return error
         initial = request.method
         try:
             if initial == "POST":
-                keys = request.headers.getlist("idempotency-key")
-                payload = json_document((await request.body()).decode(), 4096)
-                if len(keys) != 1 or type(payload) is not dict or set(payload) != {"customer", "amount"}:
-                    raise ValueError("Exact order request required")
-                intent = OrderIntent("gateway", payload["customer"], keys[0], payload["amount"])
+                intent = await submitted_order(request)
             else:
                 query = request.query_params
                 if len(query.multi_items()) != 2 or set(query) != {"customer", "idempotency_key"}:
@@ -268,9 +304,13 @@ def main():
     parser.add_argument("--key", required=True)
     args = parser.parse_args()
     config = json.loads(private_text(args.config))
-    if type(config) is not dict or set(config) != {"origin", "ca_file", "token_file", "tenant", "run"}:
+    base = {"origin", "ca_file", "token_file", "tenant", "run"}
+    if type(config) is not dict or set(config) not in (base, base | {"intake", "client_token_file"}):
         raise ValueError("Exact isolated order gateway configuration required")
-    token = private_text(config.pop("token_file")).strip()
+    token = private_text(config.pop("token_file"), limit=256).strip()
+    if "intake" in config:
+        config["intake"] = open_intake(config["intake"], tenant=config["tenant"], run=config["run"])
+        config["client_token"] = private_text(config.pop("client_token_file"), limit=256).strip()
     uvicorn.run(
         order_gateway(**config, bearer_token=token), host="127.0.0.1", port=args.listen,
         ssl_certfile=args.cert, ssl_keyfile=args.key, server_header=False,

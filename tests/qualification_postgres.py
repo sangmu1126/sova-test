@@ -168,7 +168,7 @@ def main():
     parser.add_argument("--security-source", type=Path, required=True)
     parser.add_argument("--pool-source", type=Path, help="Pinned psycopg_pool source for pool suites or arrivals comparison")
     parser.add_argument("--artifacts", type=Path, required=True, help="New private output directory")
-    parser.add_argument("--suite", choices=("requests", "arrivals", "ai", "protection", "telemetry", "security-patch", "service", "runtime", "worker", "startup", "pods", "pod-http", "authority", "bootstrap", "clocks", "backpressure", "restore", "timing", "profile", "pool", "pool-lifecycle", "settlement", "physical-recovery", "control-restore", "journey", "history"), default="requests",
+    parser.add_argument("--suite", choices=("requests", "arrivals", "intake", "ai", "protection", "telemetry", "security-patch", "service", "runtime", "worker", "startup", "pods", "pod-http", "authority", "bootstrap", "clocks", "backpressure", "restore", "timing", "profile", "pool", "pool-lifecycle", "settlement", "physical-recovery", "control-restore", "journey", "history"), default="requests",
                         help="MQ-02, service, runtime API, or worker process/fault qualification checks")
     parser.add_argument("--local-model-config", "--local-vllm-config", dest="local_model_config", type=Path,
                         help="Private route configuration for a run-owned loopback model endpoint")
@@ -189,9 +189,9 @@ def main():
     parser.add_argument("--browser-node", type=Path)
     parser.add_argument("--keycloak-image", help="Exact cached Keycloak image ID, required only for journey")
     args = parser.parse_args()
-    if args.case_filter and (args.suite not in {"arrivals", "authority", "security-patch", "telemetry", "service"}
+    if args.case_filter and (args.suite not in {"arrivals", "intake", "authority", "security-patch", "telemetry", "service"}
                              or not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", args.case_filter)):
-        parser.error("Case filtering requires one name in arrivals, authority, security-patch, telemetry or service")
+        parser.error("Case filtering requires one name in arrivals, intake, authority, security-patch, telemetry or service")
     if args.local_model_config and (args.suite != "ai" or not args.local_model_config.is_file()):
         parser.error("A local model configuration file requires the AI suite")
     witness_env = {}
@@ -243,7 +243,7 @@ def main():
         parser.error("The pinned security source's src directory is required")
     root = Path(__file__).resolve().parents[1]
     args.artifacts.mkdir(parents=True, mode=0o700, exist_ok=False)
-    run = {"requests": "mq02-", "arrivals": "order-arrivals-", "ai": "ai-dispatch-", "protection": "protection-parity-", "telemetry": "workload-telemetry-", "security-patch": "security-patch-", "service": "mq03-", "runtime": "mq03-runtime-",
+    run = {"requests": "mq02-", "arrivals": "order-arrivals-", "intake": "order-intake-", "ai": "ai-dispatch-", "protection": "protection-parity-", "telemetry": "workload-telemetry-", "security-patch": "security-patch-", "service": "mq03-", "runtime": "mq03-runtime-",
            "worker": "mq04-worker-", "startup": "worker-startup-", "pods": "worker-pods-", "pod-http": "worker-http-", "authority": "authority-read-", "bootstrap": "database-bootstrap-", "clocks": "clock-observation-", "backpressure": "lookup-backpressure-", "restore": "restore-snapshot-", "timing": "cutover-timing-", "profile": "worker-profile-", "pool": "control-pool-", "pool-lifecycle": "pool-lifecycle-", "settlement": "effect-settlement-", "physical-recovery": "physical-recovery-", "control-restore": "control-restore-", "journey": "workspace-journey-", "history": "change-history-"}[args.suite] + uuid4().hex
     container, network = "sova-" + run, "sova-network-" + run
     report = {"run_id": run, "image_id": args.image, "shared_environment_used": False,
@@ -273,6 +273,14 @@ def main():
                         root / "examples/qualification/orders-http-postgres-v1.json"]
     tests = ["tests/unit/test_request_qualification.py", "tests/unit/test_order_canary_runtime.py",
              "tests/integration/test_order_http_handoff.py"]
+    if args.suite == "intake":
+        tests = ["tests/integration/test_order_intake.py", "tests/unit/test_order_gateway.py",
+                 "tests/integration/test_postgres_real_handoff.py::test_final_sequence_check_includes_the_first_unissued_value"]
+        measured_sources.extend([*(root / test.split("::", 1)[0] for test in tests), root / "tests/handoff_drive.py",
+                                 root / "tests/handoff_support.py", root / "tests/postgres_business.py",
+                                 root / "src/sova/adapters/postgres_offline_copy.py",
+                                 root / "src/sova/adapters/postgres_sequences.py",
+                                 root / "src/sova/adapters/sql/postgres_order_intake_v1.sql"])
     if args.suite == "arrivals":
         tests = ["tests/integration/test_order_arrivals.py"]
         measured_sources.extend([root / tests[-1], root / "tests/handoff_drive.py", root / "tests/handoff_support.py",

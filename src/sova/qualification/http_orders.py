@@ -1,11 +1,13 @@
 """Fixed-origin order requests, journalled before each real HTTP transmission."""
 
+import asyncio
 import ipaddress
 import json
 from urllib.parse import urlsplit
 
 import httpx
 
+from sova.domain.json_documents import json_document
 from sova.qualification.requests import OrderIntent, receipt_matches
 
 
@@ -22,6 +24,40 @@ def fixed_origin(origin):
         if not loopback:
             raise ValueError("Plain HTTP is allowed only for loopback tests")
     return origin.rstrip("/")
+
+
+async def order_response(client, origin, *, bearer_token, tenant, run, intent, method, timeout):
+    headers = {
+        "authorization": "Bearer " + bearer_token,
+        "x-qualification-tenant": tenant, "x-qualification-run": run,
+        "idempotency-key": intent.idempotency_key, "accept-encoding": "identity",
+    }
+    key = {"customer": intent.customer, "idempotency_key": intent.idempotency_key}
+    inputs = {"params": key} if method == "GET" else {
+        "json": {"customer": intent.customer, "amount": intent.amount},
+    }
+    try:
+        async with asyncio.timeout(timeout):
+            async with client.stream(
+                method, origin + "/orders", timeout=timeout, headers=headers, **inputs,
+            ) as response:
+                side = response.headers.get("x-sova-side")
+                side = side if side in ("source", "target") else None
+                if response.status_code not in (200, 201):
+                    return response.status_code, side, None, response.headers.get("retry-after")
+                if response.headers.get("content-encoding", "identity") != "identity":
+                    return 500, None, None, None
+                body = bytearray()
+                async for chunk in response.aiter_bytes(chunk_size=4096):
+                    body.extend(chunk)
+                    if len(body) > 4096:
+                        return 500, None, None, None
+                return response.status_code, side, json_document(body.decode(), 4096), None
+    except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError, TimeoutError):
+        return 503, None, None, None
+    except (ValueError, TypeError):
+        return 500, None, None, None
+
 
 
 class OrderHttpClient:
