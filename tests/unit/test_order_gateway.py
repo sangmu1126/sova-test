@@ -3,6 +3,7 @@
 import asyncio
 from collections import deque
 import ssl
+import time
 
 from fastapi.testclient import TestClient
 import httpx
@@ -125,5 +126,55 @@ def test_shared_outage_has_one_probe_per_interval_while_orders_wait(monkeypatch)
             assert all(response.headers["x-sova-order-waited"] == "true" for response in results)
         assert methods[0] == "POST" and 1 <= methods[1:].count("GET") <= 4
         assert "POST" not in methods[1:]
+
+    asyncio.run(exercise())
+
+
+def test_a_late_failure_cannot_reopen_the_outage_after_readback():
+    async def exercise():
+        window = gateway._UpstreamRetryWindow()
+        deadline = time.monotonic() + 2
+        first, _, _ = await window.admit(deadline)
+        delayed, _, _ = await window.admit(deadline)
+        await window.finish(first, probe=False, retry_in=0, recovered=False)
+        recovery, probe, _ = await window.admit(deadline)
+        assert probe
+        await window.finish(recovery, probe=True, retry_in=None, recovered=True)
+        await window.finish(delayed, probe=False, retry_in=10, recovered=False)
+        _, probe, waited = await window.admit(deadline)
+        assert not probe and not waited
+
+    asyncio.run(exercise())
+
+
+def test_a_local_connection_wait_does_not_consume_the_upstream_attempt(monkeypatch):
+    monkeypatch.setattr(gateway, "UPSTREAM_CONNECTIONS", 1)
+    monkeypatch.setattr(gateway, "ATTEMPT_SECONDS", 0.2)
+
+    async def exercise():
+        active, peak, methods = 0, 0, []
+
+        async def upstream(request):
+            nonlocal active, peak
+            methods.append(request.method)
+            active += 1
+            peak = max(peak, active)
+            try:
+                await asyncio.sleep(0.09)
+                return httpx.Response(200, headers={"x-sova-side": "target"},
+                    json=RECEIPT | {"idempotency_key": request.headers["idempotency-key"]})
+            finally:
+                active -= 1
+
+        app = gateway.order_gateway("https://active.example.test", ca_file=ssl.get_default_verify_paths().cafile,
+                                    bearer_token=TOKEN, tenant="tenant", run="trial",
+                                    transport=httpx.MockTransport(upstream))
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://test-gateway",
+        ) as client:
+            responses = await asyncio.gather(*(client.post("/orders", json=ORDER,
+                headers=HEADERS | {"idempotency-key": f"order-{i}"}) for i in range(4)))
+        assert {response.status_code for response in responses} == {200}
+        assert peak == 1 and methods == ["POST"] * 4
 
     asyncio.run(exercise())

@@ -51,24 +51,24 @@ class _UpstreamRetryWindow:
                     return None
                 if not self.probing and now >= self.next_check:
                     self.probing = True
-                    return self.revision, waited
+                    return self.revision, True, waited
                 wait = deadline if self.probing else min(deadline, self.next_check)
                 try:
                     async with asyncio.timeout(wait - now):
                         await self.changed.wait()
                 except TimeoutError:
                     continue
-            return (-1, waited) if time.monotonic() < deadline else None
+            return (self.revision, False, waited) if time.monotonic() < deadline else None
 
-    async def finish(self, ticket, *, retry_in, recovered):
+    async def finish(self, revision, *, probe, retry_in, recovered):
         async with self.changed:
-            if retry_in is not None:
+            if retry_in is not None and revision == self.revision:
                 self.revision += 1
                 self.paused = True
                 self.next_check = max(self.next_check, time.monotonic() + min(retry_in, DEADLINE_SECONDS))
-            if ticket >= 0:
+            if probe:
                 self.probing = False
-                if recovered and ticket == self.revision:
+                if recovered and revision == self.revision:
                     self.paused = False
                     self.next_check = 0.0
                 elif retry_in is None:
@@ -103,6 +103,7 @@ def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, tra
         ) as client:
             app.state.upstream = client
             app.state.slots = asyncio.Semaphore(capacity)
+            app.state.connections = asyncio.Semaphore(connections)
             app.state.retry_window = _UpstreamRetryWindow()
             yield
 
@@ -193,31 +194,43 @@ def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, tra
                     break
                 if delay:
                     await asyncio.sleep(delay)
-                window = app.state.retry_window
-                admission = await window.admit(deadline)
-                if admission is None:
-                    break
-                ticket, shared_wait = admission
-                waited = waited or shared_wait
-                retry_in, recovered = None, False
+                connections = app.state.connections
+                waited = waited or connections.locked()
                 try:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
+                    # Local queueing consumes only the request budget. It must
+                    # never be reported as a failed probe of the active app.
+                    async with asyncio.timeout(deadline - time.monotonic()):
+                        await connections.acquire()
+                except TimeoutError:
+                    break
+                try:
+                    window = app.state.retry_window
+                    admission = await window.admit(deadline)
+                    if admission is None:
                         break
-                    if ticket >= 0:
-                        method = "GET"
-                    status, side, body, hint = await upstream(intent, method, min(ATTEMPT_SECONDS, remaining))
-                    if status in _TRANSIENT and (hint is None or re.fullmatch(r"[0-9]{1,5}", hint)):
-                        retry_in = max(RETRY_INTERVAL_SECONDS, int(hint or "0"))
-                    if side and method == "GET":
-                        recovered = status == 404 or (
-                            status in (200, 201) and isinstance(body, dict) and receipt_matches(body, {
-                                "customer": intent.customer, "idempotency_key": intent.idempotency_key,
-                                "amount": intent.amount if initial == "POST" else body.get("amount"),
-                            }))
+                    revision, probe, shared_wait = admission
+                    waited = waited or shared_wait
+                    retry_in, recovered = None, False
+                    try:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        if probe:
+                            method = "GET"
+                        status, side, body, hint = await upstream(intent, method, min(ATTEMPT_SECONDS, remaining))
+                        if status in _TRANSIENT and (hint is None or re.fullmatch(r"[0-9]{1,5}", hint)):
+                            retry_in = max(RETRY_INTERVAL_SECONDS, int(hint or "0"))
+                        if side and method == "GET":
+                            recovered = status == 404 or (
+                                status in (200, 201) and isinstance(body, dict) and receipt_matches(body, {
+                                    "customer": intent.customer, "idempotency_key": intent.idempotency_key,
+                                    "amount": intent.amount if initial == "POST" else body.get("amount"),
+                                }))
+                    finally:
+                        if probe or retry_in is not None:
+                            await window.finish(revision, probe=probe, retry_in=retry_in, recovered=recovered)
                 finally:
-                    if ticket >= 0 or retry_in is not None:
-                        await window.finish(ticket, retry_in=retry_in, recovered=recovered)
+                    connections.release()
                 if status in (200, 201):
                     expected = {"customer": intent.customer, "idempotency_key": intent.idempotency_key,
                                 "amount": body.get("amount") if isinstance(body, dict) else None}
