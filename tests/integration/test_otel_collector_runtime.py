@@ -487,6 +487,10 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
             check=False,
         )
         assert validation.returncode == 0, validation.stderr[-8000:]
+        with socket.socket() as source_socket, socket.socket() as target_socket:
+            source_socket.bind(("127.0.0.1", 0))
+            target_socket.bind(("127.0.0.1", 0))
+            source_port, target_port = source_socket.getsockname()[1], target_socket.getsockname()[1]
         docker(
             "run",
             "-d",
@@ -495,9 +499,9 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
             "--label",
             "io.sova.fixture=collector-qualification",
             "--publish",
-            "127.0.0.1::4318",
+            f"127.0.0.1:{source_port}:4318",
             "--publish",
-            "127.0.0.1::4319",
+            f"127.0.0.1:{target_port}:4319",
             *common,
             candidate,
             "--config=/config.json",
@@ -725,10 +729,46 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
             from examples.consultation.service import create_app
             from examples.consultation.storage import DatabaseBoundary
 
+            def install_credential(path, value):
+                replacement = path.with_suffix(".next")
+                replacement.touch(mode=0o600)
+                replacement.write_text(value)
+                replacement.replace(path)
+
+            def credential_status(value):
+                return send("source", value, payload=b"").status_code
+
+            def restart_own_collector(allowed, retiring=None):
+                found = docker("inspect", "--format", '{{index .Config.Labels "io.sova.fixture"}}', name)
+                assert found.stdout.strip() == "collector-qualification"
+                docker("restart", name)
+                current = json.loads(docker("inspect", name).stdout)[0]["NetworkSettings"]["Ports"]
+                assert current == ports
+                deadline = time.monotonic() + 30
+                status = None
+                while time.monotonic() < deadline:
+                    try:
+                        status = credential_status(allowed)
+                        if status == 200:
+                            break
+                    except requests.ConnectionError:
+                        pass
+                    time.sleep(.3)
+                else:
+                    container = docker("inspect", "--format", "{{.State.Status}}", name).stdout.strip()
+                    pytest.fail(f"The owned Collector did not activate the registration (HTTP {status}, container {container})")
+                if retiring is not None:
+                    status = credential_status(retiring)
+                    assert status in (401, 403)
+
+            producer_file = tmp_path / "active-producer.token"
+            install_credential(producer_file, values["source"])
+            collector_file = tokens / "source.token"
+            following = secrets.token_hex(32)
             route = tmp_path / "producer.json"
             route.write_text(json.dumps({"origin": endpoints["source"].removesuffix("/v1/traces"),
                 "ca_file": str(tmp_path / "tls/ca.pem"), "cert_file": str(tmp_path / "tls/producer.pem"),
-                "key_file": str(tmp_path / "tls/producer.key"), "token_file": str(tokens / "source.token")}))
+                "key_file": str(tmp_path / "tls/producer.key"), "token_file": str(producer_file)}))
             route.chmod(0o600)
             monkeypatch.setenv("CONSULTATION_OTLP_CONFIG_FILE", str(route))
 
@@ -746,6 +786,32 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
             consultation = create_app(store, origin=origin, objects=object())
             with TestClient(consultation, base_url=origin) as client:
                 assert client.get("/health").status_code == client.get("/health").status_code == 200
+                assert consultation.state.telemetry.log_provider.force_flush(timeout_millis=5000)
+                assert consultation.state.telemetry.provider.force_flush(timeout_millis=5000)
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    with lock:
+                        before = len(observations)
+                        delivered = any(record.event_name == "sova.workload.ready"
+                                        for payload in operational["logs"] for r in payload.resource_logs
+                                        for group in r.scope_logs for record in group.log_records)
+                    if before >= 5 and delivered:
+                        break
+                    time.sleep(.1)
+                else:
+                    pytest.fail("Readiness telemetry did not drain before Collector replacement")
+                install_credential(collector_file, values["source"] + "\n" + following + "\n")
+                restart_own_collector(following)
+                previous_status = credential_status(values["source"])
+                assert previous_status == 200
+                install_credential(producer_file, following)
+                install_credential(collector_file, following + "\n")
+                restart_own_collector(following, retiring=values["source"])
+                foreign_status = send("target", following, payload=b"").status_code
+                assert foreign_status in (401, 403)
+                replacement_status = credential_status(following)
+                retired_status = credential_status(values["source"])
+                assert replacement_status == 200 and retired_status in (401, 403)
                 store.ready = False
                 assert client.get("/health").status_code == client.get("/health").status_code == 503
                 store.ready = True
@@ -767,6 +833,19 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
                 "sova.workload.ready", "sova.workload.degraded", "sova.workload.recovered",
             ]
             assert {record.trace_id.hex() for record in workload_logs} <= {item.trace_id for item in observations}
+            if artifacts := os.environ.get("SOVA_TEST_QUALIFICATION_ARTIFACTS"):
+                proof = {
+                    "scope": "run-owned mTLS Collector",
+                    "previous_credential_during_overlap": previous_status,
+                    "previous_credential_after_retirement": retired_status,
+                    "current_credential": replacement_status,
+                    "current_credential_at_other_listener": foreign_status,
+                    "application_process_restarted": False,
+                    "collector_restarts": 2,
+                    "projected_application_spans": 5,
+                    "projected_application_events": [record.event_name for record in workload_logs],
+                }
+                (Path(artifacts) / "collector-credential-rotation.json").write_text(json.dumps(proof) + "\n")
             if reader:
                 deadline = time.monotonic() + 8
                 while True:

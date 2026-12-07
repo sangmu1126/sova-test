@@ -136,12 +136,28 @@ class WorkloadTelemetry:
             self.log_provider.shutdown()
 
 
-class _NoRedirectSession(requests.Session):
-    def __init__(self):
+def _collector_token(path):
+    token = private_text(path)
+    if not 32 <= len(token) <= 4096 or any(not "!" <= char <= "~" for char in token):
+        raise ValueError("Bounded collector credential required")
+    return token
+
+
+class _CollectorSession(requests.Session):
+    def __init__(self, endpoint, token_file):
         super().__init__()
         self.trust_env = False
+        self.endpoint = requests.Request("POST", endpoint).prepare().url
+        self.token_file = token_file
 
     def send(self, request, **kwargs):
+        if request.method != "POST" or request.url != self.endpoint:
+            raise requests.exceptions.InvalidURL("Unregistered collector request")
+        try:
+            token = _collector_token(self.token_file)
+        except (OSError, ValueError):
+            raise requests.exceptions.InvalidHeader("Collector credential unavailable") from None
+        request.headers["Authorization"] = "Bearer " + token
         response = super().send(request, **(kwargs | {"allow_redirects": False}))
         if 300 <= response.status_code <= 399:
             response.close()
@@ -150,7 +166,7 @@ class _NoRedirectSession(requests.Session):
 
 
 def configured_telemetry(*, application_id, environment, deployment_revision):
-    """Read operator-owned credentials once. Workload requests do not select a collector."""
+    """Pin the collector route and read the current operator-issued token per request."""
     args = {"application_id": application_id, "environment": environment, "deployment_revision": deployment_revision}
     path = os.environ.get("CONSULTATION_OTLP_CONFIG_FILE")
     if not path:
@@ -175,13 +191,12 @@ def configured_telemetry(*, application_id, environment, deployment_revision):
     if any(type(item) is not str or not Path(item).is_absolute() for item in paths):
         raise ValueError("Absolute collector credential references required")
     ca, cert, key, token_path = paths
-    token = private_text(token_path)
-    if not 32 <= len(token) <= 4096 or not token.isascii() or any(c.isspace() for c in token):
-        raise ValueError("Bounded collector credential required")
+    _collector_token(token_path)
     private_text(key)
     options = {"certificate_file": ca, "client_certificate_file": cert, "client_key_file": key,
-               "headers": {"Authorization": "Bearer " + token}, "timeout": 2}
+               "headers": {"Content-Type": "application/x-protobuf"}, "timeout": 2}
+    traces, logs = origin + "/v1/traces", origin + "/v1/logs"
     return WorkloadTelemetry(**args,
-        exporter=OTLPSpanExporter(endpoint=origin + "/v1/traces", session=_NoRedirectSession(), **options),
-        log_exporter=OTLPLogExporter(endpoint=origin + "/v1/logs", session=_NoRedirectSession(), **options),
+        exporter=OTLPSpanExporter(endpoint=traces, session=_CollectorSession(traces, token_path), **options),
+        log_exporter=OTLPLogExporter(endpoint=logs, session=_CollectorSession(logs, token_path), **options),
     )

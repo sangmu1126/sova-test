@@ -71,3 +71,38 @@ def test_onprem_object_storage_rejects_unpinned_origin(monkeypatch, endpoint):
     with pytest.raises(ValueError, match="HTTPS origin"):
         configured_objects()
     factory.assert_not_called()
+
+
+def test_collector_reloads_only_a_private_token_and_stops_before_unregistered_requests(tmp_path, monkeypatch):
+    import requests
+
+    from examples.consultation.telemetry import _CollectorSession
+
+    token = tmp_path / "token"
+    token.touch(mode=0o600)
+    token.write_text("a" * 40)
+    endpoint = "https://collector.internal:4318/v1/traces"
+    issued = []
+
+    def send(_, request, **kwargs):
+        issued.append((request.headers["Authorization"], kwargs["allow_redirects"]))
+        response = requests.Response()
+        response.status_code = 200
+        return response
+
+    monkeypatch.setattr(requests.Session, "send", send)
+    with _CollectorSession(endpoint, token) as session:
+        current = requests.Request("POST", endpoint).prepare()
+        session.send(current, allow_redirects=True)
+        replacement = tmp_path / "next"
+        replacement.touch(mode=0o600)
+        replacement.write_text("b" * 40)
+        replacement.replace(token)
+        session.send(current, allow_redirects=True)
+        token.chmod(0o644)
+        with pytest.raises(requests.exceptions.InvalidHeader, match="unavailable"):
+            session.send(current)
+        foreign = requests.Request("POST", "https://collector.internal:4318/v1/logs").prepare()
+        with pytest.raises(requests.exceptions.InvalidURL, match="Unregistered"):
+            session.send(foreign)
+    assert issued == [("Bearer " + "a" * 40, False), ("Bearer " + "b" * 40, False)]
