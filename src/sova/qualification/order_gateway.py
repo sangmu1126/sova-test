@@ -24,11 +24,56 @@ DEADLINE_SECONDS = 14
 ATTEMPT_SECONDS = 2
 MAX_ATTEMPTS = 16
 RETRY_INTERVAL_SECONDS = .9
+UPSTREAM_CONNECTIONS = 4
 _TRANSIENT = (502, 503, 504)
 _FORWARDED_ERRORS = {
     400: "bad request", 401: "unauthorized", 403: "scope mismatch",
     409: "business conflict", 413: "request too large", 422: "invalid order",
 }
+
+
+class _UpstreamRetryWindow:
+    """During a shared outage, allow one readback before resuming ordinary traffic."""
+
+    def __init__(self):
+        self.changed = asyncio.Condition()
+        self.paused = False
+        self.probing = False
+        self.next_check = 0.0
+        self.revision = 0
+
+    async def admit(self, deadline):
+        async with self.changed:
+            waited = self.paused
+            while self.paused:
+                now = time.monotonic()
+                if now >= deadline:
+                    return None
+                if not self.probing and now >= self.next_check:
+                    self.probing = True
+                    return self.revision, waited
+                wait = deadline if self.probing else min(deadline, self.next_check)
+                try:
+                    async with asyncio.timeout(wait - now):
+                        await self.changed.wait()
+                except TimeoutError:
+                    continue
+            return (-1, waited) if time.monotonic() < deadline else None
+
+    async def finish(self, ticket, *, retry_in, recovered):
+        async with self.changed:
+            if retry_in is not None:
+                self.revision += 1
+                self.paused = True
+                self.next_check = max(self.next_check, time.monotonic() + min(retry_in, DEADLINE_SECONDS))
+            if ticket >= 0:
+                self.probing = False
+                if recovered and ticket == self.revision:
+                    self.paused = False
+                    self.next_check = 0.0
+                elif retry_in is None:
+                    self.next_check = max(self.next_check, time.monotonic() + RETRY_INTERVAL_SECONDS)
+            self.changed.notify_all()
 
 
 def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, transport=None):
@@ -47,13 +92,18 @@ def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, tra
 
     @asynccontextmanager
     async def lifespan(app):
+        # Wait slots and active connections are separate bounds. Reopening a
+        # route must not dispatch all waiting requests into the DB at once.
+        connections = min(capacity, UPSTREAM_CONNECTIONS)
         async with httpx.AsyncClient(
             verify=context, trust_env=False, follow_redirects=False,
-            limits=httpx.Limits(max_connections=capacity, max_keepalive_connections=0),
+            limits=httpx.Limits(max_connections=connections, max_keepalive_connections=connections,
+                                keepalive_expiry=3),
             transport=transport,
         ) as client:
             app.state.upstream = client
             app.state.slots = asyncio.Semaphore(capacity)
+            app.state.retry_window = _UpstreamRetryWindow()
             yield
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -137,15 +187,37 @@ def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, tra
         async with slots:
             deadline = time.monotonic() + DEADLINE_SECONDS
             method, delay = initial, 0
+            waited = False
             for attempt in range(MAX_ATTEMPTS):
                 if time.monotonic() + delay >= deadline:
                     break
                 if delay:
                     await asyncio.sleep(delay)
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                window = app.state.retry_window
+                admission = await window.admit(deadline)
+                if admission is None:
                     break
-                status, side, body, hint = await upstream(intent, method, min(ATTEMPT_SECONDS, remaining))
+                ticket, shared_wait = admission
+                waited = waited or shared_wait
+                retry_in, recovered = None, False
+                try:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if ticket >= 0:
+                        method = "GET"
+                    status, side, body, hint = await upstream(intent, method, min(ATTEMPT_SECONDS, remaining))
+                    if status in _TRANSIENT and (hint is None or re.fullmatch(r"[0-9]{1,5}", hint)):
+                        retry_in = max(RETRY_INTERVAL_SECONDS, int(hint or "0"))
+                    if side and method == "GET":
+                        recovered = status == 404 or (
+                            status in (200, 201) and isinstance(body, dict) and receipt_matches(body, {
+                                "customer": intent.customer, "idempotency_key": intent.idempotency_key,
+                                "amount": intent.amount if initial == "POST" else body.get("amount"),
+                            }))
+                finally:
+                    if ticket >= 0 or retry_in is not None:
+                        await window.finish(ticket, retry_in=retry_in, recovered=recovered)
                 if status in (200, 201):
                     expected = {"customer": intent.customer, "idempotency_key": intent.idempotency_key,
                                 "amount": body.get("amount") if isinstance(body, dict) else None}
@@ -153,7 +225,7 @@ def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, tra
                         return result(502, body={"error": "unverified order response"})
                     if initial == "POST" and not receipt_matches(body, expected | {"amount": intent.amount}):
                         return result(409, body={"error": "business conflict"})
-                    return result(200, body=body, side=side, waited=attempt > 0)
+                    return result(200, body=body, side=side, waited=waited or attempt > 0)
                 if method == "GET" and status == 404 and side is not None:
                     if initial == "GET":
                         return result(404, body={"error": "not found"})

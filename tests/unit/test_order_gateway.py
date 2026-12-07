@@ -1,5 +1,6 @@
 """Transparent completion only for the registered, idempotent order contract."""
 
+import asyncio
 from collections import deque
 import ssl
 
@@ -84,3 +85,45 @@ def test_long_upstream_retry_hint_does_not_extend_the_request_budget(protocol):
     pending.append(httpx.Response(503, headers={"retry-after": "60"}))
     assert client.post("/orders", headers=HEADERS, json=ORDER).status_code == 503
     assert [item.method for item in requests] == ["POST"]
+
+
+def test_shared_outage_has_one_probe_per_interval_while_orders_wait(monkeypatch):
+    monkeypatch.setattr(gateway, "RETRY_INTERVAL_SECONDS", 0.04)
+
+    async def exercise():
+        stopped = asyncio.Event()
+        methods, recovered = [], False
+
+        async def upstream(request):
+            if not recovered:
+                methods.append(request.method)
+                stopped.set()
+                return httpx.Response(503)
+            if request.method == "GET":
+                return httpx.Response(404, headers={"x-sova-side": "target"})
+            return httpx.Response(200, headers={"x-sova-side": "target"},
+                                  json=RECEIPT | {"idempotency_key": request.headers["idempotency-key"]})
+
+        app = gateway.order_gateway("https://active.example.test", ca_file=ssl.get_default_verify_paths().cafile,
+                                    bearer_token=TOKEN, tenant="tenant", run="trial", capacity=32,
+                                    transport=httpx.MockTransport(upstream))
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://test-gateway",
+        ) as client:
+            def order(i):
+                return client.post("/orders", headers=HEADERS | {"idempotency-key": f"order-{i}"}, json=ORDER)
+
+            first = asyncio.create_task(order(0))
+            await asyncio.wait_for(stopped.wait(), timeout=1)
+            await asyncio.sleep(0.01)
+            pending = [asyncio.create_task(order(i)) for i in range(1, 17)]
+            await asyncio.sleep(0.13)
+            recovered = True
+            results = await asyncio.wait_for(asyncio.gather(first, *pending), timeout=2)
+            assert {response.status_code for response in results} == {200}
+            assert {response.json()["idempotency_key"] for response in results} == {f"order-{i}" for i in range(17)}
+            assert all(response.headers["x-sova-order-waited"] == "true" for response in results)
+        assert methods[0] == "POST" and 1 <= methods[1:].count("GET") <= 4
+        assert "POST" not in methods[1:]
+
+    asyncio.run(exercise())
