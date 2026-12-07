@@ -1,5 +1,6 @@
 const alertNames = {
   SovaSampledHealthErrors: "상태 확인 HTTP 5xx 증가",
+  SovaSampledAttachmentErrors: "첨부 요청 HTTP 5xx 증가",
   SovaHealthTelemetryAbsent: "상태 확인 지표 미수신",
 } as const;
 
@@ -79,7 +80,7 @@ function validAlerts(alerts: NonNullable<Workload["alerts"]>): boolean {
     !!alerts &&
     ["observed", "unverified"].includes(alerts.evaluation) &&
     Array.isArray(alerts.active) &&
-    alerts.active.length <= 2 &&
+    alerts.active.length <= Object.keys(alertNames).length &&
     (alerts.evaluation === "observed" || alerts.active.length === 0) &&
     new Set(alerts.active.map((item) => item?.name)).size === alerts.active.length &&
     alerts.active.every(
@@ -148,7 +149,7 @@ export function PrometheusSamples({
           ))}
         </tbody>
       </table>
-      <p>관리 진입점에 등록된 상태 확인 경로의 표본입니다.</p>
+      <p>상태 코드는 상태 확인 경로의 표본입니다. 경보는 등록된 경로에서 평가합니다.</p>
     </section>
   );
 }

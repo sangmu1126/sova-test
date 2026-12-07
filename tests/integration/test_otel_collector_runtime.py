@@ -32,6 +32,15 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.mark.postgres_tls
 def test_actual_database_login_failure_alerts_through_collector(postgres_database, tmp_path):
+    qualify_application_alert(postgres_database, tmp_path, dependency="database")
+
+
+@pytest.mark.postgres_tls
+def test_actual_attachment_unavailability_alerts_through_collector(postgres_database, tmp_path):
+    qualify_application_alert(postgres_database, tmp_path, dependency="attachment")
+
+
+def qualify_application_alert(postgres_database, tmp_path, *, dependency):
     configured = os.environ.get("SOVA_TEST_LOCAL_ALERT_RUNTIME")
     if not configured:
         pytest.skip("Explicit metric, Collector and alert runtime images required")
@@ -47,6 +56,7 @@ def test_actual_database_login_failure_alerts_through_collector(postgres_databas
     from examples.consultation.storage import ConsultationStore
     from examples.consultation.telemetry import WorkloadTelemetry
     from qualification_alert_delivery import main
+    from sova.service.prometheus_samples import ATTACHMENT_ALERT, ATTACHMENT_ROUTE, HEALTH_ALERTS
 
     dsn, _ = postgres_database
     namespace = "alert_" + uuid4().hex[:16]
@@ -54,6 +64,8 @@ def test_actual_database_login_failure_alerts_through_collector(postgres_databas
     out = Path(os.environ["SOVA_TEST_QUALIFICATION_ARTIFACTS"]) / "application-alert-delivery"
     runtime = json.loads(Path(configured).read_text())
     assert type(runtime) is dict and set(runtime) == {"prometheus", "alertmanager", "haproxy", "python", "collector"}
+    if dependency == "attachment":
+        out = out.with_name("attachment-alert-delivery")
     args = ["--artifacts", str(out)]
     for name, image in runtime.items():
         args.extend(("--" + name, image))
@@ -61,36 +73,71 @@ def test_actual_database_login_failure_alerts_through_collector(postgres_databas
         principal = sql.Identifier(role)
         admin.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOINHERIT").format(principal))
         try:
-            prepare(admin, schema=namespace, app_role=role, valid_until=datetime.now(UTC) + timedelta(minutes=5))
+            users = prepare(admin, schema=namespace, app_role=role, valid_until=datetime.now(UTC) + timedelta(minutes=10))
             spans = InMemorySpanExporter()
             telemetry = WorkloadTelemetry(application_id="orders", environment="source",
                                            deployment_revision="a" * 64, exporter=spans)
             store = ConsultationStore(lambda: psycopg.connect(dsn, user=role), environment="source", schema=namespace)
-            with TestClient(create_app(store, origin="http://127.0.0.1:8799", telemetry=telemetry,
-                                       objects=LocalObjects(tmp_path / "objects")),
-                            base_url="http://127.0.0.1:8799") as client:
-                def capture(phase):
-                    if phase == "first-failure":
-                        admin.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(principal))
-                    if phase == "recovered":
-                        admin.execute(sql.SQL("ALTER ROLE {} LOGIN").format(principal))
-                    expected = [503] if phase == "first-failure" else ([503] * 4 if phase == "repeated-failure" else [200])
-                    responses = [client.get("/health").status_code for _ in expected]
-                    assert responses == expected
+            origin = "http://127.0.0.1:8799"
+            objects = LocalObjects(tmp_path / "objects")
+            with TestClient(create_app(store, origin=origin, telemetry=telemetry, objects=objects),
+                            base_url=origin, headers={"Origin": origin}) as client:
+                path, route = "/health", "/health"
+                if dependency == "attachment":
+                    user = users[0]
+                    login = client.post("/api/session", json={"invite": user["invite"]})
+                    assert login.status_code == 200
+                    client.headers["X-Consultation-CSRF"] = login.json()["csrf"]
+                    attachment_id = str(uuid4())
+                    filename = objects.root / attachment_id
+                    offline = tmp_path / "temporarily-unavailable-attachment"
+                    content = b"isolated attachment availability proof"
+                    route = ATTACHMENT_ROUTE
+                    path = f"/api/rooms/{user['room_id']}/attachments/{attachment_id}"
+                    upload = client.put(path, content=content, headers={"Content-Type": "application/octet-stream"})
+                    assert upload.status_code == 200
                     assert telemetry.provider.force_flush(timeout_millis=4000)
-                    current = spans.get_finished_spans()
-                    assert len(current) == len(expected)
-                    assert all(span.attributes["http.route"] == "/health" for span in current)
-                    payload = encode_spans(current).SerializeToString()
                     spans.clear()
-                    return payload, responses
 
-                main(args, capture_health=capture)
+                def capture(phase):
+                    if phase in ("first-failure", "recovered"):
+                        if dependency == "attachment":
+                            (filename if phase == "first-failure" else offline).rename(
+                                offline if phase == "first-failure" else filename
+                            )
+                        else:
+                            verb = sql.SQL("NOLOGIN" if phase == "first-failure" else "LOGIN")
+                            admin.execute(sql.SQL("ALTER ROLE {} {}").format(principal, verb))
+                    expected = [503] if phase == "first-failure" else ([503] * 4 if phase == "repeated-failure" else [200])
+                    responses = [client.get(path) for _ in expected]
+                    assert [res.status_code for res in responses] == expected
+                    if dependency == "attachment":
+                        assert client.get("/health").status_code == 200
+                        for res in responses:
+                            if res.status_code == 200:
+                                assert res.content == content
+                            else:
+                                assert res.json() == {"error": "object_store_unavailable"}
+                    assert telemetry.provider.force_flush(timeout_millis=4000)
+                    finished = spans.get_finished_spans()
+                    current = [span for span in finished if span.attributes["http.route"] == route]
+                    assert len(current) == len(expected)
+                    if dependency == "attachment":
+                        health, = [span for span in finished if span.attributes["http.route"] == "/health"]
+                        assert health.attributes["http.response.status_code"] == 200
+                    payload = encode_spans(finished).SerializeToString()
+                    if dependency == "attachment":
+                        assert content not in payload and path.encode() not in payload
+                    spans.clear()
+                    return payload, expected
+
+                main(args, capture_http=capture, attachments=dependency == "attachment")
         finally:
             admin.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(namespace)))
             admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(principal))
     receipt = json.loads((out / "qualification.json").read_text())
     assert receipt["application_http_responses"] == [200, 503, 503, 503, 503, 503, 200]
+    assert receipt["selected_alert"] == (ATTACHMENT_ALERT if dependency == "attachment" else HEALTH_ALERTS[0])
     assert receipt["delivery"][:3] == [["firing", 503], ["firing", 204], ["resolved", 204]]
     assert receipt["scoped_api_firing_seen"] and receipt["containers_removed"] and receipt["network_removed"]
 

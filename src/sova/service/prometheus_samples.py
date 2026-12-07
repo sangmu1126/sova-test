@@ -19,6 +19,8 @@ _LABELS = ("sova_tenant_id", "sova_application_id", "sova_environment_id", "sova
 SAMPLED_HEALTH_METRIC = "sova_sampled_http_calls_total"
 ALERT_EVALUATION_METRIC = "sova_health_alert_evaluation"
 HEALTH_ALERTS = ("SovaSampledHealthErrors", "SovaHealthTelemetryAbsent")
+ATTACHMENT_ALERT = "SovaSampledAttachmentErrors"
+ATTACHMENT_ROUTE = "/api/rooms/{room_id}/attachments/{attachment_id}"
 _WINDOW_SECONDS = 45
 _ALERT_WINDOW_SECONDS = 15
 _LIMIT = 32768
@@ -62,9 +64,12 @@ def _currently_sampled(selected, window):
 def _query(labels):
     scoped = label_matchers(labels)
     alerts = 'ALERTS{' + scoped + ',alertname=~"' + "|".join(HEALTH_ALERTS) + '"}'
+    attachment = labels | {"http_route": ATTACHMENT_ROUTE}
+    attachment_alert = 'ALERTS{' + label_matchers(attachment) + ',alertname="' + ATTACHMENT_ALERT + '"}'
     return " or ".join((_currently_sampled(SAMPLED_HEALTH_METRIC + "{" + scoped + "}", _WINDOW_SECONDS),
                         _currently_sampled(ALERT_EVALUATION_METRIC + "{" + scoped + "}", _ALERT_WINDOW_SECONDS),
-                        _currently_sampled(alerts, _ALERT_WINDOW_SECONDS)))
+                        _currently_sampled(alerts, _ALERT_WINDOW_SECONDS),
+                        _currently_sampled(attachment_alert, _ALERT_WINDOW_SECONDS)))
 
 
 async def _read(spec, context, query, timestamp, transport):
@@ -90,7 +95,7 @@ def _rows(document):
     if type(data) is not dict or data.get("resultType") != "vector":
         raise ContractError("Expected a bounded metrics vector")
     series = data.get("result")
-    if type(series) is not list or len(series) > 19:
+    if type(series) is not list or len(series) > 16 + len(HEALTH_ALERTS) + 2:
         raise ContractError("Metrics vector exceeds per-workload limit")
     if any(type(row) is not dict or type(row.get("metric")) is not dict for row in series):
         raise ContractError("Invalid sampled metric row")
@@ -129,8 +134,10 @@ def _observe(document, labels, requested_at):
     evaluated = False
     counters = []
     for row in _rows(document):
-        metric, value = _row_sample(row, labels, requested_at)
-        metric_name = metric.get("__name__")
+        metric_name = row["metric"].get("__name__")
+        alert = row["metric"].get("alertname")
+        expected = labels | {"http_route": ATTACHMENT_ROUTE} if metric_name == "ALERTS" and alert == ATTACHMENT_ALERT else labels
+        metric, value = _row_sample(row, expected, requested_at)
         if metric_name == SAMPLED_HEALTH_METRIC:
             counters.append(row)
             continue
@@ -138,7 +145,7 @@ def _observe(document, labels, requested_at):
             evaluated = True
             continue
         name, state = metric.get("alertname"), metric.get("alertstate")
-        if (metric_name != "ALERTS" or value != "1" or name not in HEALTH_ALERTS
+        if (metric_name != "ALERTS" or value != "1" or name not in (*HEALTH_ALERTS, ATTACHMENT_ALERT)
                 or state not in ("pending", "firing") or name in active):
             raise ContractError("Unknown or ambiguous workload alert observation")
         active[name] = state

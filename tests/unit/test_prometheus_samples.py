@@ -4,7 +4,9 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from sova.domain.contracts import ContractError, ResourceScope
-from sova.service.prometheus_samples import _observe, _query, _series, read_prometheus_samples, sampled_health_labels
+from sova.service.prometheus_samples import (
+    ATTACHMENT_ALERT, ATTACHMENT_ROUTE, _observe, _query, _series, read_prometheus_samples, sampled_health_labels,
+)
 
 
 NOW = datetime(2026, 12, 7, tzinfo=UTC)
@@ -23,8 +25,9 @@ def sample(status="200", count="1"):
 
 
 def test_prometheus_query_is_fixed_scope_and_projects_only_counts():
-    assert _query(LABELS).count('sova_tenant_id="tenant"') == 6
+    assert _query(LABELS).count('sova_tenant_id="tenant"') == 8
     assert _query(LABELS).count('http_route="/health"') == 6
+    assert _query(LABELS).count(f'http_route="{ATTACHMENT_ROUTE}"') == 2
     assert "time() - timestamp" in _query(LABELS)
     assert _series(vector(sample(), sample("502")), LABELS, NOW.timestamp()) == [
         {"http_status": 200, "sampled_count": 1}, {"http_status": 502, "sampled_count": 1},
@@ -44,6 +47,20 @@ def test_health_alerts_cannot_be_reported_without_a_valid_evaluator_or_across_sc
     with pytest.raises(ContractError, match="scope"):
         _observe(vector(evaluator, firing | {"metric": firing["metric"] | {"sova_resource_id": "foreign"}}),
                  LABELS, NOW.timestamp())
+
+
+def test_attachment_alert_requires_exact_route_deployment_and_current_evaluation():
+    evaluator = {"metric": LABELS | {"__name__": "sova_health_alert_evaluation"}, "value": [NOW.timestamp(), "1"]}
+    firing = {"metric": LABELS | {"__name__": "ALERTS", "alertname": ATTACHMENT_ALERT, "alertstate": "firing",
+                                 "http_route": ATTACHMENT_ROUTE}, "value": [NOW.timestamp(), "1"]}
+    points, alerts = _observe(vector(sample(), evaluator, firing), LABELS, NOW.timestamp())
+    assert points == [{"http_status": 200, "sampled_count": 1}]
+    assert alerts == {"evaluation": "observed", "active": [{"name": ATTACHMENT_ALERT, "state": "firing"}]}
+    assert _observe(vector(firing), LABELS, NOW.timestamp())[1] == {"evaluation": "unverified", "active": []}
+    for mismatch in ({"http_route": "/health"}, {"sova_deployment_digest": "b" * 64}):
+        bad = firing | {"metric": firing["metric"] | mismatch}
+        with pytest.raises(ContractError, match="scope"):
+            _observe(vector(evaluator, bad), LABELS, NOW.timestamp())
 
 
 def test_scope_mismatch_and_duplicate_series_cannot_claim_counts():

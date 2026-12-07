@@ -207,7 +207,8 @@ def main():
     if args.local_model_multilingual and not args.local_model_quality:
         parser.error("Multilingual quality requires the explicit model quality trial")
     if args.local_alert_runtime and (args.suite != "telemetry" or not args.local_alert_runtime.is_file()
-                                     or args.case_filter != "actual_database_login_failure_alerts"):
+                                     or args.case_filter not in
+                                     {"actual_database_login_failure_alerts", "actual_attachment_unavailability_alerts"}):
         parser.error("Local alert delivery requires the dedicated telemetry case and image file")
     if args.local_harbor_runtime and (args.suite != "security-patch" or not args.local_harbor_runtime.is_dir()):
         parser.error("An explicit local Harbor runtime directory requires the security-patch suite")
@@ -805,14 +806,17 @@ def main():
                                       cwd=root, env=env, check=False).returncode
                 report["pytest_exit_code"] = code
                 if code == 0 and args.local_alert_runtime:
-                    artifact = args.artifacts / "application-alert-delivery/qualification.json"
+                    attachment = args.case_filter == "actual_attachment_unavailability_alerts"
+                    directory = "attachment-alert-delivery" if attachment else "application-alert-delivery"
+                    artifact = args.artifacts / directory / "qualification.json"
                     raw = artifact.read_bytes()
                     result = json.loads(raw)
                     if (result.get("source_samples") != "application-http-through-collector"
                             or not all(result.get(key) is True for key in (
                                 "scoped_api_firing_seen", "containers_removed", "network_removed"))):
                         raise RuntimeError("No application-bound notification and cleanup evidence")
-                    report["application_alert_evidence_sha256"] = hashlib.sha256(raw).hexdigest()
+                    key = "attachment_alert_evidence_sha256" if attachment else "application_alert_evidence_sha256"
+                    report[key] = hashlib.sha256(raw).hexdigest()
                 if code == 0 and args.independent_business and args.suite == "intake":
                     files = {
                         "durable-order-independent.json": ("three_distinct_servers", "logical_replication_tls",

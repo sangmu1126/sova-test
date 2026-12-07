@@ -9,7 +9,7 @@ from sova.adapters.kubernetes.https import private_text
 from sova.domain.contracts import ContractError, ResourceScope, digest, identifier, utc
 from sova.domain.json_documents import json_document
 from sova.service.prometheus_samples import (
-    ALERT_EVALUATION_METRIC, HEALTH_ALERTS, SAMPLED_HEALTH_METRIC, label_matchers, sampled_health_labels,
+    ALERT_EVALUATION_METRIC, ATTACHMENT_ALERT, ATTACHMENT_ROUTE, HEALTH_ALERTS, SAMPLED_HEALTH_METRIC, label_matchers, sampled_health_labels,
 )
 
 
@@ -25,7 +25,8 @@ def alert_rules(registration, *, now):
     rules, seen = [], set()
     required = {"application_id", "environment_id", "resource_id", "deployment_digest", "valid_until"}
     for binding in bindings:
-        if type(binding) is not dict or set(binding) != required:
+        if (type(binding) is not dict or set(binding) - {"attachment_errors"} != required
+                or type(binding.get("attachment_errors", False)) is not bool):
             raise ContractError("Exact health workload, deployment and expiry required")
         scope = ResourceScope(tenant, binding["application_id"], binding["environment_id"], binding["resource_id"])
         if scope in seen:
@@ -53,6 +54,13 @@ def alert_rules(registration, *, now):
              "for": "30s", "labels": rule_labels,
              "annotations": {"summary": "No recent samples from the registered health telemetry stream"}},
         ))
+        if binding.get("attachment_errors"):
+            attachment = rule_labels | {"http_route": ATTACHMENT_ROUTE}
+            selected = SAMPLED_HEALTH_METRIC + "{" + label_matchers(labels | {"http_route": ATTACHMENT_ROUTE})
+            error = selected + ',http_response_status_code=~"5.."}'
+            rules.append({"alert": ATTACHMENT_ALERT, "expr": f"(sum(increase({error}[2m])) > 0){valid}",
+                          "for": "15s", "labels": attachment,
+                          "annotations": {"summary": "Registered attachment requests returned new HTTP 5xx responses"}})
     return {"groups": [{"name": "sova-health", "interval": "5s", "rules": rules}]}
 
 

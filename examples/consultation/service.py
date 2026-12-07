@@ -24,7 +24,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 import psycopg
 
 from .private_files import private_text
-from .objects import LocalObjects, S3Objects
+from .objects import LocalObjects, ObjectUnavailable, S3Objects
 from .storage import AccessDenied, AppError, ConsultationStore
 from .telemetry import configured_telemetry
 
@@ -377,7 +377,10 @@ def create_app(
             room_id,
             attachment_id,
         )
-        content = await asyncio.to_thread(objects.get, meta["id"])
+        try:
+            content = await asyncio.to_thread(objects.get, meta["id"])
+        except OSError:
+            raise ObjectUnavailable() from None
         if (
             len(content) != meta["byte_length"]
             or hashlib.sha256(content).hexdigest() != meta["content_digest"]

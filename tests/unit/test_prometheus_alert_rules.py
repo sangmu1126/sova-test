@@ -5,6 +5,7 @@ import pytest
 
 from sova.domain.contracts import ContractError
 from sova.service.prometheus_alert_rules import alert_rules
+from sova.service.prometheus_samples import ATTACHMENT_ALERT, ATTACHMENT_ROUTE
 
 
 def test_alerts_bind_every_scope_label_and_the_registered_time_window():
@@ -27,3 +28,12 @@ def test_alerts_bind_every_scope_label_and_the_registered_time_window():
         alert_rules(registration | {"bindings": [binding, binding | {"deployment_digest": "c" * 64}]}, now=now)
     with pytest.raises(ContractError, match="validity"):
         alert_rules(registration, now=deadline)
+    enabled = registration | {"bindings": [binding | {"attachment_errors": True}]}
+    *general, attachment = alert_rules(enabled, now=now)["groups"][0]["rules"]
+    assert general == [evaluated, errors, absent]
+    assert attachment["alert"] == ATTACHMENT_ALERT
+    assert attachment["labels"]["http_route"] == ATTACHMENT_ROUTE
+    assert 'http_route=' + json.dumps(ATTACHMENT_ROUTE) in attachment["expr"]
+    assert 'sova_application_id=' + json.dumps(binding["application_id"]) in attachment["expr"]
+    with pytest.raises(ContractError):
+        alert_rules(registration | {"bindings": [binding | {"attachment_errors": "/custom"}]}, now=now)

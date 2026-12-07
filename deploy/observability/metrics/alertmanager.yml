@@ -14,7 +14,7 @@ route:
   routes:
     - receiver: private-workload-alerts
       matchers:
-        - 'alertname=~"SovaSampledHealthErrors|SovaHealthTelemetryAbsent"'
+        - 'alertname=~"SovaSampledHealthErrors|SovaHealthTelemetryAbsent|SovaSampledAttachmentErrors"'
         - 'sova_tenant_id!=""'
         - 'sova_application_id!=""'
         - 'sova_environment_id!=""'

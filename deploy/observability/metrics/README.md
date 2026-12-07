@@ -42,7 +42,7 @@
 3. 전용 Alertmanager에 `alertmanager.yml`과 `alertmanager-web.yml`을 적용한다. `/secrets/workload-alert-webhook-url`에는 운영자가 승인한 단일 HTTPS 수신 주소를 등록한다. 웹훅에서는 Alertmanager 송신 인증서의 허용된 신원을 검사한다. 한 인스턴스에는 같은 운영 담당 조직의 테넌트만 둔다. 테넌트가 서로 다른 담당 조직에 속하면 분리 배포와 방화벽으로 전송 영역을 분리한다.
 4. 운영 환경에서 수신 지연과 실패, 재시도, 해제 전달을 확인하고 온콜 정책에 등록한다. 관측 저장소 및 경보 전달 경로를 배포한 뒤 경보가 사라졌을 때 평가기와 지표 스트림의 상태를 함께 확인한다.
 
-최근 2분 동안 등록 `/health`의 5xx 누적 지표가 증가했거나 스트림의 모든 표본이 사라지면 각각 평가한다. 표본이 적으면 현재 서비스 오류율을 결정할 수 없으며, 경보가 없다는 화면도 업무 정상 판정과 별개다. 만료된 등록은 새 경보를 만들지 않는다. 콘솔은 현행 평가 표본을 함께 확인한 범위에서만 현재 경보를 보여 주며, 이 화면은 사람에게 전달된 알림의 영수증이나 변화 실행 권한을 제공하지 않는다.
+최근 2분 동안 등록 `/health`의 5xx 누적 지표가 증가했거나 스트림의 모든 표본이 사라지면 각각 평가한다. 상담 앱은 등록에 `attachment_errors: true`를 추가하고 Collector에 첨부 경로 템플릿을 허용할 수 있다. 일반 상태 확인이 정상일 때도 첨부 요청 HTTP 5xx 경보가 별도로 나타난다. 이 경보에는 요청 경로의 실제 값이나 파일 식별자가 포함되지 않는다. 표본이 적으면 현재 서비스 오류율을 결정할 수 없으며, 경보가 없다는 화면도 업무 정상 판정과 별개다. 만료된 등록은 새 경보를 만들지 않는다. 콘솔은 현행 평가 표본을 함께 확인한 범위에서만 현재 경보를 보여 주며, 이 화면은 사람에게 전달된 알림의 영수증이나 변화 실행 권한을 제공하지 않는다.
 
 [Prometheus 경보 규칙](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/) · [Alertmanager HTTPS 및 웹훅](https://prometheus.io/docs/alerting/latest/configuration/) · [Alertmanager 0.35.1](https://github.com/prometheus/alertmanager/releases/tag/v0.35.1)
 

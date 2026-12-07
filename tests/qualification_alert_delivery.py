@@ -17,7 +17,9 @@ from urllib.parse import urlencode
 from uuid import uuid4
 
 from sova.service.prometheus_alert_rules import alert_rules
-from sova.service.prometheus_samples import SAMPLED_HEALTH_METRIC, _observe, _query, sampled_health_labels
+from sova.service.prometheus_samples import (
+    ATTACHMENT_ALERT, ATTACHMENT_ROUTE, HEALTH_ALERTS, SAMPLED_HEALTH_METRIC, _observe, _query, sampled_health_labels,
+)
 from sova.domain.contracts import ResourceScope
 
 
@@ -79,7 +81,7 @@ except (urllib.error.URLError, ssl.SSLError, http.client.RemoteDisconnected, Tim
 """
 
 
-def main(argv=None, *, capture_health=None):
+def main(argv=None, *, capture_http=None, attachments=False):
     sys.path.insert(0, str(ROOT / "tests/integration"))
     from test_otel_collector_runtime import certificates
 
@@ -89,7 +91,7 @@ def main(argv=None, *, capture_health=None):
         parser.add_argument("--" + label, required=True)
     parser.add_argument("--collector")
     args = parser.parse_args(argv)
-    if bool(args.collector) != bool(capture_health):
+    if bool(args.collector) != bool(capture_http):
         parser.error("A Collector image and an owned HTTP workload must be supplied together")
     images = {name: getattr(args, name) for name in ("prometheus", "alertmanager", "python", "haproxy", "collector")
               if getattr(args, name) is not None}
@@ -98,9 +100,11 @@ def main(argv=None, *, capture_health=None):
             parser.error("Exactly pinned local test images are required")
     args.artifacts.mkdir(mode=0o700)
     out = args.artifacts.resolve()
+    route = ATTACHMENT_ROUTE if attachments else "/health"
+    alert_name = ATTACHMENT_ALERT if attachments else HEALTH_ALERTS[0]
     owner = "sova-alert-" + uuid4().hex[:12]
     result = {"images": images,
-              "shared_environment_used": False, "qualification_issued": False}
+              "selected_alert": alert_name, "shared_environment_used": False, "qualification_issued": False}
     uid = f"{os.getuid()}:{os.getgid()}"
 
     try:
@@ -125,7 +129,8 @@ def main(argv=None, *, capture_health=None):
             revision = "a" * 64
             reg = {"version": 1, "tenant_id": "tenant-qualification", "bindings": [
                 {"application_id": "orders", "environment_id": "source", "resource_id": "app",
-                 "deployment_digest": revision, "valid_until": (now + timedelta(minutes=5)).isoformat()}]}
+                 "deployment_digest": revision, "valid_until": (now + timedelta(minutes=5)).isoformat(),
+                 "attachment_errors": attachments}]}
             rules = alert_rules(reg, now=now)
             (config / "prometheus.yml").write_text((CONFIG / "prometheus.yml").read_text() + "\n" +
                                                    (CONFIG / "prometheus-alerting.yml").read_text())
@@ -194,8 +199,9 @@ def main(argv=None, *, capture_health=None):
             if args.collector:
                 from sova.adapters.otel_collector import TelemetryProducer, collector_configuration
 
+                routes = ("/health", route) if attachments else (route,)
                 producer = TelemetryProducer("source", ResourceScope("tenant-qualification", "orders", "source", "app"),
-                    revision, 4318, "/secrets/source.token", ("/health",), now + timedelta(minutes=5),
+                    revision, 4318, "/secrets/source.token", routes, now + timedelta(minutes=5),
                     operational_signals=True)
                 tokens = private / "secrets"
                 tokens.mkdir(mode=0o700)
@@ -245,29 +251,30 @@ def main(argv=None, *, capture_health=None):
                 "collector_query_denied": "403", "observer_post_denied": "403", "observer_admin_denied": "403",
                 "direct_backend_denied": "tls_or_transport_denied"}, limits
             result["separate_prometheus_roles"] = limits
-            if capture_health:
+            if capture_http:
                 statuses = []
 
-                def send_health(phase):
-                    payload, responses = capture_health(phase)
+                def send_sample(phase):
+                    payload, responses = capture_http(phase)
                     (exchange / "health.pb").write_bytes(payload)
                     outcome = send("collector", 4318, "v1/traces", "trace", client="producer")
                     assert outcome == "200", outcome
                     statuses.extend(responses)
 
-                send_health("healthy")
-                send_health("first-failure")
+                send_sample("healthy")
+                send_sample("first-failure")
                 # The real span-metrics connector needs two distinct flushes for increase().
                 time.sleep(6)
-                send_health("repeated-failure")
-                send_health("recovered")
+                send_sample("repeated-failure")
+                send_sample("recovered")
                 result["application_http_responses"] = statuses
                 result["source_samples"] = "application-http-through-collector"
+                result["application_route"] = route
             else:
                 otlp_payload(exchange / "metrics.pb", revision)
                 assert send("prometheus", 9443, ingest_path, "otlp", client="collector") == "200"
                 result["source_samples"] = "synthetic-otlp"
-            deadline = time.monotonic() + (185 if capture_health else 125)
+            deadline = time.monotonic() + (185 if capture_http else 125)
             evidence = out / "notifications.jsonl"
             labels = sampled_health_labels(ResourceScope("tenant-qualification", "orders", "source", "app"), revision)
             saw_pending, saw_firing = False, False
@@ -280,10 +287,12 @@ def main(argv=None, *, capture_health=None):
                 output = send("prometheus", 9444, "api/v1/query?" + urlencode({"query": _query(labels), "time": at}),
                               "query", client="observer")
                 _, projected = _observe(json.loads(output), labels, at)
-                selected = next((item["state"] for item in projected["active"] if item["name"] == "SovaSampledHealthErrors"), None)
+                selected = next((item["state"] for item in projected["active"] if item["name"] == alert_name), None)
                 saw_pending |= selected == "pending"
                 saw_firing |= selected == "firing"
-                relevant = [(row["status"], row["http_status"]) for row in records if row["alert"] == "SovaSampledHealthErrors"]
+                if attachments:
+                    assert all(item["name"] != HEALTH_ALERTS[0] for item in projected["active"])
+                relevant = [(row["status"], row["http_status"]) for row in records if row["alert"] == alert_name]
                 if relevant[:3] == [("firing", 503), ("firing", 204), ("resolved", 204)]:
                     result["delivery"] = relevant
                     result["scoped_api_firing_seen"] = saw_firing
