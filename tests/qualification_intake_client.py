@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import ssl
 import sys
+import time
 
 import httpx
 
@@ -14,10 +15,13 @@ def retry_delay(response, default):
     return min(4, max(1, int(value))) if value.isascii() and value.isdecimal() and len(value) <= 2 else default
 
 
-async def observe_intake(entry, *, tls, headers, count, interval, accepted, confirmed):
+async def observe_intake(entry, *, tls, headers, count, interval, accepted, confirmed,
+                         shard=0, client_count=1, start_at=None):
     async with (
-        httpx.AsyncClient(verify=tls, trust_env=False, timeout=3, limits=httpx.Limits(max_connections=16)) as writer,
-        httpx.AsyncClient(verify=tls, trust_env=False, timeout=3, limits=httpx.Limits(max_connections=8)) as reader,
+        httpx.AsyncClient(verify=tls, trust_env=False, timeout=3,
+                          limits=httpx.Limits(max_connections=16 // client_count)) as writer,
+        httpx.AsyncClient(verify=tls, trust_env=False, timeout=3,
+                          limits=httpx.Limits(max_connections=8 // client_count)) as reader,
     ):
         loop = asyncio.get_running_loop()
         timings = {}
@@ -91,9 +95,9 @@ async def observe_intake(entry, *, tls, headers, count, interval, accepted, conf
             timing["unavailable_status_polls"] = unavailable_polls
             return key, None
 
-        start = loop.time()
+        start = loop.time() if start_at is None else start_at
         tasks = []
-        for number in range(count):
+        for number in range(shard, count, client_count):
             offered_at = start + interval * number
             await asyncio.sleep(max(0, offered_at - loop.time()))
             tasks.append(asyncio.create_task(user_order(number, offered_at)))
@@ -105,6 +109,17 @@ def main():
     config = json.load(sys.stdin)
     directory = Path(config.pop("events_directory"))
     tls = ssl.create_default_context(cafile=config.pop("ca_file"))
+    shard, client_count = config["shard"], config["client_count"]
+    if type(shard) is not int or type(client_count) is not int or client_count not in (1, 2) or not 0 <= shard < client_count:
+        raise ValueError("Invalid independent intake client partition")
+    (directory / f"client-{shard}.ready").touch(exist_ok=False)
+    scheduled = directory / "start.monotonic"
+    deadline = time.monotonic() + 10
+    while not scheduled.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("The shared launch deadline was not published")
+        time.sleep(.012)
+    config["start_at"] = float(scheduled.read_text())
 
     def accepted():
         if (directory / "fenced").exists():

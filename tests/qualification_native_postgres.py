@@ -201,6 +201,8 @@ def main(argv=None):
     parser.add_argument("--profile", choices=("moderate", "high"), default="high")
     parser.add_argument("--split-status-pool", action="store_true",
                         help="Reserve four admission and four status connections instead of sharing eight")
+    parser.add_argument("--parallel-intake-clients", action="store_true",
+                        help="Split the same arrival schedule between two process-local event loops")
     args = parser.parse_args(argv)
     pg, security_source, pool_source = checked_inputs(args)
     output = args.artifacts.resolve()
@@ -215,9 +217,11 @@ def main(argv=None):
     stopped, transport_denials = {}, {}
     report = {
         "runtime": "three independent PostgreSQL processes sharing one host",
+        "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip(),
         "architecture": platform.machine(),
         "host_os": platform.system(),
         "split_status_pool": args.split_status_pool,
+        "parallel_intake_clients": args.parallel_intake_clients,
         "cloud_resources_created": False,
         "qualification_issued": False,
         "started_at": datetime.now(UTC).isoformat(),
@@ -229,19 +233,13 @@ def main(argv=None):
         "stopped": stopped,
         "missing_client_certificate_denied": transport_denials,
     }
-    sources = (
-        "tests/qualification_native_postgres.py",
-        "tests/qualification_source_integrity.py",
-        "tests/integration/test_order_intake.py",
-        "tests/qualification_intake_client.py",
-        "tests/handoff_drive.py",
-        "src/sova/qualification/order_intake.py",
-        "src/sova/qualification/order_gateway.py",
-        "src/sova/qualification/order_intake_worker.py",
-        "src/sova/adapters/sql/postgres_order_intake_v1.sql",
-    )
+    sources = [repo / "tests" / path for path in (
+        "qualification_native_postgres.py", "qualification_postgres.py", "qualification_source_integrity.py",
+        "integration/test_order_intake.py", "qualification_intake_client.py", "handoff_drive.py",
+    )]
+    sources.extend(sorted(path for path in (repo / "src/sova").rglob("*") if path.suffix in {".py", ".sql"}))
     report["sources_sha256"] = {
-        path: sha256((repo / path).read_bytes()).hexdigest() for path in sources
+        str(path.relative_to(repo)): sha256(path.read_bytes()).hexdigest() for path in sources
     }
 
     def interrupt(signum, _frame):
@@ -291,6 +289,7 @@ def main(argv=None):
                 "SOVA_TEST_INTAKE_STORE_POOL": "1",
                 "SOVA_TEST_SPLIT_STATUS_POOL": "1" if args.split_status_pool else "0",
                 "SOVA_TEST_INDEPENDENT_INTAKE_CLIENT": "1",
+                "SOVA_TEST_PARALLEL_INTAKE_CLIENTS": "1" if args.parallel_intake_clients else "0",
                 "SOVA_TEST_INTAKE_LOAD_PROFILE": args.profile,
             }
             monitor = ClockWatch(servers["control"])
@@ -326,6 +325,7 @@ def main(argv=None):
                 and report["database_files_removed"]
                 and all(stopped.values())
                 and len(stopped) == 3
+                and proof["client_processes"] == (2 if args.parallel_intake_clients else 1)
                 and proof["offered_schedule_met"]
                 and proof["first_attempt_accepted"] == proof["confirmed"] == count
                 and proof["matching_receipt_ids"]

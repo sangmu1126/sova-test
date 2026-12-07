@@ -320,6 +320,7 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
     tls = ssl.create_default_context(cafile=ca)
     before_cutover, fenced, accepted_under_fence = Event(), Event(), Event()
     separate_client = separate_dispatchers and os.environ.get("SOVA_TEST_INDEPENDENT_INTAKE_CLIENT") == "1"
+    client_count = 2 if separate_client and os.environ.get("SOVA_TEST_PARALLEL_INTAKE_CLIENTS") == "1" else 1
     events_dir = tmp_path / "offered-load"
     if separate_client:
         events_dir.mkdir(mode=0o700)
@@ -377,26 +378,46 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
         body = {"entry": entry, "ca_file": ca, "headers": headers, "count": count,
                 "interval": interval, "events_directory": str(events_dir)}
         command = [sys.executable, str(Path(__file__).resolve().parents[1] / "qualification_intake_client.py")]
-        output_file, error_file = events_dir / "client.json", events_dir / "client.log"
-        with output_file.open("w") as output, error_file.open("w") as log:
-            proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=output, stderr=log, text=True)
-            try:
-                proc.stdin.write(json.dumps(body))
+        children = []
+        with ExitStack() as clients:
+            for shard in range(client_count):
+                output_file = events_dir / f"client-{shard}.json"
+                output = clients.enter_context(output_file.open("w"))
+                log = clients.enter_context((events_dir / f"client-{shard}.log").open("w"))
+                proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=output, stderr=log, text=True)
+                clients.callback(stop_dispatcher, proc)
+                children.append((proc, output_file))
+                proc.stdin.write(json.dumps(body | {"shard": shard, "client_count": client_count}))
                 proc.stdin.close()
-                deadline = time.monotonic() + interval * count + 120
-                while proc.poll() is None:
-                    if (events_dir / "source-confirmed").exists():
-                        before_cutover.set()
-                    if (events_dir / "accepted-while-fenced").exists() and route.get() == b["names"]["src"]:
-                        accepted_under_fence.set()
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("The independent intake client exceeded its deadline")
-                    time.sleep(.025)
+            readiness = time.monotonic() + 8
+            while not all((events_dir / f"client-{shard}.ready").exists() for shard in range(client_count)):
+                if time.monotonic() >= readiness or any(proc.poll() is not None for proc, _ in children):
+                    raise RuntimeError("An independent intake client did not become ready")
+                time.sleep(.025)
+            start = time.monotonic() + .25
+            staged = events_dir / "start.tmp"
+            staged.write_text(str(start))
+            staged.replace(events_dir / "start.monotonic")
+            deadline = start + interval * count + 120
+            while any(proc.poll() is None for proc, _ in children):
+                if (events_dir / "source-confirmed").exists():
+                    before_cutover.set()
+                if (events_dir / "accepted-while-fenced").exists() and route.get() == b["names"]["src"]:
+                    accepted_under_fence.set()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("An independent intake client exceeded its deadline")
+                time.sleep(.025)
+            timings, final = {}, {}
+            for shard, (proc, output_file) in enumerate(children):
                 if proc.returncode != 0:
-                    raise RuntimeError("The independent intake client failed")
-                return json.loads(output_file.read_text())
-            finally:
-                stop_dispatcher(proc)
+                    raise RuntimeError("An independent intake client failed")
+                shard_timings, shard_final = json.loads(output_file.read_text())
+                expected = {f"cutover-{number:03d}" for number in range(shard, count, client_count)}
+                if set(shard_timings) != expected or not set(shard_final) <= expected:
+                    raise RuntimeError("An intake client did not submit its exact assigned requests")
+                timings.update(shard_timings)
+                final.update(shard_final)
+            return timings, final
 
     app = application(b, route, scope, service_token, database_sides=states)
     processes = []
@@ -456,6 +477,7 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
     summary = {"scheduled": count, "accepted": sum(item["accepted"] for item in timings.values()),
                "load_profile": profile, "offered_interval_ms": round(interval * 1000),
                "separate_client_process": separate_client,
+               "client_processes": client_count if separate_client else 0,
                "maximum_schedule_delay_ms": max_launch_delay,
                "offered_schedule_met": len(timings) == count and max_launch_delay <= interval * 1000,
                "intake_db_connections_opened": intake_stats.get("connections_num"),
