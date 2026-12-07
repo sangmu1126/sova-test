@@ -15,6 +15,12 @@ from sova.domain.contracts import ContractError
 from sova.service.worker import Execution
 
 
+_HANDOFF_BUDGET_MILESTONES = {
+    "availability.write_admission_pause": "activate_target",
+    "availability.client_completion_wait": "commit_route",
+}
+
+
 def data_measure(probes, *, other_db, scratch_db, placement=None):
     """Each obligation kind to an independent probe; any data store whose
     probes offer this surface (PostgreSQL, MySQL) is measured the same way."""
@@ -49,14 +55,18 @@ def data_measure(probes, *, other_db, scratch_db, placement=None):
         if kind == "authority_readback":
             return probes.single_writer()
         if kind == "measured_budget":
-            end = ("activate_target" if oid.endswith("write_admission_pause")
-                   else "commit_route")
+            end = _HANDOFF_BUDGET_MILESTONES.get(oid)
+            if end is None:
+                return False, {"probe": "measured_budget", "reason": "unregistered budget"}
             if "pause_admission" not in times or end not in times:
                 return False, {"probe": "measured_budget", "reason": "step not observed"}
             spent = (times[end] - times["pause_admission"]).total_seconds() * 1000
+            if spent < 0:
+                return False, {"probe": "measured_budget", "reason": "step time regressed"}
             return spent <= obligation["budget_ms"], {
                 "probe": "measured_budget", "spent_ms": round(spent, 3),
-                "budget_ms": obligation["budget_ms"]}
+                "budget_ms": obligation["budget_ms"], "observed_milestone": end,
+                "measurement_scope": "handoff_steps", "client_completion_observed": False}
         return False, {"probe": "none", "reason": f"no probe for {kind}"}
     return measure
 

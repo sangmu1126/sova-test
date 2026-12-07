@@ -116,3 +116,13 @@ def test_large_inventory_is_blocked_without_silently_truncating_obligations(now)
     )
     with pytest.raises(ContractError, match="capacity"):
         compile(replace(graph, resources=nodes, relations=()), now)
+
+
+
+def test_service_adds_independent_required_client_completion_measurement(now):
+    result = compile(example_graph(now), now)
+    check = next(row for row in result["dependency_checks"] if row["check"] == "client-completion")
+    assert check["qualification"] == "unverified" and check["gate"] == int(Gate.POSTFLIGHT)
+    required = [r.obligation for r in result["program"].requirements
+                if r.obligation.verifier_version == "resource-client-completion-budget-v1"]
+    assert required and all(r.required and r.due_gate == Gate.POSTFLIGHT for r in required)

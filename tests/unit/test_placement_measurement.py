@@ -1,5 +1,7 @@
 """A matching database comment never proves another resource's residence."""
 
+from datetime import timedelta
+
 import pytest
 
 from sova.service.postgres_execution import data_measure
@@ -54,3 +56,18 @@ def test_invalid_or_legacy_category_cannot_call_observer(bad):
     passed, fact = measure({**obligation("audit"), "category": None, **bad}, {})
     assert passed is False
     assert fact["reason"] == "category_binding_invalid"
+
+
+def test_cutover_milestones_do_not_claim_completed_client_requests(now):
+    measure = data_measure(MisleadingDatabaseLabel(), other_db=None, scratch_db=None)
+    times = {"pause_admission": now, "activate_target": now + timedelta(seconds=1),
+             "commit_route": now + timedelta(seconds=2)}
+    base = {"kind": "measured_budget", "budget_ms": 1500}
+    passed, fact = measure(base | {"id": "availability.write_admission_pause"}, times)
+    assert passed and fact["spent_ms"] == 1000 and fact["observed_milestone"] == "activate_target"
+    passed, fact = measure(base | {"id": "availability.client_completion_wait"}, times)
+    assert not passed and fact["spent_ms"] == 2000 and fact["observed_milestone"] == "commit_route"
+    assert fact["measurement_scope"] == "handoff_steps" and not fact["client_completion_observed"]
+    assert measure(base | {"id": "availability.provider_claim"}, times)[1]["reason"] == "unregistered budget"
+    times["commit_route"] = now - timedelta(seconds=1)
+    assert not measure(base | {"id": "availability.client_completion_wait"}, times)[0]

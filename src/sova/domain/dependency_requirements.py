@@ -28,6 +28,12 @@ _CHECKS = {
             "resource-business-behavior-v1",
         ),
         (
+            MigrationArea.MIGRATION,
+            "client-completion",
+            Gate.POSTFLIGHT,
+            "resource-client-completion-budget-v1",
+        ),
+        (
             MigrationArea.SANDBOX,
             "image-readback",
             Gate.PREFLIGHT,
