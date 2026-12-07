@@ -9,6 +9,7 @@ import hashlib
 import json
 from datetime import datetime
 
+from sova.adapters.sandbox.oci_image import image_identity
 from sova.domain.contracts import ContractError, canonical_json, digest, utc
 from sova.domain.json_documents import json_document
 from sova.domain.sandbox import SandboxRequest
@@ -115,3 +116,16 @@ def review_harbor_candidate(request, *, task_checksum, result_bytes, expected_re
         verified_patch_digest, candidate_image_digest, request.tests_digest,
         finished, request.valid_until,
     )
+
+
+def review_exported_harbor_candidate(request, *, image_layout, architecture, task_checksum, result_bytes,
+                                    expected_result_digest, patch_bytes, verified_patch_digest,
+                                    candidate_image_digest, registered_at, now):
+    """Bind a registered image manifest to all of the locally exported OCI bytes."""
+    digest(candidate_image_digest)
+    identity = image_identity(image_layout, architecture=architecture)
+    if identity["manifest_digest"] != "sha256:" + candidate_image_digest:
+        raise ContractError("OCI manifest differs from the registered Harbor candidate")
+    return review_harbor_candidate(request, task_checksum=task_checksum, result_bytes=result_bytes,
+        expected_result_digest=expected_result_digest, patch_bytes=patch_bytes, verified_patch_digest=verified_patch_digest,
+        candidate_image_digest=candidate_image_digest, registered_at=registered_at, now=now)
