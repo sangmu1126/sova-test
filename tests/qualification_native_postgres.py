@@ -201,7 +201,7 @@ def main(argv=None):
     )
     parser.add_argument("--artifacts", type=Path, required=True)
     parser.add_argument("--profile", choices=("moderate", "high"), default="high")
-    parser.add_argument("--suite", choices=("intake", "authority", "journey"), default="intake")
+    parser.add_argument("--suite", choices=("intake", "authority", "journey", "ai-upgrade"), default="intake")
     parser.add_argument("--split-status-pool", action="store_true",
                         help="Reserve four admission and four status connections instead of sharing eight")
     parser.add_argument("--parallel-intake-clients", action="store_true",
@@ -215,6 +215,8 @@ def main(argv=None):
     suite_env, identity_owner, suite_timeout = {}, None, 270
     if args.suite == "intake":
         file, selector = "test_order_intake.py", "logical-independent-servers or status_pool_saturation"
+    elif args.suite == "ai-upgrade":
+        file, selector = "test_ai_dispatch_schema_upgrade.py", None
     elif args.suite == "authority":
         file, selector = "test_s3_authority_witness.py", None
         keys = ("SOVA_TEST_S3_ENDPOINTS", "SOVA_TEST_S3_ROOT", "SOVA_TEST_S3_WRITERS")
@@ -367,6 +369,11 @@ def main(argv=None):
             report["passed"] = (journey["browser"].get("plan_workload_map_visible") is True
                                 and identity["run_id"].startswith("sova-journey-oidc-")
                                 and identity["container_removed"] and identity["network_removed"])
+        if args.suite == "ai-upgrade":
+            evidence = output / "ai-dispatch-schema-upgrade.json"
+            report["passed"] = report["passed"] and evidence.is_file()
+            if evidence.is_file():
+                report["ai_schema_upgrade_sha256"] = sha256(evidence.read_bytes()).hexdigest()
         result = output / "durable-order-independent-arrivals.json"
         if result.is_file():
             raw = result.read_bytes()
