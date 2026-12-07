@@ -109,11 +109,18 @@ class HostedTextAI:
             raise Forbidden("AI inference requires the registered caller identity")
         try:
             doc = json_document(private_text(self.path), 65536)
-            _exact(doc, "daily_dispatch_limit routes")
+            if type(doc) is not dict or set(doc) - {"dispatch_budget"} != {"daily_dispatch_limit", "routes"}:
+                raise ContractError("AI configuration fields do not match the schema")
             limit, routes = doc["daily_dispatch_limit"], doc["routes"]
             if (type(limit) is not int or not 1 <= limit <= 10000
                     or type(routes) is not list or not 1 <= len(routes) <= 32):
                 raise ContractError("Bounded AI routes and daily dispatch limit required")
+            budget = doc.get("dispatch_budget", {"daily_output_tokens": limit * 512, "unresolved_requests": None})
+            _exact(budget, "daily_output_tokens unresolved_requests")
+            tokens, unresolved = budget["daily_output_tokens"], budget["unresolved_requests"]
+            if (type(tokens) is not int or not 1 <= tokens <= limit * 512
+                    or ("dispatch_budget" in doc and (type(unresolved) is not int or not 1 <= unresolved <= 64))):
+                raise ContractError("Bounded AI output token and unsettled dispatch budgets required")
             bindings = tuple(_binding(route) for route in routes)
             if len({item.endpoint.scope for item in bindings}) != len(bindings):
                 raise ContractError("Duplicate AI route registration")
@@ -122,7 +129,7 @@ class HostedTextAI:
         binding = next((item for item in bindings if item.endpoint.scope == scope), None)
         if binding is None or principal.subject not in binding.subjects:
             raise NotFound("AI route not available to this application and caller")
-        return binding, limit
+        return binding, (limit, tokens, unresolved)
 
     def describe(self, principal, scope):
         binding, _ = self._binding(principal, scope)
@@ -140,12 +147,13 @@ class HostedTextAI:
 
     def complete(self, principal, scope, body):
         _exact(body, "request_id deployment_revision policy_digest text")
-        binding, limit = self._binding(principal, scope)
+        binding, limits = self._binding(principal, scope)
+        daily_limit, daily_token_limit, unresolved_limit = limits
         for key in ("deployment_revision", "policy_digest"):
             digest(body[key])
 
         def read_current():
-            if self._binding(principal, scope) != (binding, limit):
+            if self._binding(principal, scope) != (binding, limits):
                 raise ContractError("Approved AI route changed during request")
 
         def authorize(actor, supplied_scope, action):
@@ -155,7 +163,8 @@ class HostedTextAI:
 
         def invoke(endpoint, payload, *, request_id):
             self.ledger.reserve(scope, request_id=request_id, endpoint=endpoint, policy=binding.policy,
-                                daily_limit=limit)
+                daily_limit=daily_limit, output_tokens=binding.transport.max_tokens,
+                daily_token_limit=daily_token_limit, unresolved_limit=unresolved_limit)
 
             def authorize_dispatch():
                 read_current()

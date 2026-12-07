@@ -49,7 +49,7 @@ provider/model/deployment/API·기능·처리 가능 위치 집합·보존·quot
 
 | 설정 키 | 입력 |
 | --- | --- |
-| 최상위 | `daily_dispatch_limit`, `routes` |
+| 최상위 | `daily_dispatch_limit`, `routes`, 선택 키 `dispatch_budget` |
 | 경로 | `tenant_id`, `application_id`, `environment_id`, `endpoint_id`, `provider`, `subjects`, `purpose`, `policy`, `facts`, `transport` |
 | 정책 | `id`, `revision`, `rules`, `issued_at`, `valid_until`, `max_input_bytes` |
 | 배포와 관측 | `rules`, `observed_at`, `valid_until`, `evidence_sha256`, `deployment_sha256` |
@@ -60,7 +60,9 @@ provider/model/deployment/API·기능·처리 가능 위치 집합·보존·quot
 
 등록한 `ai_invoker` 신원은 `GET /v1/tenants/{tenant}/applications/{app}/environments/{env}/ai/{endpoint}`에서 정책·배포 해시를 읽는다. 같은 주소에 `POST`로 `{request_id, deployment_revision, policy_digest, text}`를 보낸다. 이 호출 전용 역할에는 계획과 검증 근거의 읽기 권한이 없다. Bedrock 추론 프로필의 모델 목록이 바뀌면 전송을 멈춘다. 조직 IAM에도 같은 목적지 모델 ARN과 지역을 제한한다. [Bedrock Converse](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html) · [추론 프로필 조회](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_GetInferenceProfile.html) · [vLLM Chat Completions](https://docs.vllm.ai/en/stable/serving/openai_compatible_server/)
 
-PostgreSQL은 같은 앱의 요청 ID를 한 번만 예약한다. 재전송, 리다이렉트, 다른 공급자 자동 전환을 차단한다. 응답 유실 시 해당 ID의 실행 여부는 미확정으로 남는다. 예약 원장에는 원문·응답·토큰을 저장하지 않는다. 한도는 UTC 기준 호출 횟수이며 과금 한도는 별도 정책이 필요하다.
+PostgreSQL은 같은 앱의 요청 ID를 한 번만 예약한다. 재전송, 리다이렉트, 다른 공급자 자동 전환을 차단한다. 응답 유실 시 해당 ID의 실행 여부는 미확정으로 남는다. 예약 원장에는 원문·응답·인증 토큰을 저장하지 않는다.
+
+`dispatch_budget`을 둘 때는 `daily_output_tokens`와 `unresolved_requests`를 함께 지정한다. PostgreSQL은 동일 앱의 모든 환경에서 UTC 일일 호출 수와 요청마다 예약한 최대 출력 토큰을 같은 트랜잭션으로 확인한다. 60초 이내에 예약됐고 검증 기록이 없는 건수도 함께 제한한다. 미확정 요청의 일일 예약량을 반환하지 않는다. 이전 설치의 예약량이 없는 행은 요청당 512토큰을 사용한다. 설정을 추가하지 않으면 기존 호출 수 제한을 유지한다. 출력 토큰 예약은 사용량이나 청구액의 실측과 별도로 기록한다.
 
 로컬에서 실제 TLS와 PostgreSQL에 모델 프로토콜 시험 서버를 연결했다. 개인 AWS에서는 Bedrock 프로필이 `ACTIVE`이고 서울을 포함한 처리 후보 리전이 6개임을 확인했다. 승인된 합성 문장 한 건을 테스트 신원, 운영과 같은 Sova API, 실제 PostgreSQL 예약과 Bedrock `Converse`로 보냈다. 응답은 정상 완료됐고 같은 요청 ID는 HTTP 409로 거부돼 공급자 호출은 한 번이었다. 시험의 출력 한도는 64토큰이었으며 기존 모델의 실제 자격·지역 목록을 사용했다. 테스트 신원과 처리 외 데이터 단계의 위치 값은 시험 입력이었다. 고객 레지던시, 모델의 반복 품질, 실제 vLLM 추론 또는 AI 패치 배포를 별도로 검증한다.
 
@@ -135,3 +137,5 @@ SKU의 선언은 전역, 공급자가 지정한 데이터 영역, Azure 지리 �
 감사자는 `GET /v1/tenants/{tenant}/applications/{application}/environments/{environment}/ai/{endpoint}/receipt?request_id=...`에서 지정한 요청을 조회한다. `reserved`는 실행 예약이 남았다는 뜻이며, 모델 처리 결과는 미확인 상태다. `validated`는 검증된 응답이 원장에 기록됐다는 뜻이다. 클라이언트 수신 여부는 별도다. 응답에는 요청 ID, 시각, 정책·배포 지문만 표시한다. 환경 귀속을 기록하기 전의 요청은 중복 실행 방지와 예산 집계에 유지한다.
 
 실제 TLS PostgreSQL에서 감사자 조회, 다른 역할·테넌트·앱·환경·엔드포인트 거부, 검증된 응답과 예약 상태 구분을 확인했다. AI 경계 시험 46개가 통과했고 3개는 실제 모델을 연결할 때만 실행하는 시험이라 이 스위트에서 제외했다. 원문은 `local-dev-records/sova-native-qualification-20261207-Z6Gs1q/ai-retest`에 있다.
+
+후속 실제 TLS PostgreSQL 시험에서 다른 환경의 동시 요청이 하나의 앱 예산을 공유하고, 미확정 예약과 출력 예약이 각각 한도에 도달하면 모델을 호출하지 않는 것을 확인했다. 기존 예약의 보수적 집계와 감사자의 예약 출력 한도 조회도 검증했다. 47개 통과, 실제 모델 조건부 3개 제외였다. 원문은 `local-dev-records/sova-ai-output-budget-20261208-kbE3p4`에 있다.

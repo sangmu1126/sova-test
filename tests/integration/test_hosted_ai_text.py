@@ -171,6 +171,7 @@ def test_authenticated_route_checks_residency_tls_and_at_most_once_dispatch(
         assert receipt.status_code == 200 and receipt.headers["cache-control"] == "no-store"
         assert receipt.json()["state"] == "validated" and receipt.json()["validated_at"] == validated_at
         assert receipt.json()["delivery_confirmed"] is False and "합성" not in receipt.text
+        assert receipt.json()["reserved_output_tokens"] == 32
         assert receipt.json()["policy_digest"] == first["policy_digest"]
         for wrong in (receipt_url.replace(f"/{APP}/", "/other-app/"),
                       receipt_url.replace(f"/{ENV}/", "/other-environment/"),
@@ -190,6 +191,18 @@ def test_authenticated_route_checks_residency_tls_and_at_most_once_dispatch(
         assert unresolved.status_code == 200 and unresolved.json()["state"] == "reserved"
         assert unresolved.json()["validated_at"] is None and unresolved.json()["delivery_confirmed"] is False
         assert len(calls) == 2
+        doc["daily_dispatch_limit"] = 4
+        doc["dispatch_budget"] = {"daily_output_tokens": 96, "unresolved_requests": 1}
+        save()
+        pending = api.post(URL, json=body("case-pending-cap"), headers=headers)
+        assert pending.status_code == 422 and "unresolved dispatch reservations" in pending.text
+        assert len(calls) == 2
+        doc["dispatch_budget"]["daily_output_tokens"] = 64
+        save()
+        spent = api.post(URL, json=body("case-token-cap"), headers=headers)
+        assert spent.status_code == 422 and "daily output reservation" in spent.text
+        assert len(calls) == 2
+        del doc["dispatch_budget"]
         doc["daily_dispatch_limit"] = 3
         save()
         status[0] = 200
@@ -208,6 +221,7 @@ def test_authenticated_route_checks_residency_tls_and_at_most_once_dispatch(
         conn.execute("SELECT set_config('sova.tenant_id', %s, true)", (TENANT,))
         rows = conn.execute("SELECT to_jsonb(d) FROM sova_control.ai_text_dispatches d ORDER BY request_id").fetchall()
         assert [row[0]["request_id"] for row in rows] == ["case-first", "case-receipt-unavailable", "case-uncertain"]
+        assert [row[0]["reserved_output_tokens"] for row in rows] == [32, 32, 32]
         assert "합성 입력 자료" not in str(rows)
         validations = conn.execute("SELECT request_id, validated_at FROM sova_control.ai_text_validations").fetchall()
         assert [(request_id, at.isoformat()) for request_id, at in validations] == [("case-first", validated_at)]
@@ -536,7 +550,9 @@ def test_local_model_quality_for_synthetic_ticket_classification(postgres_databa
     tenant = "tenant-ai-quality-" + profile
     document = route_document(transport, now, deployment_sha256=config["deployment_sha256"],
                               evidence_sha256=config["evidence_sha256"], provider=provider, tenant=tenant)
-    document["daily_dispatch_limit"] = len(cases)
+    document["daily_dispatch_limit"] = len(cases) + 1
+    token_budget = len(cases) * transport["max_tokens"]
+    document["dispatch_budget"] = {"daily_output_tokens": token_budget, "unresolved_requests": 1}
     path = tmp_path / "quality-route.json"
     path.write_text(json.dumps(document))
     path.chmod(0o600)
@@ -589,12 +605,15 @@ def test_local_model_quality_for_synthetic_ticket_classification(postgres_databa
                   "tested": len(cases), "correct": correct, "required_correct": required_correct, "customer_quality_qualified": False,
                   "eligible_for_this_synthetic_task": accepted, "qualifies_residency": False, "cases": results,
                   "budget_excess_status": denied.status_code, "durable_reservations": len(stored),
-                  "durable_validations": len(validations), "prompt_or_output_in_validation": False}
+                  "durable_validations": len(validations), "prompt_or_output_in_validation": False,
+                  "daily_output_token_budget": token_budget,
+                  "reserved_output_tokens": sum(row[1]["reserved_output_tokens"] for row in stored)}
         with os.fdopen(os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as file:
             json.dump(report, file, indent=2)
             file.write("\n")
-    assert denied.status_code == 422
+    assert denied.status_code == 422 and "daily output reservation" in denied.text
     assert [row[0] for row in stored] == [item["case"] for item in results]
+    assert sum(row[1]["reserved_output_tokens"] for row in stored) == token_budget
     assert all(text not in repr(stored) for _, text, _ in cases)
     assert validations == [(item["case"], True, {}) for item in results if item["http_status"] == 200]
     assert accepted, "The registered local model did not meet this synthetic ticket task's threshold"
@@ -618,6 +637,44 @@ def test_shared_application_reservation_does_not_replay_across_processes(postgre
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         assert list(pool.map(lambda _: reserve_once(), range(3))).count(True) == 1
+
+
+def test_output_reservation_cap_spans_environments_and_charges_legacy_rows_conservatively(postgres_database):
+    from types import SimpleNamespace
+    from sova.domain.contracts import ContractError
+
+    dsn, role = postgres_database
+    tenant = "tenant-output-budget"
+    policy = SimpleNamespace(fingerprint="a" * 64)
+    endpoint = SimpleNamespace(endpoint_id=ROUTE, deployment_revision="b" * 64)
+
+    def connect():
+        return psycopg.connect(dsn, user=role)
+
+    # Row shape used before environment and token accounting migrations.
+    with connect() as connection:
+        connection.execute("SELECT set_config('sova.tenant_id',%s,true)", (tenant,))
+        connection.execute("""INSERT INTO sova_control.ai_text_dispatches
+            (tenant_id,application_id,request_id,endpoint_id,policy_digest,deployment_revision)
+            VALUES(%s,%s,'legacy',%s,%s,%s)""",
+                           (tenant, APP, ROUTE, policy.fingerprint, endpoint.deployment_revision))
+
+    def attempt(n):
+        ledger = PostgresAIDispatch(connect)
+        scope = ResourceScope(tenant, APP, f"env-{n}", ROUTE)
+        key = f"output-{n}"
+        try:
+            ledger.reserve(scope, request_id=key, daily_limit=5, endpoint=endpoint, policy=policy,
+                           output_tokens=32, daily_token_limit=576)
+        except ContractError as error:
+            assert "daily output reservation" in str(error)
+            assert ledger.read_receipt(scope, key) is None
+            return False
+        assert ledger.read_receipt(scope, key)["reserved_output_tokens"] == 32
+        return True
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        assert list(pool.map(attempt, range(3))).count(True) == 2
 
 
 def test_model_deadline_covers_response_body_and_keeps_one_reservation(
