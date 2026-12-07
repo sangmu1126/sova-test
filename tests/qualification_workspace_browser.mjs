@@ -73,6 +73,8 @@ async function post(page, suffix, trigger, expected = [200, 201]) {
       ["Compiler result does not match its frozen plan", "frozen-plan-mismatch"],
       ["Approval was revoked", "approval-revoked"],
       ["The plan is no longer within its validity period", "plan-expired"],
+      ["Evidence/key expired or from the future", "evidence-time-invalid"],
+      ["Evidence cannot outlive verifier trust", "evidence-outlives-key"],
     ]);
     const error = body?.error;
     let reason = known.get(error) || "unclassified";

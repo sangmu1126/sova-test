@@ -73,7 +73,7 @@ def profiles(engine="postgresql"):
 def build_world(now, *, contract=None, strategy="offline-copy", operations=None,
                 reverse=False, environment="synthetic-source", uid_prefix="synthetic-uid-",
                 properties=(), identity_provider=None, engine="postgresql",
-                valid_for=timedelta(minutes=4)):
+                valid_for=timedelta(minutes=4), signing_authority=None):
     """``reverse`` swaps the profiles and observes the unit where the forward
     target runs it, as a failback (§19.3) would."""
     contract = contract or example_service_contract()
@@ -103,16 +103,19 @@ def build_world(now, *, contract=None, strategy="offline-copy", operations=None,
         control_inventory_complete=True,
         unresolved_paths=(),
     )
-    signer = Ed25519EvidenceSigner(
-        Ed25519PrivateKey.generate(), issuer_id="registry-verifier", key_id="k1"
-    )
     scopes = tuple(
         registry_binding(s).scope for s in (contract, snapshot, qualification)
     )
-    trust = VerifierTrust(
-        signer.issuer_id, signer.key_id, signer.public_key_hex, scopes, (VERSION,),
-        now - timedelta(minutes=5), now + timedelta(hours=2),
-    )
+    if signing_authority is None:
+        signer = Ed25519EvidenceSigner(Ed25519PrivateKey.generate(), issuer_id="registry-verifier", key_id="k1")
+        trust = VerifierTrust(signer.issuer_id, signer.key_id, signer.public_key_hex, scopes, (VERSION,),
+                              now - timedelta(minutes=5), now + timedelta(hours=2))
+    else:
+        signer, trust = signing_authority
+        if (signer.issuer_id, signer.key_id, signer.public_key_hex, set(scopes)) != (
+            trust.issuer_id, trust.key_id, trust.public_key_hex, set(trust.allowed_scopes)
+        ):
+            raise ContractError("Refreshing fixture inputs requires the originally registered key and scope")
     trusts = {(trust.issuer_id, trust.key_id): trust}
     store = Store()
     clock = [now]

@@ -64,8 +64,14 @@ def test_browser_registers_compiles_independently_approves_and_observes_real_eff
         # Local identity startup is measured separately from user traffic and
         # the operation lease, which start only after an authenticated browser.
         with identity_provider(h, startup_seconds=600 if imported else 100) as idp:
+            # Discover and sign the browser's inputs after the independent IdP
+            # is ready. Its cold start must not consume their four-minute TTL.
+            frozen = h.world
+            w = build_world(h.clock() - timedelta(seconds=1), contract=frozen["contract"],
+                            signing_authority=(frozen["signer"], frozen["trust"]))
+            h.bind_database_versions(w)
+            h.world = w
             h.start_api()
-            w = h.world
             config = {"origin": h.origin, "idpOrigin": idp["origin"], "users": idp["users"],
                 "application": h.app, "tenant": h.tenant, "plan": request_of(w).document,
                 "registrations": [{"kind": codecs.kind_of(v), "subject": codecs.subject_of(v),
