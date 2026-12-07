@@ -6,6 +6,7 @@ uses explicit fixture-owner SQL, not a product migration worker.
 """
 
 from contextlib import ExitStack
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import json
 import os
@@ -23,6 +24,7 @@ from fastapi.testclient import TestClient
 from examples.consultation.operator import prepare, grant_application, set_writes
 from examples.consultation.attachment_handoff import (
     AttachmentHandoffBlocked,
+    stage_ready_attachments,
     transfer_attachments,
 )
 from examples.consultation.storage import ConsultationStore
@@ -162,6 +164,18 @@ def test_committed_messages_files_and_sessions_survive_controlled_database_trans
             ).status_code
             == 200
         )
+        staged = None
+        late_attachment = None
+        late_content = b"synthetic file committed after the online copy"
+        if encrypted_target:
+            with psycopg.connect(pair.dsns["source"], autocommit=True) as owner:
+                writer_epoch = source.get("/health").json()["writer_epoch"]
+                staged = stage_ready_attachments(owner, schema="consultation", expected_epoch=writer_epoch,
+                                                 source=objects["source"], destination=objects["target"])
+            assert tuple(item[0] for item in staged.entries) == (attachment,)
+            late_attachment = str(uuid4())
+            assert source.put(f"/api/rooms/{room}/attachments/{late_attachment}", content=late_content,
+                              headers={"Content-Type": "application/octet-stream", "X-Filename": "late.txt"}).status_code == 200
         # Drain app transactions, then fence its actual login and pre-existing DB session.
         existing = psycopg.connect(pair.dsns["source"], user=pair.roles["source_app"])
         existing_pid = existing.info.backend_pid
@@ -230,15 +244,37 @@ def test_committed_messages_files_and_sessions_survive_controlled_database_trans
             )
             assert comparison["content_equal"] and not comparison["cutover_authorized"]
         # File bytes are a separate dependency, not covered by DB replication.
-        with psycopg.connect(pair.dsns["source"], autocommit=True) as owner:
-            attachment_receipt = transfer_attachments(
-                owner,
-                schema="consultation",
-                expected_epoch=source_epoch,
-                source=objects["source"],
-                destination=objects["target"],
-            )
-        assert attachment_receipt["attachments_verified"] == 1
+        if staged:
+            old_file = objects["source"].root / attachment
+            staged_only = tmp_path / "prepositioned-source-unavailable"
+            old_file.rename(staged_only)
+        try:
+            with psycopg.connect(pair.dsns["source"], autocommit=True) as owner:
+                if staged:
+                    invalid = (
+                        replace(staged, writer_epoch=staged.writer_epoch + 1),
+                        replace(staged, expires=time.monotonic() - 1),
+                        replace(staged, database=("another-db", 5432, "another")),
+                    )
+                    for sample in invalid:
+                        with pytest.raises(AttachmentHandoffBlocked, match="does not match"):
+                            transfer_attachments(owner, schema="consultation", expected_epoch=source_epoch,
+                                                 source=objects["source"], destination=objects["target"], staged=sample)
+                attachment_receipt = transfer_attachments(
+                    owner,
+                    schema="consultation",
+                    expected_epoch=source_epoch,
+                    source=objects["source"],
+                    destination=objects["target"],
+                    staged=staged,
+                )
+        finally:
+            if staged:
+                staged_only.rename(old_file)
+        assert attachment_receipt["attachments_verified"] == (2 if staged else 1)
+        if staged:
+            assert attachment_receipt["prepositioned_attachments_verified"] == 1
+            assert objects["target"].get(late_attachment) == late_content
         assert attachment_receipt["authorizes_execution"] is False
         assert objects["target"].get(attachment) == file_data
 
@@ -392,7 +428,7 @@ def test_committed_messages_files_and_sessions_survive_controlled_database_trans
                 source=objects["target"],
                 destination=objects["source"],
             )
-        assert rollback_attachments["attachments_verified"] == 2
+        assert rollback_attachments["attachments_verified"] == (3 if staged else 2)
         for table in ("messages", "audit"):
             source_reg, source_connect = reverse.reader(
                 "source", ("consultation", table)
@@ -461,6 +497,8 @@ def test_committed_messages_files_and_sessions_survive_controlled_database_trans
                 "recovered_declared_tables": len(TABLES),
                 "verified_forward_objects": attachment_receipt["attachments_verified"],
                 "verified_recovery_objects": rollback_attachments["attachments_verified"],
+                "verified_prepositioned_objects": attachment_receipt["prepositioned_attachments_verified"],
+                "late_upload_included_in_fenced_copy": objects["source"].get(late_attachment) == late_content,
                 "application_transport": "internal HTTP test client",
                 "recovery_controller": "fixture-owner SQL",
             }

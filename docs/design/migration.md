@@ -67,6 +67,10 @@ Snapshot 정규화는 `postgres-lossless-v2`로 구분한다. NUMERIC은 decimal
 
 독립 PostgreSQL 두 대에서 TLS 순·역방향 논리 복제로 상담 앱의 선언된 테이블 일곱 개를 대조했다. 첨부는 별도 저장소 간 이관 절차로 옮겼다. 목적지의 실제 Versity가 저장한 값이 OpenBao Transit 암호문임을 확인하고, 출발지 첨부 저장 경로가 없는 동안 기존 로그인으로 메시지·첨부를 읽고 목적지에 새 파일을 저장했다. 복귀 전에 목적지 쓰기를 차단하고 최종 데이터와 첨부 두 개를 비교했다. 원본에서 목적지 신규 첨부와 메시지를 읽었고, 복귀 뒤 새 메시지 ID가 겹치지 않았다. 업무 요청은 FastAPI 내부 HTTP 시험 클라이언트, 복귀 순서는 시험 전용 DB 관리 코드로 실행했다. 실행 기록과 자원 정리는 `local-dev-records/sova-consultation-encrypted-20261207/b`에 있다.
 
+쓰기를 허용한 상태에서 이미 확정된 첨부를 먼저 옮기고, 쓰기 차단 직후 전체 목록을 다시 읽는다. 앞서 옮긴 파일은 목적지의 길이와 SHA-256을 다시 검증한다. 그사이 도착한 파일은 이 단계에서 원본을 읽어 옮긴다. 준비 영수증은 현재 프로세스 안에서만 쓰며 같은 DB 주소·DB·스키마, 저장소 객체, 다음 쓰기 권한 번호, 15분 만료에 결속한다. 이 영수증으로 쓰기나 전환을 열 수 없다. 복사 및 복귀 중 서명 원장과의 결합은 운영 인수 항목이다.
+
+최신 전용 시험에서는 한 건을 미리 옮긴 뒤 원본 저장소 그 파일을 격리했다. 최종 전환에서 늦게 들어온 첨부 한 건을 포함해 두 건을 확인했고, 원본 복귀에서는 목적지 신규 첨부까지 세 건을 확인했다. 잘못된 DB·쓰기 권한 번호·만료된 준비 영수증은 거부했다. 로컬 TLS PostgreSQL·Versity·OpenBao 시험 네 건을 통과했다. 동일 시험의 원문과 두 DB·저장소 정리 기록은 `local-dev-records/sova-consultation-encrypted-20261207/d`에 있다.
+
 ### 클라우드 원본 중지 증거
 
 AWS ECS에서는 서비스가 중지 목표를 보고하더라도 나열된 모든 작업의 상태를 확인한다. 작업 상세의 항목별 실패, 누락, 다른 서비스의 응답, 조회 한도 초과는 미확인이다. 작업이 모두 종료된 경우에도 서비스의 목표·실행·대기 수를 한 번 더 읽는다. 쓰기 중지·작업 종료·상위 진입점의 독립 검증은 각각 별도 근거다. [ECS DescribeTasks](https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_DescribeTasks.html) · [ECS ListTasks](https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_ListTasks.html)
