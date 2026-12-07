@@ -9,8 +9,10 @@ from psycopg import sql
 import pytest
 from uuid import uuid4
 
+from sova.adapters.postgres_evidence_observations import PostgresEvidenceObservations
 from sova.adapters.postgres_migration_programs import PostgresMigrationProgramRepository
 from sova.adapters.postgres_plans import PostgresLifecycleRepository
+from sova.adapters.postgres_registrations import PostgresRegistrations
 from sova.adapters.sqlite_effects import SQLiteEffectJournal
 from sova.application.effects import EffectExecutor
 from sova.application.migration_phases import (
@@ -19,14 +21,31 @@ from sova.application.migration_phases import (
     compile_migration_phase,
 )
 from sova.application.plans import ApprovedPlanExecutor
+from sova.application.service_contracts import example_service_contract
 from sova.application.stored_migration_phases import StoredMigrationPhaseExecutor
 from sova.domain.contracts import ContractError, EffectStatus
 from sova.domain.evidence import EvidenceRecord, Gate, VerificationResult
-from sova.domain.migration_program import six_area_program
+from sova.domain.migration_program import bind_program_observation, six_area_program
 from sova.domain.plans import PlanApproval
 from sova.ports.plans import RecordNotFound, RepositoryConflict
 
 pytestmark = pytest.mark.postgres
+
+
+def phase_evidence(repository, binding, gate, now):
+    app = binding.plan.application_id
+    records = PostgresEvidenceObservations(repository.lifecycle.connect, tenant_id=repository.tenant_id)
+    contract = PostgresRegistrations(repository.lifecycle.connect, tenant_id=repository.tenant_id).current("service_contract", app)
+    return tuple(
+        EvidenceRecord(
+            f"e-{index}", item.obligation_id, item.scope, binding.program.revisions, item.verifier_version,
+            now - timedelta(microseconds=1), now + timedelta(minutes=1), VerificationResult.PASS, "test-only",
+            records.record(app, item.obligation_id, bind_program_observation(
+                binding.program, contract.digest, item.obligation_id, {"fixture_verifier": item.verifier_version},
+            )),
+        )
+        for index, item in enumerate(binding.plan.obligations) if item.due_gate <= gate
+    )
 
 
 @pytest.fixture
@@ -64,23 +83,12 @@ def saved(postgres_bundle, now):
     repository.save_binding(
         binding, action_registry=registry, actor_id="registered-publisher"
     )
-    evidence = tuple(
-        EvidenceRecord(
-            f"e-{i}",
-            o.obligation_id,
-            o.scope,
-            program.revisions,
-            o.verifier_version,
-            now - timedelta(microseconds=1),
-            now + timedelta(minutes=1),
-            VerificationResult.PASS,
-            "test-only",
-            "e" * 64,
-        )
-        for i, o in enumerate(binding.plan.obligations)
-        if o.due_gate <= Gate.CHANGE
+    contract = example_service_contract().document
+    contract["metadata"].update(tenant_id=repository.tenant_id, id=binding.plan.application_id)
+    PostgresRegistrations(lifecycle.connect, tenant_id=repository.tenant_id).register(
+        "service_contract", binding.plan.application_id, contract, expected_revision=0, registered_by="contract-publisher",
     )
-    return repository, binding, registry, evidence
+    return repository, binding, registry, phase_evidence(repository, binding, Gate.CHANGE, now)
 
 
 def runner(saved, connection, now, **changes):
@@ -151,6 +159,36 @@ def test_stored_phase_dispatch_reloads_policy_and_does_not_drop_future_checks(
             ).status
             == EffectStatus.APPLIED
         )
+
+
+@pytest.mark.parametrize("mismatch", ["other-source", "changed-contract", "artifact-missing", "predates-program"])
+def test_phase_refuses_current_signature_with_wrong_program_artifact(saved, now, adapter, mismatch):
+    repository, binding, _, evidence = saved
+    lifecycle, app = repository.lifecycle, binding.plan.application_id
+    registration = PostgresRegistrations(lifecycle.connect, tenant_id=repository.tenant_id)
+    contract = registration.current("service_contract", app)
+    if mismatch == "changed-contract":
+        changed = contract.document
+        changed["metadata"]["revision"] += 1
+        registration.register("service_contract", app, changed, expected_revision=contract.revision, registered_by="registrar")
+    elif mismatch == "predates-program":
+        first, *rest = evidence
+        evidence = (replace(first, observed_at=binding.program.issued_at - timedelta(microseconds=1)), *rest)
+    else:
+        first, *rest = evidence
+        if mismatch == "other-source":
+            source = replace(binding.program.source_scope, environment_id="different-source")
+            other_program = replace(binding.program, source_scope=source)
+            report = bind_program_observation(other_program, contract.digest, first.obligation_id, {"fixture_probe": True})
+            artifact = PostgresEvidenceObservations(lifecycle.connect, tenant_id=repository.tenant_id).record(app, first.obligation_id, report)
+        else:
+            artifact = "0" * 64
+        evidence = (replace(first, artifact_digest=artifact), *rest)
+    with sqlite3.connect(":memory:") as connection:
+        engine = runner(saved, connection, now)
+        with pytest.raises(ContractError, match="current program"):
+            engine.execute_step(app, binding.plan.plan_id, "approved", binding.plan.steps[0].step_id,
+                                operation_id="op", epoch=1, evidence=evidence, adapter=adapter)
 
 
 def test_changed_registry_requires_new_binding_and_approval(saved, now, adapter):

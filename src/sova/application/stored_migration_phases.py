@@ -30,7 +30,7 @@ class StoredMigrationPhaseExecutor:
         self.authenticate_registry = authenticate_registry
         self.authenticate_program = authenticate_program
 
-    def _runner(self, application_id, plan_id):
+    def _runner(self, application_id, plan_id, evidence):
         def current_binding(plan, now):
             if (plan.tenant_id, plan.application_id, plan.plan_id) != (
                 self.repository.tenant_id,
@@ -52,6 +52,7 @@ class StoredMigrationPhaseExecutor:
 
         def gate(plan, now):
             binding = current_binding(plan, now)
+            self.repository.require_evidence(binding, evidence)
             return binding.execution_gate(plan, now)
 
         def mandatory(plan):
@@ -88,7 +89,7 @@ class StoredMigrationPhaseExecutor:
         return StoredPlanExecutor(self.repository.lifecycle, guarded)
 
     def check_plan(self, application_id, plan_id, approval_id, *, evidence):
-        return self._runner(application_id, plan_id).check_plan(
+        return self._runner(application_id, plan_id, evidence).check_plan(
             application_id, plan_id, approval_id, evidence=evidence
         )
 
@@ -104,7 +105,7 @@ class StoredMigrationPhaseExecutor:
         evidence,
         adapter,
     ):
-        return self._runner(application_id, plan_id).execute_step(
+        return self._runner(application_id, plan_id, evidence).execute_step(
             application_id,
             plan_id,
             approval_id,

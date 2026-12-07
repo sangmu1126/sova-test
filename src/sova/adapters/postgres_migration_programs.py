@@ -4,6 +4,8 @@ Use an authenticated server-side action registry. Stored reason/phase labels
 alone never grant a lower gate. No schema creation or role grants happen here.
 """
 
+from hashlib import sha256
+
 from psycopg.types.json import Jsonb
 
 from sova.adapters.migration_codec import decode_migration_program
@@ -13,6 +15,9 @@ from sova.application.migration_phases import (
     phase_action_digest,
 )
 from sova.domain.contracts import ContractError, digest, identifier
+from sova.domain.evidence import EvidenceRecord
+from sova.domain.json_documents import json_document
+from sova.domain.migration_program import matches_program_observation
 from sova.ports.plans import RecordNotFound, RepositoryConflict
 
 
@@ -75,6 +80,39 @@ class PostgresMigrationProgramRepository:
     def get_program(self, application_id, program_digest):
         with self.lifecycle.transaction() as conn:
             return self._get_program(conn, application_id, program_digest)
+
+    def require_evidence(self, binding, evidence):
+        """Authenticate the source/target program and current contract in one storage snapshot."""
+        if (type(evidence) is not tuple or len(evidence) > 4096
+                or any(not isinstance(record, EvidenceRecord) for record in evidence)):
+            raise ContractError("Immutable migration evidence snapshot required")
+        due = {item.obligation_id for item in binding.required_obligations(binding.plan)}
+        if any(record.obligation_id in due and record.observed_at < binding.program.issued_at for record in evidence):
+            raise ContractError("Migration evidence predates the current program")
+        refs = [{"obligation_id": record.obligation_id, "artifact_digest": record.artifact_digest}
+                for record in evidence if record.obligation_id in due]
+        if not refs:
+            # The execution gate still requires every due proof.
+            return
+        app = binding.plan.application_id
+        with self.lifecycle.transaction() as conn:
+            conn.execute("SET LOCAL statement_timeout='2500ms'")
+            rows = conn.execute("""SELECT x.obligation_id, x.artifact_digest, h.digest, o.document
+                FROM jsonb_to_recordset(%s::jsonb) AS x(obligation_id text, artifact_digest text)
+                JOIN sova_control.registration_heads h ON h.tenant_id=%s AND h.subject_id=%s
+                    AND h.kind='service_contract'
+                JOIN sova_control.registrations r ON r.tenant_id=h.tenant_id AND r.subject_id=h.subject_id
+                    AND r.kind=h.kind AND r.revision=h.revision AND r.digest=h.digest
+                JOIN sova_control.evidence_observations o ON o.tenant_id=h.tenant_id
+                    AND o.application_id=h.subject_id AND o.artifact_digest=x.artifact_digest
+                    AND o.obligation_id=x.obligation_id""", (Jsonb(refs), self.tenant_id, app)).fetchall()
+        program_sha256 = binding.program.fingerprint
+        if len(rows) != len(refs) or any(
+            sha256(artifact.encode()).hexdigest() != artifact_digest
+            or not matches_program_observation(json_document(artifact, 65536), program_sha256, contract, obligation)
+            for obligation, artifact_digest, contract, artifact in rows
+        ):
+            raise ContractError("Migration evidence is not bound to the current program and service contract")
 
     @staticmethod
     def _compile(program, phase, plan, registry):

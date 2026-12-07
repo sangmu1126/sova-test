@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import pytest
 
-from test_postgres_migration_programs import saved as saved
+from test_postgres_migration_programs import phase_evidence, saved as saved
 from test_postgres_write_gate import gate as gate
 from sova.adapters.postgres_effects import PostgresEffectJournal
 from sova.adapters.postgres_execution import PostgresExecutionOwnership
@@ -14,7 +14,7 @@ from sova.adapters.postgres_operations import PostgresOperationRepository
 from sova.application.migration_phase_runner import MigrationPhaseRunner
 from sova.application.migration_phases import PhaseAction, compile_migration_phase
 from sova.domain.contracts import ContractError, EffectStatus
-from sova.domain.evidence import EvidenceRecord, Gate, VerificationResult
+from sova.domain.evidence import Gate, VerificationResult
 from sova.domain.governance import SecurityHold
 from sova.domain.migration_phases import MigrationPhase
 from sova.domain.operations import OperationRequest
@@ -374,22 +374,7 @@ def writer_phase_profile(saved, gate, now):
         ),
     )
     programs.save_binding(binding, action_registry=registry, actor_id="publisher")
-    evidence = tuple(
-        EvidenceRecord(
-            f"e-{i}",
-            o.obligation_id,
-            o.scope,
-            binding.program.revisions,
-            o.verifier_version,
-            now - timedelta(microseconds=1),
-            now + timedelta(minutes=1),
-            VerificationResult.PASS,
-            "test-only",
-            "e" * 64,
-        )
-        for i, o in enumerate(binding.plan.obligations)
-        if o.due_gate <= Gate.PROTECTION
-    )
+    evidence = phase_evidence(programs, binding, Gate.PROTECTION, now)
     new_saved = (programs, binding, registry, evidence)
     operations = PostgresOperationRepository(programs.lifecycle)
     operations.submit(
@@ -418,13 +403,19 @@ def writer_phase_profile(saved, gate, now):
 def test_actual_database_writer_is_executed_by_phase_worker(saved, gate, now):
     new_saved, services, factory = writer_phase_profile(saved, gate, now)
     programs, operations, _ = services
-    result = runner(new_saved, services, now).run(
-        "app",
-        "phase-op",
-        owner_id="worker",
-        evidence=new_saved[3],
-        adapter_factory=factory,
-    )
+    with programs.lifecycle.connect() as conn:
+        conn.autocommit = True
+
+        def clock():
+            return conn.execute("SELECT clock_timestamp()").fetchone()[0]
+
+        result = runner(new_saved, services, now, clock=clock).run(
+            "app",
+            "phase-op",
+            owner_id="worker",
+            evidence=new_saved[3],
+            adapter_factory=factory,
+        )
     assert result["phase"] == "quiesce" and result["status"] == "phase_verified"
     _, proof = programs.get_phase_completion(operations, "app", "phase-op")
     assert proof.observations[0].status == EffectStatus.APPLIED

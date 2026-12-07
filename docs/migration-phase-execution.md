@@ -59,3 +59,9 @@
 이는 시험 운영자의 SQL과 ASGI 요청으로 수행한 참조 경로다. 실제 AWS→온프렘의 고정 공개 진입점, 원격 TLS publisher 신원, 일반 앱 변환, 전 과정 워커 실행, WebSocket 연결 무중단을 검증한 것으로 확대하지 않는다.
 
 PostgreSQL의 시퀀스·DDL은 논리 복제 대상이 아니므로 별도로 검증한다. 역방향 구독의 `copy_data=false`는 이미 동등한 기준 데이터가 있다는 전제이며, `origin=none`은 이전 복제 변경의 재전송을 제한한다. [공식 복제 제약](https://www.postgresql.org/docs/17/logical-replication-restrictions.html), [CREATE SUBSCRIPTION](https://www.postgresql.org/docs/17/sql-createsubscription.html)을 따른다.
+
+## 이전 단계에서 근거 원문 확인
+
+일반 실행 정책의 서명 확인과 함께, 단계 실행기는 이번 단계에 필요한 근거 원문의 해시를 다시 계산한다. 원문은 승인된 출발지·목적지 프로그램과 현재 등록된 서비스 계약에 결속되어야 한다. 필요한 원문이 없거나 프로그램 발행 전 관측이거나, 검증 후 서비스 계약이 바뀌면 단계 실행이 열리지 않는다. 저위험 준비 단계에도 같은 경계를 적용한다.
+
+별도 TLS PostgreSQL의 45개 단계 시험을 통과했다. 같은 목적지·정책 리비전을 가진 다른 출발지, 변경된 계약, 원문 누락, 프로그램 전 관측을 거부했다. 실제 PostgreSQL writer 차단은 관측 때 DB 시계를 새로 읽어 종결 근거의 15초 유효 기준을 충족했다. 첫 실행의 고정 시각 시험은 실제 처리 시간이 늘어나면서 오래된 증거로 막혔다. 시간 조건을 완화하지 않고 시험이 관측 시각을 갱신하도록 수정했다. 기록은 `local-dev-records/sova-phase-program-proof-20261207-{a,b}`에 있다.
