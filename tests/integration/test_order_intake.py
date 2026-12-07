@@ -3,6 +3,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
@@ -202,12 +203,28 @@ def test_restart_recovers_the_actual_order_without_repeating_the_post(
     assert len(writes) == 1
 
 
+def committed_orders(business, customer):
+    with business["connect"](business["names"]["tgt"]) as db:
+        rows = db.execute("""SELECT o.idempotency_key, o.id, o.amount, w.state, r.result FROM orders o
+            LEFT JOIN work_items w ON o.id=w.order_id LEFT JOIN idempotency_results r USING (customer,idempotency_key)
+            WHERE o.customer=%s""", (customer,)).fetchall()
+        results = db.execute("SELECT idempotency_key FROM idempotency_results WHERE customer=%s", (customer,)).fetchall()
+    assert len(rows) == len(results) == len({key for key, *_ in rows})
+    assert {key for key, *_ in rows} == {key for (key,) in results}
+    assert all(state == "done" and result == "confirmed" for _, _, _, state, result in rows)
+    return {key: (order_id, amount) for key, order_id, amount, _, _ in rows}
+
+
+@pytest.mark.parametrize("independent", [False, True], ids=["offline-single-server", "logical-independent-servers"])
 def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
-        postgres_database, http_business, intake_roles, tmp_path, request):
-    b = http_business
-    handoff, journal, route = prepare(postgres_database, b, tmp_path)
-    request.addfinalizer(journal.close)
-    tenant, run = journal.scope["tenant_id"], journal.scope["run_id"]
+        postgres_database, intake_roles, tmp_path, request, independent):
+    b = independent_business(postgres_database[0]) if independent else request.getfixturevalue("http_business")
+    strategy = "snapshot-cdc" if independent else "offline-copy"
+    handoff = admitted_handoff(postgres_database, datetime.now(UTC) - timedelta(seconds=1),
+                               adjust=local_budgets, strategy=strategy)
+    route = Route(b["names"]["src"])
+    tenant, run = handoff["tenant"], uuid4().hex
+    scope = {"tenant_id": tenant, "run_id": run}
     intake, _ = intake_roles(tenant, run, capacity=160, window=240)
     dispatch, _ = intake_roles(tenant, run, dispatch=True)
     ca, cert, key = tls_material(tmp_path)
@@ -220,13 +237,13 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
     count, interval = 120, .75
 
     def while_fenced(step):
-        if step == "copy_content":
+        if step == ("apply_final_changes" if independent else "copy_content"):
             fenced.set()
             assert accepted_under_fence.wait(12), "No independent durable receipt while the old writer was fenced"
 
     def cutover():
         assert before_cutover.wait(20), "No source order completed before the cutover"
-        return migrate(postgres_database, handoff, b, route, before=while_fenced)
+        return migrate(postgres_database, handoff, b, route, before=while_fenced, cdc=independent)
 
     async def observe_users(entry, origin):
         async with httpx.AsyncClient(verify=tls, trust_env=False, timeout=3) as visitor, \
@@ -296,7 +313,7 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
                 except asyncio.CancelledError:
                     pass
 
-    app = application(b, route, journal.scope, service_token, database_sides=states)
+    app = application(b, route, scope, service_token, database_sides=states)
     with serve(app, certificate=cert, key=key) as origin:
         gateway = order_gateway(origin, ca_file=ca, bearer_token=service_token, tenant=tenant, run=run,
                                 client_token=browser_token, intake=intake)
@@ -304,24 +321,26 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
             changed = pool.submit(cutover)
             timings, final = asyncio.run(observe_users(entry, origin))
             final_state, observed = changed.result(timeout=20)
-    with b["connect"](b["names"]["tgt"]) as db:
-        rows = dict(db.execute("SELECT orders.idempotency_key,orders.id FROM orders JOIN work_items "
-            "ON orders.id=work_items.order_id JOIN idempotency_results USING (customer,idempotency_key) "
-            "WHERE orders.customer='load-test' AND work_items.state='done' AND idempotency_results.result='confirmed'").fetchall())
+    rows = committed_orders(b, "load-test")
     settled = {key: item["receipt"]["order_id"] for key, item in final.items() if item["state"] == "confirmed"}
     summary = {"scheduled": count, "accepted": sum(item["accepted"] for item in timings.values()),
-               "confirmed": len(settled), "independent_database_rows": len(rows), "matching_receipt_ids": settled == rows,
+               "confirmed": len(settled), "independent_database_rows": len(rows),
+               "matching_receipt_ids": settled == {key: order_id for key, (order_id, _) in rows.items()},
+               "matching_committed_amounts": all(amount == Decimal("12.34") for _, amount in rows.values()),
+               "independent_business_servers": independent, "strategy": strategy,
                "both_sides": sorted({item.get("served_by", "unverified") for item in final.values()}),
                "accepted_while_old_writer_fenced": accepted_under_fence.is_set(), "handoff_state": str(final_state.state),
                "handoff_steps": {name: stamp.isoformat() for name, stamp in observed.items() if isinstance(stamp, datetime)},
                "acknowledgment_latency_ms": [item["elapsed_ms"] for item in timings.values() if item["accepted"]],
                "recorded_at": datetime.now(UTC).isoformat(), "qualification_issued": False}
     if directory := os.environ.get("SOVA_TEST_QUALIFICATION_ARTIFACTS"):
-        path = Path(directory) / "durable-order-arrivals.json"
+        filename = "durable-order-independent-arrivals.json" if independent else "durable-order-arrivals.json"
+        path = Path(directory) / filename
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
             json.dump(summary, file, indent=2)
     assert summary["accepted"] == summary["confirmed"] == count, summary
-    assert settled == rows and summary["both_sides"] == ["source", "target"]
+    assert summary["matching_receipt_ids"] and summary["matching_committed_amounts"]
+    assert summary["both_sides"] == ["source", "target"] and summary["accepted_while_old_writer_fenced"]
 
 
 def independent_business(control_dsn):
@@ -345,13 +364,14 @@ def independent_business(control_dsn):
                     raise
                 time.sleep(.2)
     assert len(set(identities)) == 3
-    names = {"src": "source_orders", "tgt": "target_orders", "scratch": "restore_orders", "other": "unrelated_orders"}
+    suffix = uuid4().hex[:10]
+    names = {kind: f"{kind}_orders_{suffix}" for kind in ("src", "tgt", "scratch", "other")}
     hosts = {names["src"]: databases["source"]} | {name: databases["target"] for key, name in names.items() if key != "src"}
-    app, batch, reader = "intake_test_app", "intake_test_batch", "intake_test_replication"
+    app, batch, reader = (f"intake_{role}_{suffix}" for role in ("app", "batch", "replication"))
     for dsn in databases.values():
         with psycopg.connect(dsn, autocommit=True) as conn:
-            conn.execute("CREATE ROLE intake_test_app LOGIN")
-            conn.execute("CREATE ROLE intake_test_batch LOGIN")
+            conn.execute(sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(app)))
+            conn.execute(sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(batch)))
     for name, dsn in hosts.items():
         with psycopg.connect(dsn, autocommit=True) as conn:
             conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
@@ -369,17 +389,17 @@ def independent_business(control_dsn):
     prepare_business(names, app, batch, connect, connect_as, schema_on=(names["src"], names["tgt"], names["scratch"]))
     with connect(names["src"]) as conn:
         conn.execute("SELECT setval('public.order_number_seq',(SELECT max(id)+1 FROM orders),false)")
-        conn.execute("CREATE ROLE intake_test_replication LOGIN REPLICATION")
-        conn.execute("GRANT USAGE ON SCHEMA public TO intake_test_replication")
-        conn.execute("GRANT SELECT ON ALL TABLES IN SCHEMA public TO intake_test_replication")
-        conn.execute("ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO intake_test_replication")
+        for command in ("CREATE ROLE {} LOGIN REPLICATION", "GRANT USAGE ON SCHEMA public TO {}",
+                        "GRANT SELECT ON ALL TABLES IN SCHEMA public TO {}",
+                        "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO {}"):
+            conn.execute(sql.SQL(command).format(sql.Identifier(reader)))
 
     def replication(database):
         assert database == names["src"]
         return make_conninfo(os.environ["SOVA_TEST_POSTGRES_REPLICATION_CONNINFO"], dbname=database, user=reader)
 
     return {"names": names, "app": app, "batch": batch, "connect": connect, "connect_as": connect_as,
-            "replication_conninfo": replication}
+            "replication_conninfo": replication, "replication_role": reader}
 
 
 def test_independent_intake_survives_a_tls_logical_handoff_and_source_shutdown(
@@ -398,7 +418,7 @@ def test_independent_intake_survives_a_tls_logical_handoff_and_source_shutdown(
     token, visit = uuid4().hex, uuid4().hex
     headers = {"authorization": "Bearer " + visit, "x-qualification-tenant": tenant,
                "x-qualification-run": run, "x-order-customer": "relocation"}
-    endpoints, planned, logical_tls = {}, {}, []
+    endpoints, planned, settled, logical_tls = {}, {}, {}, []
 
     async def drain(origin, stage, expected):
         async with httpx.AsyncClient(verify=tls, trust_env=False, timeout=3) as client:
@@ -415,6 +435,7 @@ def test_independent_intake_survives_a_tls_logical_handoff_and_source_shutdown(
                         withhold.append(order)
                     else:
                         assert status["served_by"] == expected
+                        settled[order] = status["receipt"]["order_id"]
                 stage = tuple(withhold)
                 if not stage:
                     return
@@ -433,7 +454,7 @@ def test_independent_intake_survives_a_tls_logical_handoff_and_source_shutdown(
             with b["connect"](b["names"]["src"]) as conn:
                 logical_tls.extend(row[0] for row in conn.execute(
                     "SELECT tls.ssl FROM pg_stat_replication r JOIN pg_stat_ssl tls USING(pid) "
-                    "WHERE r.usename='intake_test_replication'"))
+                    "WHERE r.usename=%s", (b["replication_role"],)))
         if step == "apply_final_changes":
             for key in ("queued-one", "queued-two", "queued-three"):
                 accept(key)
@@ -457,11 +478,12 @@ def test_independent_intake_survives_a_tls_logical_handoff_and_source_shutdown(
                 b["connect"](b["names"]["src"])
             accept("without-source")
             asyncio.run(drain(origin, ("without-source",), "target"))
-    with b["connect"](b["names"]["tgt"]) as conn:
-        written = {row[0] for row in conn.execute("SELECT idempotency_key FROM orders WHERE customer='relocation'")}
+    written = committed_orders(b, "relocation")
     result = {"three_distinct_servers": True, "logical_replication_tls": bool(logical_tls) and all(logical_tls),
               "source_unavailable": True, "post_source_stop_confirmed": True,
-              "independent_order_readback": written == set(planned), "business_orders_observed": len(written),
+              "independent_order_readback": set(written) == set(planned)
+              and settled == {key: order_id for key, (order_id, _) in written.items()}
+              and all(amount == Decimal("12.50") for _, amount in written.values()), "business_orders_observed": len(written),
               "cutover_state": str(cutover.state), "qualification_issued": False}
     (Path(os.environ["SOVA_TEST_QUALIFICATION_ARTIFACTS"]) / "durable-order-independent.json").write_text(
         json.dumps(result, indent=2) + "\n")
