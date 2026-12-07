@@ -2,7 +2,7 @@
 
 import argparse
 import csv
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, localcontext
 from hashlib import sha256
 from io import StringIO
@@ -50,12 +50,21 @@ def _timestamp(value):
         raise ContractError("Aware billing timestamp required") from error
 
 
+def _charge_window(spec):
+    window = spec.get("charge_window")
+    if window is None and "charge_window" not in spec:
+        return None
+    if type(window) is not dict or set(window) != {"start", "end"}:
+        raise ContractError("Exact charge window required")
+    return _timestamp(window["start"]), _timestamp(window["end"])
+
+
 def check_focus_billing_registration(rows):
     if type(rows) is not list or not 1 <= len(rows) <= 3:
         raise ContractError("At most three registered cloud billing extracts are allowed")
     environments, sources = set(), set()
     for row in rows:
-        if type(row) is not dict or set(row) - {"format"} != {
+        if type(row) is not dict or set(row) - {"format", "charge_window", "environment_tag"} != {
             "provider", "provider_name", "environment_id", "file", "file_sha256", "billing_account_id",
             "sub_account_id", "currency", "period_start", "period_end", "collected_at", "valid_until",
             "tenant_tag", "application_tag",
@@ -68,6 +77,18 @@ def check_focus_billing_registration(rows):
         pin = digest(row["file_sha256"])
         start, end = _day(row["period_start"]), _day(row["period_end"])
         collected, expires = _timestamp(row["collected_at"]), _timestamp(row["valid_until"])
+        if "environment_tag" in row:
+            environment_tag = identifier(row["environment_tag"], "environment tag")
+            if environment_tag in (row["tenant_tag"], row["application_tag"]):
+                raise ContractError("Separate environment tag required")
+        if (window := _charge_window(row)) is not None:
+            first, last = window
+            if "environment_tag" not in row:
+                raise ContractError("Charge windows require an explicit environment tag")
+            if not datetime.combine(start, time.min, UTC) <= first < last <= min(
+                datetime.combine(end, time.min, UTC), collected,
+            ):
+                raise ContractError("Charge window must end within the observed billing period")
         if (row["provider"] not in _PROVIDERS or type(row["currency"]) is not str or not _CURRENCY.fullmatch(row["currency"])
                 or type(row["file"]) is not str or not Path(row["file"]).is_absolute()
                 or row["tenant_tag"] == row["application_tag"] or row["environment_id"] in environments
@@ -80,7 +101,9 @@ def check_focus_billing_registration(rows):
 
 def _sum_rows(reader, spec, scope, *, max_rows):
     header = next(reader, ())
-    if not _COLUMNS.issubset(header) or len(set(header)) != len(header) or len(header) > 128:
+    window = _charge_window(spec)
+    required = _COLUMNS | {"ChargePeriodStart", "ChargePeriodEnd"} if window else _COLUMNS
+    if not required.issubset(header) or len(set(header)) != len(header) or len(header) > 128:
         raise ContractError("Required FOCUS columns missing or ambiguous")
     account = spec["billing_account_id"], spec["sub_account_id"], spec["provider_name"]
     period = _day(spec["period_start"]), _day(spec["period_end"])
@@ -100,6 +123,17 @@ def _sum_rows(reader, spec, scope, *, max_rows):
             tags = json_document(encoded_tags, 8192) if encoded_tags not in {"", "null"} else {}
             if (tags.get(spec["tenant_tag"]), tags.get(spec["application_tag"])) != scope:
                 continue
+            if "environment_tag" in spec and tags.get(spec["environment_tag"]) != spec["environment_id"]:
+                continue
+            if window is not None:
+                first, last = _timestamp(row["ChargePeriodStart"]), _timestamp(row["ChargePeriodEnd"])
+                if last <= first:
+                    raise ContractError("Invalid scoped charge interval")
+                start, end = window
+                if last <= start or end <= first:
+                    continue
+                if first < start or end < last:
+                    raise ContractError("A scoped charge overlaps the window boundary")
             charge_id = row.get("x_ChargeId")
             if charge_id:
                 if identifier(charge_id, "charge row ID", limit=512) in charge_ids:
@@ -184,6 +218,8 @@ def read_focus_billing(specs, scope, now):
                  "period_start": _day(spec["period_start"]).isoformat(),
                  "period_end_exclusive": _day(spec["period_end"]).isoformat(),
                  "valid_until": spec["valid_until"], "state": "unavailable"}
+        if (window := _charge_window(spec)) is not None:
+            frame["charge_window"] = {"start": window[0].isoformat(), "end": window[1].isoformat()}
         collected = _timestamp(spec["collected_at"])
         expires = _timestamp(spec["valid_until"])
         if now >= expires:

@@ -228,6 +228,58 @@ def test_focus_projection_streams_large_exports_but_keeps_scope_and_source_pin(f
     assert OperationalReadModels([entry], clock=lambda: NOW).read(*scope)["focus_billing"]["sources"][0]["state"] == "unavailable"
 
 
+@pytest.mark.parametrize("problem", [None, "overlaps", "missing-interval", "changed-interval"])
+def test_focus_charges_use_environment_and_complete_utc_intervals(focus_billing, tmp_path, problem):
+    from sova.service.focus_billing import compile_focus_projection
+
+    entry, source = focus_billing
+    binding = source("aws", "Amazon Web Services", "USD")
+    path = Path(binding["file"])
+    with path.open(newline="") as csv_file:
+        row = next(csv.DictReader(csv_file))
+    start, end = "2026-11-19T13:00:00+00:00", "2026-11-19T14:00:00+00:00"
+    row |= {"Tags": '{"app":"orders","tenant":"tenant","environment":"aws-test"}',
+            "ChargePeriodStart": start, "ChargePeriodEnd": end}
+    wrong_environment = row | {"Tags": '{"app":"orders","tenant":"tenant","environment":"aws-other"}',
+                               "BilledCost": "9999"}
+    before = row | {"ChargePeriodStart": "2026-11-19T12:00:00Z", "ChargePeriodEnd": start}
+    after = row | {"ChargePeriodStart": end, "ChargePeriodEnd": "2026-11-19T15:00:00Z"}
+    overlap = row | {"ChargePeriodStart": "2026-11-19T12:00:00Z"}
+    with path.open("w", newline="") as csv_file:
+        fields = [key for key in row if problem != "missing-interval" or key != "ChargePeriodStart"]
+        writer = csv.DictWriter(csv_file, fields, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows([row, wrong_environment, before, after])
+        if problem == "overlaps":
+            writer.writerow(overlap)
+    binding |= {"environment_id": "aws-test", "environment_tag": "environment",
+                "charge_window": {"start": start, "end": end},
+                "file_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    scope = ("tenant", "orders")
+    if problem in {"overlaps", "missing-interval"}:
+        with pytest.raises(ContractError):
+            compile_focus_projection(binding, scope)
+        entry["focus_billing"] = [binding]
+        view = OperationalReadModels([entry], clock=lambda: NOW).read(*scope)["focus_billing"]["sources"][0]
+        assert view["state"] == "unavailable" and "billed_cost" not in view
+        return
+    projection = compile_focus_projection(binding, scope)
+    assert (projection["matched_rows"], projection["billed_cost"], projection["effective_cost"]) == (1, "12.20001", "5.00")
+    projected = tmp_path / "scoped-cost.json"
+    projected.write_text(json.dumps(projection))
+    projected.chmod(0o600)
+    binding |= {"format": projection["format"], "file": str(projected),
+                "file_sha256": hashlib.sha256(projected.read_bytes()).hexdigest()}
+    if problem == "changed-interval":
+        binding["charge_window"] = {"start": "2026-11-19T13:01:00+00:00", "end": end}
+    entry["focus_billing"] = [binding]
+    view = OperationalReadModels([entry], clock=lambda: NOW).read(*scope)["focus_billing"]["sources"][0]
+    if problem == "changed-interval":
+        assert view["state"] == "unavailable" and "billed_cost" not in view
+    else:
+        assert (view["state"], view["billed_cost"], view["charge_window"]) == ("observed", "12.20001", binding["charge_window"])
+
+
 @pytest.mark.parametrize("problem", ["file-changed", "currency", "malformed-tag", "duplicate-tag",
                                       "duplicate-charge", "nan", "expired", "no-match"])
 def test_focus_withholds_unverifiable_or_expired_amounts(focus_billing, problem):

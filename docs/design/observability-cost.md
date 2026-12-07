@@ -43,6 +43,10 @@ trace는 샘플링되고 일부 요청은 계측되지 않을 수 있다. 관측
 
 ### 클라우드별 FOCUS 청구 자료
 
+같은 운영 구간을 비교할 때에는 각 환경의 등록에 `charge_window: {"start": "<시작 시각>", "end": "<종료 시각>"}`와 `environment_tag`를 함께 지정한다. 시작은 포함하고 종료는 제외한다. 이 경우 CSV에서 `ChargePeriodStart`와 `ChargePeriodEnd`를 내보내고, 앱·테넌트·환경 태그가 모두 일치한 행을 사용한다. 월별 청구서 기간과 실제 과금 구간은 따로 보여 준다. [FOCUS 과금 구간](https://focus.finops.org/docs/specification/v1-2/features/data-granularity/)
+
+등록 구간에 완전히 들어온 금액만 합산한다. 경계에 걸친 행을 나눌 기준이 없으면 해당 환경의 비용을 미확인으로 둔다. 공급자별 약정·환불·공유 자원 등 장기간 과금은 승인된 배분 자료가 필요하다. 이전 기간이나 다른 환경의 요금을 합치지 않으며, 파일과 구간이 바뀐 집계는 기존 등록으로 읽을 수 없다.
+
 운영자 비공개 등록의 앱 항목에 `focus_billing`을 사용한다. 공급자가 내보낸 FOCUS 자료에서 필요한 열만 뽑은 UTF-8 CSV를 환경당 한 개, 최대 세 개 등록한다. 각 항목에는 `provider`(`aws`, `gcp`, `azure`), 원문의 `provider_name`, `environment_id`, 절대 `file` 경로와 `file_sha256`을 둔다. 청구 계정·하위 계정·통화, 해당 청구 기간(`period_start`, `period_end`) 및 파일 취득·만료 시각(`collected_at`, `valid_until`)을 적는다. `tenant_tag`와 `application_tag`는 등록된 테넌트·앱 값과 대조할 태그 키다. FOCUS 기준은 각 공급자 문서를 따른다. [FOCUS 1.2 열](https://focus.finops.org/docs/specification/v1-2/columns/) · [AWS](https://docs.aws.amazon.com/cur/latest/userguide/table-dictionary-focus-1-2-aws-columns.html) · [Google Cloud](https://docs.cloud.google.com/billing/docs/how-to/export-data-bigquery-tables/focus-export) · [Azure](https://learn.microsoft.com/en-us/azure/cost-management-billing/dataset-schema/cost-usage-details-focus)
 
 선별 열은 `ProviderName`, `BillingAccountId`, `SubAccountId`, `BillingCurrency`, `BillingPeriodStart`, `BillingPeriodEnd`, `BilledCost`, `EffectiveCost`, `Tags`다. `Tags`는 JSON 객체로 내보낸다. 공급자가 내보내는 `x_ChargeId`가 있으면 원본 그대로 유지한다. 청구 기간 끝은 제외하며, 날짜 또는 UTC 자정의 타임스탬프를 받는다. 금액은 CSV에 지수 표기 없는 십진 문자열을 사용한다. 최대 1 MiB, 4,096개 행을 읽는다. 파일은 실행 사용자 소유의 비공개 일반 파일이어야 한다.
