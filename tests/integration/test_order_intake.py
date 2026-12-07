@@ -2,7 +2,7 @@
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 import json
@@ -28,6 +28,7 @@ from qualification_orders import application, serve
 from qualification_postgres import certificates
 from test_order_http_handoff import http_business as http_business, migrate, prepare
 
+from sova.adapters.postgres_connections import ReusedConnections
 from sova.application.service_contracts import example_service_contract
 from sova.domain.contracts import ContractError
 from sova.qualification.order_gateway import order_gateway
@@ -241,6 +242,7 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
     intake, _ = intake_roles(tenant, run, capacity=160, window=240)
     dispatch, dispatch_role = intake_roles(tenant, run, dispatch=True)
     separate_dispatchers = independent and os.environ.get("SOVA_TEST_INDEPENDENT_DISPATCHERS") == "1"
+    use_admin_pool = independent and os.environ.get("SOVA_TEST_INTAKE_ADMIN_POOL") == "1"
     ca, cert, key = tls_material(tmp_path)
     browser_token, service_token = uuid4().hex, uuid4().hex
     headers = {"authorization": "Bearer " + browser_token, "x-qualification-tenant": tenant,
@@ -257,7 +259,13 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
 
     def cutover():
         assert before_cutover.wait(20), "No source order completed before the cutover"
-        return migrate(postgres_database, handoff, b, route, before=while_fenced, cdc=independent)
+        if not use_admin_pool:
+            return migrate(postgres_database, handoff, b, route, before=while_fenced, cdc=independent)
+        with closing(ReusedConnections(b["connect"])) as pool:
+            # Only the catalog's administrative factory pools. Application, writer
+            # denial and inter-server replication all keep their original connections.
+            return migrate(postgres_database, handoff, b | {"connect": pool}, route,
+                           before=while_fenced, cdc=True)
 
     async def observe_users(entry, origin):
         async with httpx.AsyncClient(verify=tls, trust_env=False, timeout=3) as visitor, \
@@ -386,6 +394,7 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
                "matching_receipt_ids": settled == {key: order_id for key, (order_id, _) in rows.items()},
                "matching_committed_amounts": all(amount == Decimal("12.34") for _, amount in rows.values()),
                "independent_business_servers": independent, "strategy": strategy,
+               "handoff_admin_pool": use_admin_pool,
                "independent_dispatch_processes": len(processes), "dispatcher_processes_cleaned_up": bool(processes),
                "both_sides": sorted({item.get("served_by", "unverified") for item in final.values()}),
                "accepted_while_old_writer_fenced": accepted_under_fence.is_set(), "handoff_state": str(final_state.state),
