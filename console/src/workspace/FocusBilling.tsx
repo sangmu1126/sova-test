@@ -61,12 +61,12 @@ export function checkFocusBilling(raw: unknown) {
       (!/^[A-Z]{3}$/.test(row.currency) ||
         !Number.isInteger(row.matched_rows) ||
         row.matched_rows < 1 ||
-        row.matched_rows > 4096 ||
+        row.matched_rows > 250_000 ||
         !/^[a-f0-9]{64}$/.test(row.file_sha256) ||
         [row.billed_cost, row.effective_cost].some(
           (item) =>
             typeof item !== "string" ||
-            !/^-?[0-9]{1,22}(\.[0-9]{1,18})?$/.test(item),
+            !/^-?[0-9]{1,24}(\.[0-9]{1,18})?$/.test(item),
         ))
     ) {
       throw new Error("비용 내보내기의 금액이나 근거를 확인할 수 없습니다.");

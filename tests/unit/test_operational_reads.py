@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 import hashlib
 from io import StringIO
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -186,6 +187,45 @@ def test_focus_exports_keep_currency_charge_basis_and_scope_distinct(focus_billi
     assert "private-" not in json.dumps(result)
     assert "focus_billing" not in reader.read("other", "orders")
     assert "focus_billing" not in reader.read("tenant", "other")
+
+
+def test_focus_projection_streams_large_exports_but_keeps_scope_and_source_pin(focus_billing, tmp_path):
+    from sova.service.focus_billing import compile_focus_projection
+
+    entry, source = focus_billing
+    binding = source("gcp", "Google Cloud", "KRW")
+    raw_file = Path(binding["file"])
+    with raw_file.open(newline="") as raw:
+        sample = csv.DictReader(raw)
+        fields = sample.fieldnames
+        row = next(sample)
+    with raw_file.open("a", newline="") as raw:
+        writer = csv.DictWriter(raw, fields)
+        for index in range(6_000):
+            writer.writerow(row | {"x_ChargeId": f"scoped-charge-{index}", "BilledCost": "2.2", "EffectiveCost": "1.5"})
+    projected = tmp_path / "projection.json"
+    scope = ("tenant", "orders")
+    with pytest.raises(ContractError, match="source checksum changed"):
+        compile_focus_projection(binding, scope)
+    binding["file_sha256"] = hashlib.sha256(raw_file.read_bytes()).hexdigest()
+    result = compile_focus_projection(binding, scope)
+    assert result["export_sha256"] == binding["file_sha256"]
+    assert result["matched_rows"] == 6002
+    assert result["billed_cost"] == "13210.00000" and result["effective_cost"] == "9006.00"
+    projected.write_text(json.dumps(result))
+    projected.chmod(0o600)
+    staged = binding | {"format": result["format"], "file": str(projected),
+                        "file_sha256": hashlib.sha256(projected.read_bytes()).hexdigest()}
+    entry["focus_billing"] = [staged]
+    other = entry | {"tenant_id": "another"}
+    reader = OperationalReadModels([entry, other], clock=lambda: NOW)
+    view = reader.read(*scope)["focus_billing"]["sources"][0]
+    assert view["state"] == "observed" and view["matched_rows"] == 6002
+    assert "private-" not in json.dumps(view) and "scoped-charge" not in json.dumps(view)
+    assert reader.read("another", "orders")["focus_billing"]["sources"][0]["state"] == "unavailable"
+    later = (NOW + timedelta(hours=2)).isoformat()
+    entry["focus_billing"] = [staged | {"valid_until": later}]
+    assert OperationalReadModels([entry], clock=lambda: NOW).read(*scope)["focus_billing"]["sources"][0]["state"] == "unavailable"
 
 
 @pytest.mark.parametrize("problem", ["file-changed", "currency", "malformed-tag", "duplicate-tag",

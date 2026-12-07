@@ -2,6 +2,7 @@
 
 import hashlib
 from datetime import UTC, datetime
+from contextlib import contextmanager
 import http.client
 import os
 import socket
@@ -17,8 +18,9 @@ from sova.domain.contracts import ContractError
 MAX_RESPONSE = 2 * 1024 * 1024
 
 
-def private_text(path, *, limit=65536):
-    """Operator-only POSIX credential/config input; never echo content in errors."""
+@contextmanager
+def private_file(path):
+    """Open a private regular operator file; reject symlinks and special files."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as source:
@@ -29,11 +31,20 @@ def private_text(path, *, limit=65536):
                 or stat.S_IMODE(info.st_mode) & 0o077
             ):
                 raise ContractError("Private operator file permissions required")
+            yield source
+    except OSError as exc:
+        raise ContractError("Unreadable private operator file") from exc
+
+
+def private_text(path, *, limit=65536):
+    """Operator-only POSIX credential/config input; never echo content in errors."""
+    try:
+        with private_file(path) as source:
             data = source.read(limit + 1)
             if len(data) > limit:
                 raise ContractError("Operator file too large")
             return data.decode("utf-8")
-    except (OSError, UnicodeError) as exc:
+    except UnicodeError as exc:
         raise ContractError("Unreadable private operator file") from exc
 
 

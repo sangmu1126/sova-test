@@ -264,7 +264,7 @@ it("shows only current scoped cloud bill amounts and keeps provider currencies s
         environment_id: "azure-east",
         state: "observed",
         currency: "JPY",
-        matched_rows: 2,
+        matched_rows: 6_002,
         billed_cost: "12.3456",
         effective_cost: "-2.00",
         file_sha256: "d".repeat(64),
@@ -292,6 +292,7 @@ it("shows only current scoped cloud bill amounts and keeps provider currencies s
   );
   expect(current).toContain("JPY 12.3456");
   expect(current).toContain("JPY -2.00");
+  expect(current).toContain("6002개 항목");
   expect(current).toContain("미확인");
   const expired = renderToStaticMarkup(
     createElement(FocusBilling, { data, tick: Date.parse(until) }),
