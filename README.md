@@ -8,6 +8,7 @@
 
 ## 먼저 볼 문서
 
+- [2026-12-07 여섯 테마 실측과 인수 기준](docs/development/six-theme-qualification-2026-12-07.md)에서 기능별 실측 범위와 운영 수락 조건을 확인할 수 있다.
 - [AWS 삭제·암호화 백업·재생성](docs/personal-cold-recovery.md): 개인 Sova AWS만 정리하는 별도 도구. 실제 복원 인수와 원본 삭제의 완료 여부는 연결된 증거를 확인한다.
 - [온프렘 첨부 암호화와 인계](docs/development/onprem-encrypted-attachments-2026-12-05.md)는 상담 앱에서 고객 키로 첨부를 저장하고 쓰기가 닫힌 상태에서 파일을 대조하는 경로를 설명한다.
 - [AWS 기능의 온프레미스 재현](docs/development/aws-onprem-attachment-compatibility-2026-12-05.md)에서 기존 AWS 의존성의 대응과 실제 첨부 요청 호환 범위를 확인할 수 있다.

@@ -10,6 +10,8 @@
 
 ## 처음 읽는 순서
 
+[2026-12-07 여섯 테마 실측과 인수 기준](development/six-theme-qualification-2026-12-07.md)에서 현재 개인 개발 브랜치의 시험 결과를 확인한다. 기존 클라우드 경로의 검증 기록과 이번 로컬 실측의 기간·범위를 구분한다.
+
 2026-11-19: [계약 계획의 읽기 전용 복구 보류](recovery-status.md). 저장된 권한 상태와
 UNKNOWN 효과를 구분해 API·기존 React 콘솔에 표시한다. 로컬 실제 DB 검증과 운영 인수는 구분한다.
 
@@ -27,7 +29,7 @@ UNKNOWN 효과를 구분해 API·기존 React 콘솔에 표시한다. 로컬 실
 | `demo/response_scenarios` | 워크로드 대응 화면 | 정적 화면 단독 실행은 가상 진행. 실제 연결은 다음 행의 서버가 제공 |
 | `demo/local_response` | 최신 실제 대응 서버 | 고정된 Lima VM·클러스터 UID·소유 상태 필요. 다른 PC에 checkout만으로 실행되지 않음 |
 | `demo/onprem_response` | 11/7~11/8 전용 무상태 시험 | API/API+작업자 격리 및 사전 승인 자동 대응. 최신 9개 실행기와 별도 |
-| `console` | 초기 React 콘솔 | 프로세스 실험·초기 k3s·AWS/VM 프리뷰. 최신 Studio와 별도 |
+| `console` | 개인 브랜치의 React 운영 콘솔 | 등록 앱의 현행 검증 근거·보안 보류·경보를 조회한다. 연결된 읽기 모델과 사용자 권한에 따라 표시 범위가 달라진다. |
 | `demo/onprem_response/native_bridge.py` 등 계획 콘솔 경로 | 고정 platform 계약의 계획·SSE 소비 | 로컬 합성 계획, 실제 운영 계획 접근, 실제 실행을 구분 |
 
 최신 대응 앱은 통제된 시험 워크로드다. 팀 demo-chat, 임의 고객 앱, 일반 침투시험이나 금융 보안 인증을 대신하지 않는다. SSM 하이브리드 시험 기록을 팀 Tailscale 접속의 검증으로 바꾸지 않는다.
