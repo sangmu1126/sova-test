@@ -1,6 +1,10 @@
+import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+import json
+import ssl
 
+import httpx
 import pytest
 
 from sova.domain.contracts import ContractError, ResourceScope
@@ -82,3 +86,36 @@ def test_expired_placement_is_not_used_when_backend_is_unavailable():
     assert [row["status"] for row in report["workloads"]] == ["unavailable", "expired"]
     assert [row["counts"] for row in report["workloads"]] == [[], []]
     assert report["authorizes_execution"] is False
+
+
+def test_both_environments_share_one_query_time_and_a_slow_peer_cannot_hide_the_other(monkeypatch):
+    from sova.service import prometheus_samples
+
+    monkeypatch.setattr(prometheus_samples, "check_metrics_backend", lambda _: None)
+    monkeypatch.setattr(prometheus_samples, "_context", lambda _: ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+    target = replace(SCOPE, environment_id="target")
+    expired = replace(SCOPE, environment_id="old")
+    requests = []
+    ready = asyncio.Event()
+
+    async def backend(request):
+        assert request.url.path == "/api/v1/query"
+        requests.append(float(request.url.params["time"]))
+        query = request.url.params["query"]
+        if 'sova_environment_id="source"' in query:
+            await asyncio.wait_for(ready.wait(), .5)
+            return httpx.Response(503)
+        assert 'sova_environment_id="target"' in query
+        ready.set()
+        row = sample() | {"metric": sample()["metric"] | {"sova_environment_id": "target"}}
+        return httpx.Response(200, stream=httpx.ByteStream(json.dumps(vector(row)).encode()))
+
+    report = read_prometheus_samples({"origin": "https://metrics.invalid"}, {
+        SCOPE: (REVISION, NOW + timedelta(minutes=1)),
+        target: (REVISION, NOW + timedelta(seconds=12)),
+        expired: (REVISION, NOW),
+    }, clock=lambda: NOW, transport=httpx.MockTransport(backend))
+    assert ready.is_set() and requests == [NOW.timestamp()] * 2
+    assert [row["status"] for row in report["workloads"]] == ["unavailable", "observed", "expired"]
+    assert report["workloads"][1]["counts"] == [{"http_status": 200, "sampled_count": 1}]
+    assert report["valid_until"] == (NOW + timedelta(seconds=12)).isoformat()

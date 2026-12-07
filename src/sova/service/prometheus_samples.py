@@ -72,21 +72,17 @@ def _query(labels):
                         _currently_sampled(attachment_alert, _ALERT_WINDOW_SECONDS)))
 
 
-async def _read(spec, context, query, timestamp, transport):
-    import httpx
-
-    async with asyncio.timeout(4):
-        async with httpx.AsyncClient(verify=context, transport=transport, trust_env=False, follow_redirects=False) as client:
-            async with client.stream("GET", spec["origin"] + "/api/v1/query",
-                                     params={"query": query, "time": str(timestamp)},
-                                     headers={"accept": "application/json", "accept-encoding": "identity"}) as response:
-                if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
-                    raise ContractError("Metrics response unavailable")
-                body = bytearray()
-                async for chunk in response.aiter_raw(chunk_size=4096):
-                    body.extend(chunk)
-                    if len(body) > _LIMIT:
-                        raise ContractError("Metrics response exceeds its bound")
+async def _read(client, url, query, timestamp, timeout):
+    async with asyncio.timeout(timeout):
+        async with client.stream("GET", url, params={"query": query, "time": str(timestamp)},
+                                 headers={"accept": "application/json", "accept-encoding": "identity"}) as response:
+            if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
+                raise ContractError("Metrics response unavailable")
+            body = bytearray()
+            async for chunk in response.aiter_raw(chunk_size=4096):
+                body.extend(chunk)
+                if len(body) > _LIMIT:
+                    raise ContractError("Metrics response exceeds its bound")
     return json_document(body.decode(), _LIMIT)
 
 
@@ -154,36 +150,52 @@ def _observe(document, labels, requested_at):
                     "active": [{"name": name, "state": state} for name, state in sorted(active.items())] if evaluated else []}
 
 
-def read_prometheus_samples(spec, bindings, *, clock, transport=None):
+async def _collect(spec, context, bindings, started, clock, transport):
     import httpx
 
+    budget = started + timedelta(seconds=8)
+    timestamp = started.timestamp()
+    slots = asyncio.Semaphore(4)
+
+    async def inspect(client, scope, revision, deadline):
+        row = {"environment_id": scope.environment_id, "resource_id": scope.resource_id,
+               "deployment_digest": revision, "status": "unavailable", "counts": [],
+               "alerts": {"evaluation": "unverified", "active": []}}
+        async with slots:
+            now = utc(clock())
+            if now >= deadline:
+                return dict(row, status="expired"), None
+            cutoff = min(deadline, budget)
+            if client is None or not started <= now < cutoff:
+                return row, None
+            try:
+                labels = sampled_health_labels(scope, revision)
+                raw = await _read(client, spec["origin"] + "/api/v1/query", _query(labels), timestamp,
+                                  min(4, (cutoff - now).total_seconds()))
+                rows, alerts = _observe(raw, labels, timestamp)
+                finish = utc(clock())
+                if now <= finish < cutoff:
+                    return dict(row, status="observed" if rows else "empty", counts=rows, alerts=alerts), deadline
+            except (ContractError, httpx.HTTPError, ValueError, OSError):
+                pass
+            return row, None
+
+    if context is None:
+        return [await inspect(None, scope, *binding) for scope, binding in bindings.items()]
+    async with httpx.AsyncClient(verify=context, transport=transport, trust_env=False, follow_redirects=False,
+                                 limits=httpx.Limits(max_connections=4, max_keepalive_connections=4)) as client:
+        return await asyncio.gather(*(inspect(client, scope, *binding) for scope, binding in bindings.items()))
+
+
+def read_prometheus_samples(spec, bindings, *, clock, transport=None):
     started = utc(clock())
-    resources = []
-    expires = started + timedelta(seconds=20)
     try:
         check_metrics_backend(spec)
         context = _context(spec)
     except (ContractError, ValueError, OSError):
         context = None
-    for scope, (revision, deadline) in bindings.items():
-        row = {"environment_id": scope.environment_id, "resource_id": scope.resource_id,
-               "deployment_digest": revision, "status": "unavailable", "counts": [],
-               "alerts": {"evaluation": "unverified", "active": []}}
-        now = utc(clock())
-        if now >= deadline:
-            row["status"] = "expired"
-        elif context is not None and started <= now < started + timedelta(seconds=8):
-            try:
-                labels = sampled_health_labels(scope, revision)
-                raw = asyncio.run(_read(spec, context, _query(labels), now.timestamp(), transport))
-                rows, alerts = _observe(raw, labels, now.timestamp())
-                finish = utc(clock())
-                if now <= finish < min(deadline, started + timedelta(seconds=8)):
-                    row.update(status="observed" if rows else "empty", counts=rows, alerts=alerts)
-                    expires = min(expires, deadline)
-            except (ContractError, httpx.HTTPError, ValueError, OSError):
-                pass
-        resources.append(row)
+    collected = asyncio.run(_collect(spec, context, bindings, started, clock, transport))
+    expires = min([started + timedelta(seconds=20), *(end for _, end in collected if end is not None)])
     return {"source": "prometheus_sampled_http", "authorizes_execution": False,
             "observed_at": started.isoformat(), "valid_until": expires.isoformat(),
-            "workloads": resources}
+            "workloads": [row for row, _ in collected]}
