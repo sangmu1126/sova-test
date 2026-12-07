@@ -26,6 +26,7 @@ from qualification_orders import application, serve
 from qualification_postgres import certificates
 from test_order_http_handoff import http_business as http_business, migrate, prepare
 
+from sova.application.service_contracts import example_service_contract
 from sova.domain.contracts import ContractError
 from sova.qualification.order_gateway import order_gateway
 from sova.qualification.order_intake import (
@@ -261,26 +262,50 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
                     if result in (None, "lease_lost"):
                         await asyncio.sleep(.2)
 
-            async def submit(number):
+            async def user_order(number):
                 started = time.monotonic()
                 key = f"cutover-{number:03d}"
-                try:
-                    # Keep the same business key if the client loses the initial response.
-                    for attempt in range(3):
+                statuses = []
+                accepted_status = None
+                # Keep the same business key when the original response is unavailable.
+                for attempt in range(3):
+                    try:
                         response = await visitor.post(entry + "/order-intake", headers=headers | {"idempotency-key": key},
                                                       json={"customer": "load-test", "amount": "12.34"})
+                        statuses.append(response.status_code)
+                        if response.status_code in (200, 202):
+                            accepted_status = response.status_code
+                            break
                         if response.status_code != 503:
                             break
-                        await asyncio.sleep(.2 * (attempt + 1))
-                    if response.status_code in (200, 202):
-                        if fenced.is_set() and route.get() == b["names"]["src"]:
-                            accepted_under_fence.set()
-                        timings[key] = {"accepted": True, "status": response.status_code,
-                                        "elapsed_ms": round((time.monotonic() - started) * 1000, 2)}
-                        return key, response.headers["location"]
-                    timings[key] = {"accepted": False, "status": response.status_code}
-                except httpx.HTTPError:
-                    timings[key] = {"accepted": False, "status": None}
+                    except httpx.TransportError:
+                        statuses.append(None)
+                    await asyncio.sleep(.2 * (attempt + 1))
+                timings[key] = {"accepted": accepted_status is not None, "attempt_statuses": statuses}
+                if accepted_status is None:
+                    return key, None
+
+                if fenced.is_set() and route.get() == b["names"]["src"]:
+                    accepted_under_fence.set()
+                timings[key]["elapsed_ms"] = round((time.monotonic() - started) * 1000, 2)
+                acceptance_uri = response.headers["location"]
+                deadline = time.monotonic() + 110
+                unavailable_polls = 0
+                while time.monotonic() < deadline:
+                    try:
+                        response = await visitor.get(entry + acceptance_uri, headers=headers)
+                        if response.status_code == 200:
+                            report = response.json()
+                            if report["state"] in ("confirmed", "review"):
+                                timings[key]["completion_wait_ms"] = round((time.monotonic() - started) * 1000, 2)
+                                timings[key]["unavailable_status_polls"] = unavailable_polls
+                                return key, report
+                        else:
+                            unavailable_polls += 1
+                    except httpx.TransportError:
+                        unavailable_polls += 1
+                    await asyncio.sleep(.75)
+                timings[key]["unavailable_status_polls"] = unavailable_polls
                 return key, None
 
             loop = asyncio.get_running_loop()
@@ -290,21 +315,8 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
                 tasks = []
                 for n in range(count):
                     await asyncio.sleep(max(0, start + interval * n - loop.time()))
-                    tasks.append(asyncio.create_task(submit(n)))
-                receipts = {key: location for key, location in await asyncio.gather(*tasks) if location}
-                final = {}
-                deadline = loop.time() + 110
-                while receipts and loop.time() < deadline:
-                    for key, location in tuple(receipts.items()):
-                        response = await visitor.get(entry + location, headers=headers)
-                        if response.status_code != 200:
-                            continue
-                        report = response.json()
-                        if report["state"] in ("confirmed", "review"):
-                            final[key] = report
-                            del receipts[key]
-                    if receipts:
-                        await asyncio.sleep(.6)
+                    tasks.append(asyncio.create_task(user_order(n)))
+                final = {key: result for key, result in await asyncio.gather(*tasks) if result is not None}
                 return timings, final
             finally:
                 running.cancel()
@@ -323,6 +335,12 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
             final_state, observed = changed.result(timeout=20)
     rows = committed_orders(b, "load-test")
     settled = {key: item["receipt"]["order_id"] for key, item in final.items() if item["state"] == "confirmed"}
+    budgets = example_service_contract().document["spec"]["availability"]
+    actual_activation = observed.get("activate_target")
+    paused = observed.get("pause_admission")
+    write_pause_ms = (actual_activation - paused).total_seconds() * 1000 if actual_activation and paused else None
+    waits = [timings[key]["completion_wait_ms"] for key in settled]
+    first_valid = sum(item["attempt_statuses"][0] in (200, 202) for item in timings.values())
     summary = {"scheduled": count, "accepted": sum(item["accepted"] for item in timings.values()),
                "confirmed": len(settled), "independent_database_rows": len(rows),
                "matching_receipt_ids": settled == {key: order_id for key, (order_id, _) in rows.items()},
@@ -332,6 +350,18 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
                "accepted_while_old_writer_fenced": accepted_under_fence.is_set(), "handoff_state": str(final_state.state),
                "handoff_steps": {name: stamp.isoformat() for name, stamp in observed.items() if isinstance(stamp, datetime)},
                "acknowledgment_latency_ms": [item["elapsed_ms"] for item in timings.values() if item["accepted"]],
+               "first_attempt_accepted": first_valid,
+               "order_submission_retries": sum(len(item["attempt_statuses"]) - 1 for item in timings.values()),
+               "unavailable_status_polls": sum(item.get("unavailable_status_polls", 0) for item in timings.values()),
+               "client_completion_wait_ms": waits,
+               "pause_to_activation_ms": round(write_pause_ms, 2) if write_pause_ms is not None else None,
+               "example_contract": {
+                   "write_pause_budget_ms": budgets["max_write_admission_pause_ms"],
+                   "client_completion_budget_ms": budgets["max_client_completion_wait_ms"],
+                   "write_pause_budget_met": write_pause_ms is not None and 0 <= write_pause_ms <= budgets["max_write_admission_pause_ms"],
+                   "all_client_completions_within_budget": len(waits) == count
+                       and max(waits) <= budgets["max_client_completion_wait_ms"],
+               },
                "recorded_at": datetime.now(UTC).isoformat(), "qualification_issued": False}
     if directory := os.environ.get("SOVA_TEST_QUALIFICATION_ARTIFACTS"):
         filename = "durable-order-independent-arrivals.json" if independent else "durable-order-arrivals.json"
