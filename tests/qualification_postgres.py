@@ -292,13 +292,13 @@ def main():
                       "tests/unit/test_workspace_boundaries.py",
                       "tests/unit/test_database_writer_credentials.py",
                       "tests/integration/test_service_control_plane.py",
+                      "tests/integration/test_native_program_observation.py",
                       "tests/integration/test_order_service_journey.py",
                       "tests/integration/test_service_worker.py",
                       "tests/integration/test_verifier_grant_impact.py",
                       "tests/integration/test_postgres_real_handoff.py",
                       "tests/integration/test_postgres_change_feed.py",
                       "tests/security/integration/test_postgres_verifier_registry.py"))
-                      "tests/integration/test_native_program_observation.py",
         measured_sources.extend([*sorted((root / "src/sova/service").glob("*.py")),
                                  root / "tests/qualification_service.py",
                                  root / "tests/contract_world.py", root / "tests/control_plane_support.py",
@@ -605,6 +605,8 @@ def main():
                            DOCKER_CONTEXT=os.environ.get("DOCKER_CONTEXT", ""))
                 if "SOVA_TEST_COLLECTOR_IMAGE" in os.environ:
                     env["SOVA_TEST_COLLECTOR_IMAGE"] = os.environ["SOVA_TEST_COLLECTOR_IMAGE"]
+                if "SOVA_TEST_PROMETHEUS_IMAGE" in os.environ:
+                    env["SOVA_TEST_PROMETHEUS_IMAGE"] = os.environ["SOVA_TEST_PROMETHEUS_IMAGE"]
             if args.pool_source:
                 env['PYTHONPATH'] += os.pathsep + str(args.pool_source.resolve())
             if args.aws_recovery_artifacts:
@@ -629,8 +631,6 @@ def main():
             if args.suite in ("pods", "pod-http"):
                 env.update(SOVA_TEST_QUALIFICATION_RUN=run,
                            SOVA_TEST_QUALIFICATION_DOCKER_NETWORK=network,
-                if "SOVA_TEST_PROMETHEUS_IMAGE" in os.environ:
-                    env["SOVA_TEST_PROMETHEUS_IMAGE"] = os.environ["SOVA_TEST_PROMETHEUS_IMAGE"]
                            SOVA_TEST_QUALIFICATION_PG_CONTAINER=container,
                            SOVA_TEST_QUALIFICATION_SECURITY_SOURCE=str(args.security_source.resolve().parent))
                 if args.http_mode:
@@ -640,6 +640,7 @@ def main():
                 clocks.start()
                 code = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
                                        *(["-s"] if args.suite in ("pods", "pod-http") or args.aws_recovery_artifacts else []), *tests,
+                                       *(["-k", args.case_filter, "--tb=short"] if args.case_filter else []),
                                        *(["--tb=short"] if args.aws_recovery_artifacts else []),
                                        "--junitxml=" + str(args.artifacts.resolve() / "results.xml")],
                                       cwd=root, env=env, check=False).returncode
@@ -660,7 +661,6 @@ def main():
                     recovery = json.loads(raw)
                     failover = recovery.get("failover", {})
                     if (not all(recovery.get(key) is True for key in (
-                                       *(["-k", args.case_filter, "--tb=short"] if args.case_filter else []),
                                 "aws_cleanup_verified", "sqs_cleanup_verified", "sqs_roles_cleanup_verified",
                                 "sqs_roles_isolated",
                             )) or recovery.get("sqs_runtime_permission_denials") != 3
