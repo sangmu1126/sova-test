@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+from collections import defaultdict
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, localcontext
 from hashlib import sha256
@@ -63,6 +64,7 @@ def check_focus_billing_registration(rows):
     if type(rows) is not list or not 1 <= len(rows) <= 3:
         raise ContractError("At most three registered cloud billing extracts are allowed")
     environments, sources = set(), set()
+    billing_scopes = defaultdict(list)
     for row in rows:
         if type(row) is not dict or set(row) - {"format", "charge_window", "environment_tag"} != {
             "provider", "provider_name", "environment_id", "file", "file_sha256", "billing_account_id",
@@ -81,13 +83,12 @@ def check_focus_billing_registration(rows):
             environment_tag = identifier(row["environment_tag"], "environment tag")
             if environment_tag in (row["tenant_tag"], row["application_tag"]):
                 raise ContractError("Separate environment tag required")
+        beginning, ending = datetime.combine(start, time.min, UTC), datetime.combine(end, time.min, UTC)
         if (window := _charge_window(row)) is not None:
             first, last = window
             if "environment_tag" not in row:
                 raise ContractError("Charge windows require an explicit environment tag")
-            if not datetime.combine(start, time.min, UTC) <= first < last <= min(
-                datetime.combine(end, time.min, UTC), collected,
-            ):
+            if not beginning <= first < last <= min(ending, collected):
                 raise ContractError("Charge window must end within the observed billing period")
         if (row["provider"] not in _PROVIDERS or type(row["currency"]) is not str or not _CURRENCY.fullmatch(row["currency"])
                 or type(row["file"]) is not str or not Path(row["file"]).is_absolute()
@@ -97,6 +98,13 @@ def check_focus_billing_registration(rows):
             raise ContractError("Invalid or duplicate FOCUS export scope")
         environments.add(row["environment_id"])
         sources.add(pin)
+        first, last = window or (beginning, ending)
+        account = row["provider"], row["billing_account_id"], row["sub_account_id"]
+        tag = row.get("environment_tag")
+        for other_first, other_last, other_tag in billing_scopes[account]:
+            if first < other_last and other_first < last and (tag is None or tag != other_tag):
+                raise ContractError("Overlapping FOCUS registrations need one shared environment tag")
+        billing_scopes[account].append((first, last, tag))
 
 
 def _sum_rows(reader, spec, scope, *, max_rows):

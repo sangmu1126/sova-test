@@ -189,6 +189,32 @@ def test_focus_exports_keep_currency_charge_basis_and_scope_distinct(focus_billi
     assert "focus_billing" not in reader.read("tenant", "other")
 
 
+@pytest.mark.parametrize("partition,accepted", [
+    ("no-tags", False), ("only-one-tag", False), ("different-tags", False),
+    ("same-tag", True), ("adjacent-windows", True), ("different-sub-account", True),
+])
+def test_overlapping_focus_exports_require_disjoint_environment_attribution(focus_billing, partition, accepted):
+    from sova.service.focus_billing import check_focus_billing_registration
+
+    _, source = focus_billing
+    primary = source("aws", "Amazon Web Services", "USD")
+    secondary = primary | {"environment_id": "aws-other", "file_sha256": "c" * 64}
+    if partition in {"same-tag", "only-one-tag", "different-tags", "adjacent-windows"}:
+        primary["environment_tag"] = "environment"
+    if partition in {"same-tag", "different-tags", "adjacent-windows"}:
+        secondary["environment_tag"] = "environment" if partition == "same-tag" else "deployment"
+    if partition == "different-sub-account":
+        secondary["sub_account_id"] = "another-account"
+    if partition == "adjacent-windows":
+        primary["charge_window"] = {"start": "2026-11-17T13:00:00Z", "end": "2026-11-18T13:00:00Z"}
+        secondary["charge_window"] = {"start": "2026-11-18T13:00:00Z", "end": "2026-11-19T13:00:00Z"}
+    if accepted:
+        check_focus_billing_registration([primary, secondary])
+    else:
+        with pytest.raises(ContractError, match="Overlapping FOCUS registrations"):
+            check_focus_billing_registration([primary, secondary])
+
+
 def test_focus_projection_streams_large_exports_but_keeps_scope_and_source_pin(focus_billing, tmp_path):
     from sova.service.focus_billing import compile_focus_projection
 
