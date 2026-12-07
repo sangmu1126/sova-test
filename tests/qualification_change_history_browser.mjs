@@ -47,9 +47,15 @@ try {
   const observation = await readinessResponse.json();
   if (readinessResponse.status() !== 200 || observation.report?.program_digest !== c.program ||
       observation.report.execution_authorized !== false ||
+      observation.report.run_verification?.run_id !== c.run ||
+      observation.report.run_verification?.status !== "incomplete" ||
+      observation.report.run_verification?.phase_receipts !== null ||
       !observation.report.areas.flatMap(area => area.requirements).some(row => row.proof?.artifact_digest === c.artifactDigest))
     throw new Error("Native program or artifact not bound");
   const region = page.getByRole("region", { name: "여섯 영역 검증 의무" });
+  const run = region.getByLabel("동일 실행 검증");
+  await run.getByText(c.run, { exact: true }).waitFor();
+  await run.getByText(/같은 실행의 필수 검증 근거 누락/).waitFor();
   await region.getByText(/^2 \/ \d+ 검증 통과$/).waitFor();
   await mark("proof-details");
   await region.locator("article").filter({ has: page.getByRole("heading", { name: "앱·데이터 이전과 복구" }) })
@@ -70,6 +76,7 @@ try {
   if (await page.getByText(c.event, { exact: true }).count()) throw new Error("History remained after logout");
   console.log(JSON.stringify({ pkce, token_exchanges: tokenExchanges, history_http_status: response.status(),
     readiness_http_status: readinessResponse.status(), signed_readiness_visible: true, artifact_digest_visible: true, bounded_client_completion_visible: true,
+    incomplete_run_visible: true,
     private_app_absent: true, persistent_tokens_absent: true, logout_cleared: true, page_errors: errors }));
 } catch {
   await writeFile(join(c.directory, "failure.json"), JSON.stringify({ phase, errors }), { mode: 0o600 });
