@@ -1,18 +1,30 @@
 """Every registry kind decodes to its typed value and back to the same document."""
 
+from datetime import timedelta
+
 from contract_world import build_world
 import pytest
 
 from sova.adapters.registration import registry_codec as codecs
-from sova.domain.contracts import ContractError
+from sova.domain.contracts import ContractError, ResourceScope
+from sova.domain.sandbox import SandboxRequest
+from sova.domain.sandbox_artifacts import HarborPatchRegistration, SandboxArtifact, artifact_obligations
 
 
 @pytest.fixture
 def values(now):
     w = build_world(now)
+    scope = ResourceScope(w["contract"].tenant_id, "example-app", "target", "app-image")
+    end = now + timedelta(minutes=3)
+    sandbox = SandboxRequest(scope, "registry-test", "a" * 64, "b" * 64, "agent@sha256:" + "c" * 64,
+                             "verifier@sha256:" + "d" * 64, 60, end)
+    artifact = SandboxArtifact(sandbox.request_id, sandbox.fingerprint, sandbox.source_digest,
+                               "e" * 64, "f" * 64, sandbox.tests_digest, now, end)
+    harbor = HarborPatchRegistration("0" * 64, sandbox, artifact, "1" * 64,
+                                    tuple((item.verifier_version, "fixture") for item in artifact_obligations(sandbox)))
     return {"service_contract": w["contract"], "dependency_snapshot": w["snapshot"],
             "environment_profile": w["source"], "capability_manifest": w["manifest"],
-            "strategy_qualification": w["qualification"]}
+            "strategy_qualification": w["qualification"], "harbor_patch": harbor}
 
 
 @pytest.mark.parametrize("kind", codecs.KINDS)
@@ -26,7 +38,7 @@ def test_documents_round_trip_to_the_same_fingerprint(values, kind):
 
 
 @pytest.mark.parametrize("kind", ["environment_profile", "capability_manifest",
-                                  "strategy_qualification"])
+                                  "strategy_qualification", "harbor_patch"])
 def test_unknown_or_missing_fields_are_refused(values, kind):
     document = codecs.encode(values[kind])
     with pytest.raises(ContractError):
