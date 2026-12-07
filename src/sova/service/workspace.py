@@ -1,7 +1,9 @@
 """Bounded read models for a user-driven workspace; no alternate executor."""
 
 import json
+from datetime import UTC, datetime, timedelta
 
+from sova.adapters.postgres_governance import PostgresSecurityHolds
 from sova.adapters.postgres_registrations import PostgresRegistrations
 from sova.adapters.postgres_compiled_plans import PostgresCompiledPlans
 from sova.adapters.registration import registry_codec as codecs
@@ -121,4 +123,69 @@ def plan_detail(connect, lifecycle, application, plan_id):
         "approvals": approvals,
         "more_approvals": len(rows) > 20,
         "authorizes_execution": False,
+    }
+
+
+def plan_topology(lifecycle, application, plan_id, health_for):
+    """Project the plan's pinned graph and actual matching resource observations."""
+    tenant = lifecycle.tenant_id
+    registry = PostgresRegistrations(lifecycle.connect, tenant_id=tenant)
+    compiled = PostgresCompiledPlans(lifecycle.connect, tenant_id=tenant)
+    with lifecycle.transaction() as conn:
+        conn.execute("SET TRANSACTION READ ONLY")
+        conn.execute("SET LOCAL statement_timeout='2s'")
+        plan = lifecycle._get_plan(conn, application, plan_id)
+        result = {"plan_id": plan_id, "plan_digest": plan.fingerprint, "authorizes_execution": False}
+        if plan.origin_plan_digest is None:
+            return result | {"state": "unavailable"}
+        document = json.loads(compiled._load(conn, plan.origin_plan_digest).canonical)
+        if document["service_id"] != application:
+            raise ContractError("Topology belongs to another application")
+        inputs = document["inputs"]
+        pinned = conn.execute("""SELECT r.revision,r.digest,r.canonical,r.registered_by,r.registered_at,h.digest
+            FROM sova_control.registrations r JOIN sova_control.registration_heads h
+            USING (tenant_id,kind,subject_id)
+            WHERE r.tenant_id=%s AND r.kind='dependency_snapshot' AND r.subject_id=%s AND r.digest=%s
+            ORDER BY r.revision DESC LIMIT 1""",
+                              (tenant, inputs["snapshot_id"], inputs["snapshot_digest"])).fetchone()
+        if pinned is None:
+            return result | {"state": "unavailable"}
+        snapshot = registry._load(pinned[:5], "dependency_snapshot", inputs["snapshot_id"]).value
+        graph = snapshot.graph
+        if ((graph.tenant_id, graph.application_id) != (tenant, application)
+                or snapshot.contract_digest != inputs["contract_digest"]):
+            raise ContractError("Topology differs from the frozen plan inputs")
+        observed_at = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+        holds = PostgresSecurityHolds(lifecycle.connect, tenant_id=tenant)
+        hold_scopes = {event.hold.scope for event in holds._active(conn, application)}
+    current = pinned[1] == pinned[5] and graph.observed_at <= observed_at < graph.valid_until
+    health = health_for(observed_at) if current else {}
+    reports = {(row["environment_id"], row["resource_id"], row["deployment_digest"]): row
+               for row in health.get("workloads", ()) if row["status"] == "observed" and not row["truncated"]}
+    resources = []
+    members = set(document["unit"]["members"])
+    for resource in graph.resources:
+        scope = resource.scope
+        event = None
+        row = reports.get((scope.environment_id, scope.resource_id, resource.resource_revision))
+        if row and row["events"] and observed_at < datetime.fromisoformat(row["valid_until"]):
+            latest = max(row["events"], key=lambda item: int(item["timestamp_ns"]))
+            seconds, nanos = divmod(int(latest["timestamp_ns"]), 1_000_000_000)
+            event_time = datetime.fromtimestamp(seconds, UTC).replace(microsecond=nanos // 1000)
+            cutoff = min(graph.valid_until, datetime.fromisoformat(row["valid_until"]), event_time + timedelta(seconds=30))
+            if latest["correlation"] == "matched" and event_time <= observed_at < cutoff:
+                event = {"kind": latest["event"], "observed_at": event_time.isoformat(), "valid_until": cutoff.isoformat()}
+        resources.append({
+            "id": resource.node_id, "name": resource.name, "kind": str(resource.kind), "backend": resource.backend,
+            "environment_id": scope.environment_id, "resource_id": scope.resource_id,
+            "selected": resource.node_id in members, "security_hold": current and scope in hold_scopes, "health": event,
+        })
+    return result | {
+        "state": "current" if current else "historical",
+        "source_environment_id": document["environments"]["source"],
+        "target_environment_id": document["environments"]["target"],
+        "snapshot_sha256": snapshot.fingerprint, "snapshot_origin": graph.origin,
+        "observed_at": observed_at.isoformat(),
+        "valid_until": min(graph.valid_until, observed_at + timedelta(seconds=10)).isoformat(),
+        "nodes": resources, "relations": [edge.document for edge in graph.relations],
     }

@@ -1,6 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import psycopg
@@ -8,7 +8,7 @@ import pytest
 from psycopg import sql
 from fastapi.testclient import TestClient
 from oidc_fixture import AUDIENCE, ISSUER, Issuer
-from test_service_control_plane import service as service  # noqa: F401
+from test_service_control_plane import register_everything, request_of, service as service  # noqa: F401
 
 from sova.adapters.postgres_workload_telemetry import PostgresWorkloadTelemetry
 from sova.adapters.registration import registry_codec
@@ -139,6 +139,53 @@ def test_only_registered_app_auditor_can_query_persisted_health(service, telemet
         aws, onprem, gcp = client.get(url, headers=headers).json()["workload_health"]["workloads"]
         assert (aws["status"], onprem["status"], gcp["status"]) == ("unavailable", "expired", "unavailable")
         assert not any(row["events"] for row in (aws, onprem, gcp))
+
+
+def test_plan_map_joins_only_current_http_correlated_health_for_exact_deployment(service, telemetry_database):
+    tenant, app, plane, world = (service[name] for name in ("tenant", "app", "plane", "world"))
+    dsn, ingest, read = telemetry_database(tenant)
+    deployment = "a" * 64
+    original = world["snapshot"]
+    node = replace(original.graph.resources[0], resource_revision=deployment)
+    world["snapshot"] = replace(original, graph=replace(original.graph,
+        resources=(node, *original.graph.resources[1:])))
+    register_everything(service)
+    plan = plane.compile(service["people"][Role.PLANNER], request_of(world))
+    assert plan["status"] == "COMPILED", plan["blockers"]
+    at = int(datetime.now(UTC).timestamp() * 10**9) - 1000000000
+    phase = WorkloadHealthEvent(node.scope, deployment, "1" * 32, "2" * 16, at, "sova.workload.degraded")
+    later = replace(phase, deployment_digest="b" * 64, trace_id="3" * 32, timestamp_ns=at + 10000,
+                    event="sova.workload.recovered")
+
+    def span(event, status):
+        return SpanObservation(event.scope, event.deployment_digest, event.trace_id, event.span_id,
+                               event.timestamp_ns - 100, event.timestamp_ns + 100, status, "/health")
+
+    writer = PostgresWorkloadTelemetry(lambda: psycopg.connect(dsn, user=ingest), tenant_id=tenant)
+    writer.record((phase, span(phase, 503), later, span(later, 200)))
+    entry = {"tenant_id": tenant, "application_id": app, "health": None, "cost": None,
+             "workload_health": [{"environment_id": node.scope.environment_id, "resource_id": node.scope.resource_id,
+                 "deployment_digest": deployment, "valid_until": (datetime.now(UTC) + timedelta(minutes=1)).isoformat()}]}
+    reader = OperationalReadModels([entry], connect_telemetry=lambda: psycopg.connect(dsn, user=read))
+    user = Issuer()
+    auth = BearerAuthenticator(issuer=ISSUER, audience=AUDIENCE, fetch_jwks=user.jwks)
+    url = f"/v1/tenants/{tenant}/applications/{app}/plans/{plan['plan_id']}/workload-map"
+    with TestClient(create_app(plane, auth, operational_reads=reader)) as client:
+        def observed(role):
+            response = client.get(url, headers=user.token(tenant, role))
+            assert response.status_code == 200, response.text
+            return next(item["health"] for item in response.json()["nodes"] if item["id"] == node.node_id)
+
+        assert observed("auditor")["kind"] == "sova.workload.degraded"
+        assert observed("operator") is None
+        # A newer orphaned log for the correct revision prevents using the older
+        # correlated observation as its substitute.
+        overlap = replace(phase, trace_id="4" * 32, timestamp_ns=at + 20000,
+                          event="sova.workload.recovered")
+        writer.record((overlap,))
+        assert observed("auditor") is None
+        writer.record((span(overlap, 200),))
+        assert observed("auditor")["kind"] == "sova.workload.recovered"
 
 
 def test_retention_role_cannot_delete_fresh_or_other_tenant_observations(telemetry_database, now):

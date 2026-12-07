@@ -332,6 +332,16 @@ class ControlPlane:
         tenant = self._require(principal, *WORKSPACE_ROLES)
         return workspace.plan_detail(self.connect,self._lifecycle(tenant),application_id,plan_id)
 
+    def plan_topology(self, principal, application_id, plan_id, reader):
+        tenant = self._require(principal, *WORKSPACE_ROLES)
+
+        def health_for(now):
+            if Role.AUDITOR in principal.roles and reader is not None:
+                return reader.workload_health(tenant, application_id, now)
+            return {}
+
+        return workspace.plan_topology(self._lifecycle(tenant), application_id, plan_id, health_for)
+
     def plan_protection(self, principal, application_id, plan_id):
         tenant = self._require(principal, *WORKSPACE_ROLES)
         plan = self._lifecycle(tenant).get_plan(application_id, plan_id)

@@ -68,7 +68,7 @@ const WorkloadNode = memo(function WorkloadNode({ data }: NodeProps<WorkNode>) {
       <small>{data.subtitle}</small>
       <div className="node-status">
         <span className="status-dot" />
-        {healthLabels[data.health]}
+        {data.statusLabel ?? healthLabels[data.health]}
         {data.potential && (
           <CircleHelp size={12} aria-label="인접 영향 가능, 미검증" />
         )}
@@ -115,12 +115,14 @@ export function WorkloadMap({
   onSelect,
   connected,
   identity,
+  view,
 }: {
   topology: Topology;
   selected: string[];
   onSelect: (id: string) => void;
   connected: boolean;
   identity: string;
+  view?: "plan";
 }) {
   // Controlled nodes are rebuilt from observations. Preserve React Flow's
   // measured dimensions, otherwise each poll hides the nodes again.
@@ -153,7 +155,7 @@ export function WorkloadMap({
     data: { ...n, selected: selected.includes(n.key) },
     selected: selected.includes(n.key),
     measured: measurements[`${identity}:${n.key}`],
-    ariaLabel: `${n.label}, ${healthLabels[n.health]}`,
+    ariaLabel: `${n.label}, ${n.statusLabel ?? healthLabels[n.health]}`,
   }));
   const edges: WorkEdge[] = topology.edges.map((e) => ({
     id: e.id,
@@ -202,16 +204,23 @@ export function WorkloadMap({
         </span>
         <span>
           <i className="amber" />
-          영향
+          {view === "plan" ? "보안 보류" : "영향"}
         </span>
         <span>
           <i className="red" />
           문제
         </span>
-        <span>
-          <i className="isolated-dot" />
-          격리 확인
-        </span>
+        {view === "plan" ? (
+          <span>
+            <CircleHelp size={12} />
+            잠재 영향
+          </span>
+        ) : (
+          <span>
+            <i className="isolated-dot" />
+            격리 확인
+          </span>
+        )}
         <span>
           <i className="muted-dot" />
           미확인

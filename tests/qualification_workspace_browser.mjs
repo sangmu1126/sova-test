@@ -176,6 +176,8 @@ try {
   await phase("admitted");
   await a.getByRole("dialog").waitFor({ state: "hidden" });
   await a.getByRole("button", { name: "워크로드·보안", exact: true }).click();
+  await a.getByRole("heading", { name: "워크로드 지도", exact: true }).waitFor();
+  await a.getByTestId("workload-map").locator(".react-flow__node").first().waitFor();
   await writeFile(join(c.directory, "admitted.json"), JSON.stringify(admitted), { mode: 0o600 });
   await gate("execution.ready");
   let finalPlan = compiled, finalAdmission = admitted;
@@ -213,9 +215,14 @@ try {
   }
   const expectedState = c.outcome === "unknown" ? "SOURCE_FENCED" : "HANDOFF_COMPLETE";
   await a.getByText(expectedState, { exact: false }).first().waitFor({ timeout: 15000 });
+  await a.getByLabel("계획에 연결된 워크로드 지도", { exact: true })
+    .getByText(/업무 권한/).waitFor({ timeout: 15000 });
   if (c.outcome === "unknown") {
     await a.getByRole("heading", { name: "거버넌스 원장의 활성 보안 보류 1개", exact: true }).waitFor();
     await a.getByText("실행권 만료 · 미확정 효과 남음", { exact: false }).first().waitFor();
+    const affected = a.getByTestId("workload-map").locator(".workload-node").filter({ hasText: "보안 보류" });
+    await affected.waitFor();
+    if (await affected.count() !== 1) throw new Error("A scoped hold marked more than one workload");
   }
   await a.screenshot({ path: join(c.directory, "execution-status.png"), fullPage: true });
   await a.setViewportSize({ width: 390, height: 844 });
@@ -225,7 +232,8 @@ try {
   console.log(JSON.stringify({ executed: true, driver: metadata.version, browser: browser.version(), pkce_logins: pkce,
     token_exchanges: tokenExchanges, page_errors: errors.length, mobile_overflow: overflow,
     self_approval_status: selfApprovalStatus,
-    token_injection: false, persistent_tokens: false, unregistered_program_denied: c.outcome === "complete",
+    token_injection: false, persistent_tokens: false, plan_workload_map_visible: true,
+    unregistered_program_denied: c.outcome === "complete",
     forward_plan_id: compiled.plan_id,
     plan_id: finalPlan.plan_id, unit_digest: finalAdmission.unit_digest,
     independent_subjects: c.users.planner.subject !== c.users.approver.subject, requests }));

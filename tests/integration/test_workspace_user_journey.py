@@ -28,7 +28,6 @@ from sova.adapters.postgres_compiled_plans import PostgresCompiledPlans
 from sova.adapters.registration import registry_codec as codecs
 from sova.domain.plan_compiler import FAILBACK_STRATEGY
 from sova.adapters.postgres_governance import PostgresSecurityHolds
-from sova.domain.contracts import ResourceScope
 from sova.security.domain.governance import SecurityHold
 from sova.qualification.requests import OrderIntent, reconcile
 
@@ -128,7 +127,7 @@ def test_browser_registers_compiles_independently_approves_and_observes_real_eff
                 else:
                     worker.kill_after_apply()
                     report["killed_worker"] = worker.stop()
-                    hold_scope = ResourceScope(h.tenant, h.app, h.world["source"].profile_id, "database")
+                    hold_scope = next(node.scope for node in w["snapshot"].graph.resources if node.node_id == "database")
                     PostgresSecurityHolds(h.connect, tenant_id=h.tenant).open_hold(SecurityHold(
                         "workspace-incident", hold_scope, "test-security-collector",
                         "Explicit local incident fixture after committed copy", observed_database_time(h.connect)))

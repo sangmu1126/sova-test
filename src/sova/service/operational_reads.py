@@ -186,6 +186,10 @@ class OperationalReadModels:
         estimate = self.entries.get((tenant, application), {}).get("cost_comparison")
         return estimate if estimate is not None and "qualification" in estimate else None
 
+    def workload_health(self, tenant, application, now):
+        key = tenant, application
+        return self._read_workload_health(key, now) if key in self.telemetry else {}
+
     def read(self, tenant, application):
         key = (identifier(tenant), identifier(application))
         now = utc(self.clock())

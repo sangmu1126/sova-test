@@ -1,6 +1,7 @@
 """Real SQL/API workspace reads; identity issuer is a fixture in this suite."""
 
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 
 import psycopg
 import pytest
@@ -9,6 +10,8 @@ from test_service_api import api as api  # noqa: F401
 from test_service_control_plane import request_of
 from test_service_control_plane import service as service  # noqa: F401
 from sova.adapters.registration import registry_codec as codecs
+from sova.adapters.postgres_governance import PostgresSecurityHolds
+from sova.domain.governance import SecurityHold
 
 pytestmark = pytest.mark.postgres
 
@@ -99,6 +102,33 @@ def test_workspace_registration_plan_review_and_independent_approval(api):
     assert plans["items"][0]["plan_id"] == plan["plan_id"]
     assert c.get(path, headers=i.token("other-tenant", "auditor")).status_code == 403
     assert c.get(path, headers=i.token(t, "unknown-role")).status_code == 403
+    map_url = path + "/workload-map"
+    auditor = i.token(t, "auditor")
+    first = c.get(map_url, headers=auditor)
+    assert first.status_code == 200, first.text
+    topology = first.json()
+    assert topology["state"] == "current" and topology["snapshot_sha256"] == w["snapshot"].fingerprint
+    assert topology["authorizes_execution"] is False and topology["plan_digest"] == detail["plan_digest"]
+    assert len(topology["relations"]) == len(w["snapshot"].graph.relations)
+    assert {node["id"] for node in topology["nodes"] if node["selected"]} == set(detail["compiled"]["unit"]["members"])
+    assert all(node["health"] is None and not node["security_hold"] for node in topology["nodes"])
+    assert c.get(map_url, headers=i.token("other-tenant", "auditor")).status_code == 403
+    assert c.get(map_url.replace(f"/applications/{app}/", "/applications/foreign/"), headers=auditor).status_code == 404
+
+    node = w["snapshot"].graph.resources[0]
+    PostgresSecurityHolds(api["plane"].connect, tenant_id=t).open_hold(SecurityHold(
+        "map-hold", node.scope, "security-owner", "Controlled workload map scope test",
+        datetime.now(UTC) - timedelta(seconds=1),
+    ))
+    marked = c.get(map_url, headers=auditor).json()
+    assert [item["id"] for item in marked["nodes"] if item["security_hold"]] == [node.node_id]
+    newer = replace(w["snapshot"], graph=replace(w["snapshot"].graph, revision=w["snapshot"].graph.revision + 1))
+    replaced = c.put(base + "/registrations/dependency_snapshot/" + newer.snapshot_id,
+                     headers=i.token(t, "registrar"), json={"document": newer.document, "expected_revision": 1})
+    assert replaced.status_code == 200, replaced.text
+    historical = c.get(map_url, headers=auditor).json()
+    assert historical["state"] == "historical" and historical["snapshot_sha256"] == topology["snapshot_sha256"]
+    assert all(node["security_hold"] is False and node["health"] is None for node in historical["nodes"])
 
 
 def test_workspace_catalog_is_bounded_and_paginated_without_duplicates(api):

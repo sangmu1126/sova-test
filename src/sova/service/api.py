@@ -169,6 +169,10 @@ def create_app(plane, authenticate, *, ready=lambda: True, operational_reads=Non
     def plan_detail(application: str, plan: str, who=Depends(principal)):
         return plane.plan_detail(who,application,plan)
 
+    @app.get("/v1/tenants/{tenant}/applications/{application}/plans/{plan}/workload-map")
+    def plan_topology(application: str, plan: str, who=Depends(principal)):
+        return plane.plan_topology(who, application, plan, operational_reads)
+
     @app.get("/v1/tenants/{tenant}/applications/{application}/plans/{plan}/protection")
     def plan_protection(application: str, plan: str, who=Depends(principal)):
         return plane.plan_protection(who, application, plan)

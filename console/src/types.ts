@@ -162,6 +162,7 @@ export interface DisplayNode {
   subtitle: string;
   kind: string;
   health: Health;
+  statusLabel?: string;
   lane?: string;
   detail: string;
   pid?: number | null;

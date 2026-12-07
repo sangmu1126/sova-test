@@ -18,6 +18,7 @@ import { checkedBlockers, PlanBlockers } from "./PlanBlockers";
 import type { PlanBlocker } from "./PlanBlockers";
 import { TrustPanel } from "./TrustPanel";
 import { PlanProtection } from "./PlanProtection";
+import { PlanTopology } from "./PlanTopology";
 import { NativePlanView } from "../features/native/NativePlanPanel";
 import { nativeStatus } from "../features/native/status";
 import type { NativeStatus } from "../features/native/status";
@@ -1015,6 +1016,16 @@ export function WorkspaceApp() {
                     identity={identity}
                   />
                 </>
+              )}
+              {tab === "observe" && detail && (
+                <PlanTopology
+                  key={detail.plan_digest}
+                  application={application}
+                  plan={detail.plan_id}
+                  digest={detail.plan_digest}
+                  owner={fresh ? observation.owner_environment : undefined}
+                  tick={observedTick}
+                />
               )}
               {tab === "observe" &&
                 (fresh ? (
