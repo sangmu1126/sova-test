@@ -7,7 +7,7 @@ inferred. Provider adapters authenticate quote sources outside this pure model.
 
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal
+from decimal import Context, Decimal, localcontext
 import re
 
 from sova.domain.contracts import ContractError, ResourceScope, digest, identifier, utc
@@ -15,6 +15,7 @@ from sova.domain.contracts import ContractError, ResourceScope, digest, identifi
 
 COST_CATEGORIES = ("compute", "storage", "network", "backup", "operations", "shared")
 TRANSITION_CATEGORIES = ("migration", "overlap", "egress")
+_COST_CONTEXT = Context(prec=64)
 
 
 def amount(value, field):
@@ -23,8 +24,9 @@ def amount(value, field):
         or not value.is_finite()
         or value < 0
         or value > Decimal("1e18")
+        or value.as_tuple().exponent < -18
     ):
-        raise ContractError(f"Finite nonnegative Decimal {field} required")
+        raise ContractError(f"Finite nonnegative Decimal {field} with at most 18 fractional places required")
     return value
 
 
@@ -88,7 +90,8 @@ class CostEstimate:
 
     @property
     def total(self):
-        return sum((item.amount for item in self.items), Decimal("0"))
+        with localcontext(_COST_CONTEXT):
+            return sum((item.amount for item in self.items), Decimal("0"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,9 +188,16 @@ def compare_estimates(source, target, *, one_time_costs, horizon_hours, now):
     amount(horizon_hours, "horizon")
     if not Decimal("0") < horizon_hours <= Decimal("8784"):
         raise ContractError("Bounded positive comparison horizon required")
-    migration_total = sum((c.amount for c in one_time_costs), Decimal("0"))
-    hourly_saving = (source.total - target.total) / source.period_hours
-    net_saving = hourly_saving * horizon_hours - migration_total
+    with localcontext(_COST_CONTEXT):
+        source_total, target_total = source.total, target.total
+        difference = source_total - target_total
+        migration_total = sum((c.amount for c in one_time_costs), Decimal("0"))
+        # Compare the integer-scaled difference before any repeating division.
+        weighted_saving = difference * horizon_hours - migration_total * source.period_hours
+        net_saving = weighted_saving / source.period_hours
+        if net_saving.as_tuple().exponent >= 0:
+            net_saving = net_saving.quantize(Decimal("0.0"))
+        payback_hours = migration_total * source.period_hours / difference if difference > 0 else None
     return {
         "kind": "estimated",
         "compared_at": now.isoformat(),
@@ -195,16 +205,14 @@ def compare_estimates(source, target, *, one_time_costs, horizon_hours, now):
             source.valid_until, target.valid_until, transition.valid_until
         ).isoformat(),
         "currency": source.currency,
-        "source_period_total": str(source.total),
-        "target_period_total": str(target.total),
+        "source_period_total": str(source_total),
+        "target_period_total": str(target_total),
         "period_hours": str(source.period_hours),
         "horizon_hours": str(horizon_hours),
         "one_time_cost": str(migration_total),
         "net_saving": str(net_saving),
-        "payback_hours": str(migration_total / hourly_saving)
-        if hourly_saving > 0
-        else None,
-        "economically_beneficial": net_saving > 0,
+        "payback_hours": str(payback_hours) if payback_hours is not None else None,
+        "economically_beneficial": weighted_saving > 0,
         "execution_authorized": False,
         "required_before_proposal": [
             "authenticate-price-and-usage-sources",

@@ -1,6 +1,6 @@
 from dataclasses import replace
 from datetime import timedelta
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 import pytest
 
@@ -101,6 +101,19 @@ def test_more_expensive_target_has_no_payback(estimates, scope, now):
     assert result["payback_hours"] is None and not result["economically_beneficial"]
 
 
+def test_exact_break_even_remains_zero_under_a_dividing_period_and_shared_context(estimates, scope, now):
+    source = estimates("14", period_hours=Decimal("7"))
+    target = estimates("4", period_hours=source.period_hours, scope=replace(scope, environment_id="target"))
+    with localcontext() as context:
+        context.prec = 6
+        report = compare(source, target, now, horizon_hours=Decimal("7"))
+        profitable = compare(source, target, now, horizon_hours=Decimal("7.000000000000000001"))
+        unprofitable = compare(source, target, now, horizon_hours=Decimal("6.999999999999999999"))
+    assert Decimal(report["net_saving"]) == 0 and not report["economically_beneficial"]
+    assert profitable["economically_beneficial"] and Decimal(profitable["net_saving"]) > 0
+    assert not unprofitable["economically_beneficial"] and Decimal(unprofitable["net_saving"]) < 0
+
+
 @pytest.mark.parametrize(
     "field,value",
     [
@@ -149,7 +162,7 @@ def test_mixed_currency_and_incomplete_tco_are_not_guessed(estimates, scope, now
 
 
 @pytest.mark.parametrize(
-    "value", [1.5, True, Decimal("NaN"), Decimal("Infinity"), Decimal("-1")]
+    "value", [1.5, True, Decimal("NaN"), Decimal("Infinity"), Decimal("-1"), Decimal("1e-500")]
 )
 def test_invalid_amounts_rejected(value):
     with pytest.raises(ContractError):

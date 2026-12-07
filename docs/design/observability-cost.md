@@ -39,6 +39,8 @@ trace는 샘플링되고 일부 요청은 계측되지 않을 수 있다. 관측
 
 이 조회는 기존 앱 감사 권한으로 보호한다. 화면의 순절감은 추정 금액이고, 원문 위치와 개인 출처 식별자는 화면에 보내지 않는다. 실제 요금은 별도 청구 귀속 모델을 따른다. 비교가 유리해도 이전 계획을 생성하거나 승인하지 않는다.
 
+손익 판단은 동일 기간의 운영비 차이와 전환 비용을 곱셈으로 같은 단위에 맞춘 뒤 비교한다. 시간당 금액을 먼저 나눌 때 생기는 반올림으로 정확한 손익분기점이 절감으로 표시되는 것을 막는다. 입·출력은 부동소수점으로 변환하지 않는다.
+
 ### 클라우드별 FOCUS 청구 자료
 
 운영자 비공개 등록의 앱 항목에 `focus_billing`을 사용한다. 공급자가 내보낸 FOCUS 자료에서 필요한 열만 뽑은 UTF-8 CSV를 환경당 한 개, 최대 세 개 등록한다. 각 항목에는 `provider`(`aws`, `gcp`, `azure`), 원문의 `provider_name`, `environment_id`, 절대 `file` 경로와 `file_sha256`을 둔다. 청구 계정·하위 계정·통화, 해당 청구 기간(`period_start`, `period_end`) 및 파일 취득·만료 시각(`collected_at`, `valid_until`)을 적는다. `tenant_tag`와 `application_tag`는 등록된 테넌트·앱 값과 대조할 태그 키다. FOCUS 기준은 각 공급자 문서를 따른다. [FOCUS 1.2 열](https://focus.finops.org/docs/specification/v1-2/columns/) · [AWS](https://docs.aws.amazon.com/cur/latest/userguide/table-dictionary-focus-1-2-aws-columns.html) · [Google Cloud](https://docs.cloud.google.com/billing/docs/how-to/export-data-bigquery-tables/focus-export) · [Azure](https://learn.microsoft.com/en-us/azure/cost-management-billing/dataset-schema/cost-usage-details-focus)
