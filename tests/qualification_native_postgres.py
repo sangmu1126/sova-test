@@ -24,7 +24,7 @@ import psycopg
 from psycopg.conninfo import make_conninfo
 
 from qualification_postgres import ClockWatch, INTAKE_LOAD_PROFILES, certificates, remove_owned_workspace_identity
-from qualification_source_integrity import changed_sources
+from qualification_source_integrity import changed_sources, record_sources
 
 repo = Path(__file__).resolve().parents[1]
 CORE_TESTS = (
@@ -393,7 +393,6 @@ def main(argv=None):
         "case": args.journey_case,
         "runtime": "three independent PostgreSQL processes sharing one host" if args.suite in ("intake", "program")
         else "one PostgreSQL server with isolated fixture databases on the host",
-        "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip(),
         "architecture": platform.machine(),
         "host_os": platform.system(),
         "split_status_pool": args.split_status_pool,
@@ -411,6 +410,7 @@ def main(argv=None):
         "stopped": stopped,
         "missing_client_certificate_denied": transport_denials,
     }
+    generated = []
     if identity_owner:
         report["identity_owner"] = identity_owner
         with args.browser_executable.open("rb") as executable:
@@ -493,10 +493,8 @@ def main(argv=None):
             "contract_world.py", "qualification_workspace_oidc.py", "qualification_imported_identity.py",
             "qualification_runtime.py", "qualification_workspace_browser.mjs", "qualification_service.py", "qualification_worker.py",
         )])
-        sources.extend(sorted(path for path in (repo / "console/dist").rglob("*") if path.is_file()))
-    report["sources_sha256"] = {
-        str(path.relative_to(repo)): sha256(path.read_bytes()).hexdigest() for path in sources
-    }
+        generated.extend(sorted(path for path in (repo / "console/dist").rglob("*") if path.is_file()))
+    report.update(record_sources(repo, sources, generated))
 
     def interrupt(signum, _frame):
         raise SystemExit(128 + signum)
@@ -732,9 +730,9 @@ def main(argv=None):
             except (RuntimeError, ValueError, KeyError, subprocess.CalledProcessError):
                 report["identity_cleanup_failed"] = True
                 report["passed"] = False
-        changes = changed_sources(repo, report["sources_sha256"])
+        changes = changed_sources(repo, report["sources_sha256"], report["source_links_sha256"])
         report["source_changes_detected"] = changes
-        if changes:
+        if changes or report["source_checkout_mismatches"]:
             report["met_example_budgets"] = False
             report["passed"] = False
         (output / "run.json").write_text(json.dumps(report, indent=2) + "\n")
