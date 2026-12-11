@@ -60,7 +60,10 @@ def _binding(raw):
             raise ContractError("Expected registered Bedrock model list")
         transport = BedrockTextRoute(route["model_arn"], tuple(route["profile_models"]), route["max_tokens"])
     elif provider in ("vllm", "llama-cpp"):
-        _exact(route, "origin model ca_file ca_sha256 token_file max_tokens")
+        if type(route) is not dict:
+            raise ContractError("Expected a local model transport registration")
+        _exact({key: value for key, value in route.items() if key != "network_address"},
+               "origin model ca_file ca_sha256 token_file max_tokens")
         if any(not Path(route[key]).is_absolute() for key in ("ca_file", "token_file")):
             raise ContractError("Use absolute credential references for the local model")
         local_route = VLLMTextRoute if provider == "vllm" else LlamaCppTextRoute

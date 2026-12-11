@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import socket
 import ssl
 import subprocess
 from threading import Event, Thread
@@ -57,11 +58,12 @@ def route_document(transport, now, *, deployment_sha256, evidence_sha256, provid
 
 
 @pytest.fixture
-def completion_endpoint(tmp_path):
+def completion_endpoint(tmp_path, request):
     cert, key = tmp_path / "tls.pem", tmp_path / "tls.key"
+    hostname = getattr(request, "param", "localhost")
     subprocess.run([
         "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-        "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+        "-subj", f"/CN={hostname}", "-addext", f"subjectAltName=DNS:{hostname}",
         "-keyout", key, "-out", cert,
     ], check=True, capture_output=True, timeout=10)
     cert.chmod(0o600)
@@ -71,7 +73,7 @@ def completion_endpoint(tmp_path):
     class Listener(BaseHTTPRequestHandler):
         def do_POST(self):
             forwarded = json.loads(self.rfile.read(int(self.headers["content-length"])))
-            calls.append((self.path, self.headers["authorization"], forwarded))
+            calls.append((self.path, self.headers["authorization"], forwarded, self.headers["host"]))
             stalled = status[0] == "stalled-body"
             self.send_response(200 if stalled else status[0])
             if status[0] == 302:
@@ -99,7 +101,7 @@ def completion_endpoint(tmp_path):
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield f"https://localhost:{server.server_port}", cert, calls, status
+            yield f"https://{hostname}:{server.server_port}", cert, calls, status
         finally:
             release.set()
             server.shutdown()
@@ -228,6 +230,63 @@ def test_authenticated_route_checks_residency_tls_and_at_most_once_dispatch(
         conn.execute("SELECT set_config('sova.tenant_id', 'another-tenant', true)")
         assert conn.execute("SELECT count(*) FROM sova_control.ai_text_dispatches").fetchone()[0] == 0
         assert conn.execute("SELECT count(*) FROM sova_control.ai_text_validations").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("completion_endpoint", ["local-model.sova.invalid"], indirect=True)
+def test_local_model_uses_pinned_address_and_verifies_the_registered_tls_name(
+    postgres_database, tmp_path, now, completion_endpoint, monkeypatch,
+):
+    origin, ca, calls, _ = completion_endpoint
+    host = urlsplit(origin)
+    account = "tenant-ai-pinned-transport"
+    dsn, role = postgres_database
+
+    def connect():
+        return psycopg.connect(dsn, user=role)
+
+    resolved_names = []
+    original_resolver = socket.getaddrinfo
+
+    def reject_model_resolution(name, *args, **kwargs):
+        if name in {"local-model.sova.invalid", "unexpected.sova.invalid"}:
+            resolved_names.append(name)
+            raise AssertionError("The model address must come from the registration")
+        return original_resolver(name, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", reject_model_resolution)
+    token, path = tmp_path / "token", tmp_path / "registration"
+    token.write_text("c" * 32)
+    token.chmod(0o600)
+    route = {"origin": origin, "model": "pinned-summary", "ca_file": str(ca),
+             "ca_sha256": hashlib.sha256(ca.read_bytes()).hexdigest(),
+             "token_file": str(token), "max_tokens": 16}
+
+    def register(binding):
+        path.write_text(json.dumps(route_document(
+            binding, now, tenant=account, deployment_sha256="b" * 64, evidence_sha256="a" * 64)))
+        path.chmod(0o600)
+
+    actor = Principal("caller", account, frozenset({Role.AI_INVOKER}))
+    hosted = HostedTextAI(str(path), ledger=PostgresAIDispatch(connect), clock=lambda: now)
+    app = create_app(ControlPlane(connect, settings=None, clock=lambda: now), lambda _: actor, ai_text=hosted)
+    url = URL.replace(TENANT, account)
+    with TestClient(app) as client:
+        def dispatch(request_id):
+            binding = client.get(url).json()
+            return client.post(url, json={"request_id": request_id, "text": "synthetic",
+                "policy_digest": binding["policy_digest"], "deployment_revision": binding["deployment_revision"]})
+
+        register(route)
+        assert client.get(url).status_code == 422
+        register(route | {"network_address": "8.8.8.8"})
+        assert client.get(url).status_code == 422
+        register(route | {"network_address": "127.0.0.1"})
+        received = dispatch("pinned")
+        assert received.status_code == 200 and received.json()["response"] == "합성 상담 요약"
+        assert len(calls) == 1 and calls[0][3] == host.netloc
+        register(route | {"origin": f"https://unexpected.sova.invalid:{host.port}", "network_address": "127.0.0.1"})
+        assert dispatch("wrong-certificate-name").status_code == 422
+        assert len(calls) == 1 and resolved_names == []
 
 
 def test_gemini_uses_only_the_approved_jurisdiction_and_discards_revoked_results(
