@@ -167,3 +167,5 @@ SKU의 선언은 전역, 공급자가 지정한 데이터 영역, Azure 지리 �
 운영자가 신뢰 등록에 HTTPS 이름과 연결 IP를 함께 명시한다. 요청 소켓은 등록된 루프백·사설 주소에만 연결하고, HTTP Host와 TLS 서버 이름은 등록한 HTTPS 이름으로 검증한다. 이름에서 다른 IP를 다시 찾거나 시스템 프록시를 사용하지 않는다. 공인·링크 로컬 주소와 등록 IP가 다른 리터럴 주소는 요청 전에 거부한다. 이전에 이름만 등록한 로컬 모델은 IP를 함께 등록한 뒤 적용한다. `localhost`에는 기존 루프백 기본값이 적용된다. [HTTP Core TLS SNI](https://github.com/encode/httpcore/blob/master/docs/extensions.md)
 
 `17b027c`의 실제 TLS PostgreSQL과 로컬 HTTPS 프로토콜 시험기를 사용해 DNS 조회로 해석할 수 없는 시험 이름의 연결, 정확한 Host와 서버 인증서 검증, 다른 인증서 이름 거부를 확인했다. 이름 검증이 실패한 요청의 입력은 상대 HTTP 애플리케이션에 도달하지 않았다. 선택한 28개 시험과 DB 시계·자원 정리가 통과했다. 모델 추론 자체는 이 시험 범위에 포함하지 않았다. 원문은 `local-dev-records/sova-pinned-ai-network-dec12-GQ9vWS/qualification`, 보고서 SHA-256은 `35ad72f3ffefb78dd9bfc77f4d3629dc1fa8005626bb13500afaeadb4b64c65d`다.
+
+`33846e8`에서도 같은 고정 모델을 실제 로컬 `llama.cpp`와 TLS PostgreSQL에 연결했다. 사설 주소 고정 이후 합성 요청 한 건을 검증 원장에 남겼고, 중복은 HTTP 409, 정책 불일치는 호출 전에 거부됐다. 모델 컨테이너에 외부 네트워크와 공개 포트가 없었으며 시험 주소에 IPv4·IPv6 경로가 없었다. DB 시계와 전용 모델·릴레이·DB 제거를 확인했다. 원문은 `local-dev-records/sova-pinned-llama-dec12-pvXL4a`, 실행 보고서 SHA-256은 `7b735347715a759cffc697fcc95fb6404cecac99db6009693ac6530e277db2d9`다.
