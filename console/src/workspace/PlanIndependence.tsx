@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { api } from "./auth";
 
 const levels = {
@@ -170,6 +170,7 @@ export function PlanIndependence({
     <section aria-label="이전 후 독립 운영">
       <h3>이전 후 독립 운영</h3>
       <button
+        className="button secondary"
         type="button"
         onClick={() => {
           setView({ status: "loading" });
@@ -180,21 +181,19 @@ export function PlanIndependence({
       </button>
       <p aria-live="polite">{summary}</p>
       {observed && (
-        <dl>
+        <dl className="workspace-binding">
           {Object.entries(levels).map(([level, label]) => (
-            <div key={level}>
+            <Fragment key={level}>
               <dt>{label}</dt>
               <dd>
                 {levelLabels[observed.levels[level as keyof typeof levels]]}
               </dd>
-            </div>
+            </Fragment>
           ))}
-          <div>
-            <dt>신원 상태</dt>
-            <dd>{identityLabels[observed.identity.status]}</dd>
-          </div>
+          <dt>신원 상태</dt>
+          <dd>{identityLabels[observed.identity.status]}</dd>
           {observed.identity.old_issuer_rejected_after_end && (
-            <div>
+            <>
               <dt>이전 발급자 거부</dt>
               <dd>
                 {
@@ -203,10 +202,10 @@ export function PlanIndependence({
                   ]
                 }
               </dd>
-            </div>
+            </>
           )}
           {observed.identity.bridge_and_dual_issuer_retired && (
-            <div>
+            <>
               <dt>신원 전환 경로 종료</dt>
               <dd>
                 {
@@ -215,23 +214,19 @@ export function PlanIndependence({
                   ]
                 }
               </dd>
-            </div>
+            </>
           )}
-          <div>
-            <dt>잔존 의존성</dt>
-            <dd>
-              {observed.residual_dependencies.join(", ") ||
-                "등록된 잔존 의존성 없음"}
-            </dd>
-          </div>
-          <div>
-            <dt>원본 폐기</dt>
-            <dd>
-              {observed.source_retirement_reviewable
-                ? "별도 승인 검토 가능"
-                : "검토 보류"}
-            </dd>
-          </div>
+          <dt>잔존 의존성</dt>
+          <dd>
+            {observed.residual_dependencies.join(", ") ||
+              "등록된 잔존 의존성 없음"}
+          </dd>
+          <dt>원본 폐기</dt>
+          <dd>
+            {observed.source_retirement_reviewable
+              ? "별도 승인 검토 가능"
+              : "검토 보류"}
+          </dd>
         </dl>
       )}
     </section>

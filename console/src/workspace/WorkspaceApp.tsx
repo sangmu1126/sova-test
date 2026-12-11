@@ -916,7 +916,7 @@ export function WorkspaceApp() {
                     plan={detail.plan_id}
                     digest={detail.plan_digest}
                   />
-                  {has("auditor") && (
+                  {tab === "plan" && has("auditor") && (
                     <PlanIndependence
                       key={"independence-" + detail.plan_digest}
                       path={`${base}/plans/${segment(detail.plan_id)}`}

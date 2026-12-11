@@ -233,7 +233,18 @@ try {
     await affected.waitFor();
     if (await affected.count() !== 1) throw new Error("A scoped hold marked more than one workload");
   }
+  const independenceReply = b.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.origin === c.origin && url.pathname.endsWith(
+      `/plans/${finalPlan.plan_id}/independence`) && response.request().method() === "GET";
+  }, { timeout: 15000 });
   await b.getByRole("button", { name: "이전 계획", exact: true }).click();
+  const reply = await independenceReply;
+  const expectedIndependence = c.outcome === "unknown" ? "held" : "observed";
+  const independent = await reply.json();
+  if (reply.status() !== 200 || independent.state !== expectedIndependence ||
+      independent.source_retirement_reviewable !== false || independent.authorizes_execution !== false)
+    throw new Error(`Independence lookup refused or inconsistent (${reply.status()}, ${independent.state ?? "unreported"})`);
   const independence = b.getByRole("region", { name: "이전 후 독립 운영", exact: true });
   const independenceStatus = c.outcome === "unknown"
     ? "보안 보류" : "등록된 검증 근거 조회 완료";
