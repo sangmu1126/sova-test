@@ -999,14 +999,14 @@ Identity Pool·IAM role 연계, 앱 클라이언트·redirect URI·Lambda trigge
 `platform_lockout`은 플랫폼이 쥔 자격 증명을 하나씩 실제로 써 보고, 환경 자신에게 아직 통하는지 묻는다.
 - 결과는 셋이다: 거부됨(`True`), 아직 통함(`False`), 판단 불가(`None`).
 - 닿지 않음·시간 초과·예상 밖 오류는 회수의 증거가 아니므로 거부로 세지 않는다.
-- 다루는 자격 증명은 넷이다: Kubernetes token(401·403), PostgreSQL 역할(로그인 불가·역할 없음·인증 실패), IdP 관리자(토큰 요청 거부), 객체 저장소 계정(접근 거부·키 무효).
-- `platform_exit`은 모든 자격 증명이 거부되고 고객 작업이 모두 성공할 때만 `exit.platform.customer_operates_after_revocation`을 통과시킨다. 판단 불가가 하나라도 있으면 통과가 아니다.
+- 이 프로필은 Kubernetes 토큰, PostgreSQL 역할, IdP 관리자, 객체 저장소 계정을 확인한다. PostgreSQL은 새 접속 거부와 기존 세션 0개를 각각 요구한다.
+- `platform_exit`은 등록된 검사 다섯 개와 고객 운영 네 가지가 모두 있고 각각 통과했을 때 `exit.platform.customer_operates_after_revocation`을 충족한다. IdP 클라이언트 설정 오류, S3 요청 서명 불일치, 통신 실패는 판단 불가다.
 
 로컬 시험은 실제 인계 뒤 다음 순서로 진행한다.
-1. 플랫폼 자격 증명 넷이 아직 통하는지 확인한다(모두 `False`).
+1. 플랫폼 자격 증명 넷이 통하는지 확인하고 PostgreSQL 세션을 하나 열어 둔다.
 2. 고객이 자기 도구로 모두 회수한다.
    - RoleBinding·ServiceAccount 삭제
-   - 역할 `NOLOGIN`
+   - 역할 `NOLOGIN`을 확정한 뒤 등록된 목적지에서 해당 역할의 기존 세션을 종료한다.
    - Keycloak 관리자 삭제
    - 버킷 정책에 고객 소유의 거부 문장 추가
 3. 그 뒤 고객 자격 증명만으로 다음을 한다.
@@ -1015,7 +1015,7 @@ Identity Pool·IAM role 연계, 앱 클라이언트·redirect URI·Lambda trigge
    - DB 컨테이너의 `pg_dump`·`pg_restore`로 백업·복원하고 내용이 같은지 본다.
    - 사용자 비밀번호를 재설정하고 로그인한다.
 
-모두 통과해 `PLATFORM_EXIT_VERIFIED`가 PASS다. 고객이 Keycloak 관리자 회수를 빠뜨리면 그 자격 증명이 통해서 실패함을 확인했다. 에이전트 종료 중 업무 지속은 AT-34 시험이 따로 보인다.
+기존 통합 실행에서 `PLATFORM_EXIT_VERIFIED` 통과와 Keycloak 관리자 회수 누락의 실패를 확인했다. 12월 12일에는 네이티브 TLS PostgreSQL에서 `NOLOGIN` 뒤 새 접속만 거부되고 이미 열어 둔 연결이 유지되는 것을 직접 확인했다. 등록 역할의 기존 세션을 종료하면 그 연결은 사라지고 별도 고객 세션은 유지됐다. 전체 단위·TLS DB 시험 23개가 통과했고 DB를 제거했다. 이 변경을 반영한 클라우드 전체의 인수는 별도로 필요하다. 원문은 `local-dev-records/sova-retired-platform-sessions-dec12-LY6RGl`이며 실행 보고서 SHA-256은 `0b49b558e203dc54a89ad747364f8526063643298c210fafdcbe90846a699e79`다.
 
 ## DNS 수준 트래픽 전환 (Route 53)
 
