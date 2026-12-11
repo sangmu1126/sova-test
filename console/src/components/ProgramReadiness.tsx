@@ -4,7 +4,10 @@ import { request } from "../api";
 import { readiness } from "../readiness";
 import type { Readiness, RunVerification } from "../readiness";
 
-const runReasons: Record<Extract<RunVerification, {status: "incomplete"}>["reason"], string> = {
+const runReasons: Record<
+  Extract<RunVerification, { status: "incomplete" }>["reason"],
+  string
+> = {
   evidence_missing: "같은 실행의 필수 검증 근거 누락",
   client_completion_missing: "독립 클라이언트 완료 영수증 미확인",
   cutover_unverified: "전환 영수증 미확인",
@@ -108,11 +111,14 @@ export function ProgramReadiness({
                   <br />
                   전환 영수증 <code>{run.phase_receipts.cutover}</code>
                   <br />
-                  전환 후 검증 영수증 <code>{run.phase_receipts.postcheck}</code>
+                  전환 후 검증 영수증{" "}
+                  <code>{run.phase_receipts.postcheck}</code>
                 </small>
               )}
             </>
-          ) : "동일 실행 결속 미등록"}
+          ) : (
+            "동일 실행 결속 미등록"
+          )}
         </p>
       )}
       <div className="readiness-grid">
@@ -169,12 +175,20 @@ export function ProgramReadiness({
                         )}
                         {current && req.proof?.client_completion && (
                           <small>
-                            요청 {req.proof.client_completion.requests}건 완료 · 최대 완료{" "}
-                            {req.proof.client_completion.maximum_completion_ms} /
-                            {" "}{req.proof.client_completion.completion_budget_ms}ms
+                            요청 {req.proof.client_completion.requests}건 완료 ·
+                            최대 완료{" "}
+                            {req.proof.client_completion.maximum_completion_ms}{" "}
+                            / {req.proof.client_completion.completion_budget_ms}
+                            ms
                             <br />
-                            쓰기 정지 {req.proof.client_completion.write_admission_pause_ms} /
-                            {" "}{req.proof.client_completion.write_pause_budget_ms}ms
+                            쓰기 정지{" "}
+                            {
+                              req.proof.client_completion
+                                .write_admission_pause_ms
+                            }{" "}
+                            /{" "}
+                            {req.proof.client_completion.write_pause_budget_ms}
+                            ms
                           </small>
                         )}
                       </span>

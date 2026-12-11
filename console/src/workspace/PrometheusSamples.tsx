@@ -82,7 +82,8 @@ function validAlerts(alerts: NonNullable<Workload["alerts"]>): boolean {
     Array.isArray(alerts.active) &&
     alerts.active.length <= Object.keys(alertNames).length &&
     (alerts.evaluation === "observed" || alerts.active.length === 0) &&
-    new Set(alerts.active.map((item) => item?.name)).size === alerts.active.length &&
+    new Set(alerts.active.map((item) => item?.name)).size ===
+      alerts.active.length &&
     alerts.active.every(
       (item) =>
         item &&
@@ -140,8 +141,9 @@ export function PrometheusSamples({
                     : row.alerts.active.length === 0
                       ? "현재 경보 없음"
                       : row.alerts.active
-                          .map(({ name, state }) =>
-                            `${alertNames[name]} · ${state === "firing" ? "발생" : "확인 중"}`,
+                          .map(
+                            ({ name, state }) =>
+                              `${alertNames[name]} · ${state === "firing" ? "발생" : "확인 중"}`,
                           )
                           .join(", ")}
               </td>
@@ -149,7 +151,10 @@ export function PrometheusSamples({
           ))}
         </tbody>
       </table>
-      <p>상태 코드는 상태 확인 경로의 표본입니다. 경보는 등록된 경로에서 평가합니다.</p>
+      <p>
+        상태 코드는 상태 확인 경로의 표본입니다. 경보는 등록된 경로에서
+        평가합니다.
+      </p>
     </section>
   );
 }

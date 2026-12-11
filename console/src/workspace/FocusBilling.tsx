@@ -62,21 +62,27 @@ export function checkFocusBilling(raw: unknown) {
       throw new Error("비용 내보내기의 환경과 날짜가 올바르지 않습니다.");
     }
     environments.add(row.environment_id);
-    if ("reason" in row && (row.state !== "unavailable" ||
-      (row.reason !== undefined && !Object.hasOwn(UNAVAILABLE, row.reason)))) {
+    if (
+      "reason" in row &&
+      (row.state !== "unavailable" ||
+        (row.reason !== undefined && !Object.hasOwn(UNAVAILABLE, row.reason)))
+    ) {
       throw new Error("비용 내보내기 확인 상태가 올바르지 않습니다.");
     }
     const window = row.charge_window;
-    if (window !== undefined && (
-      !window ||
-      typeof window.start !== "string" ||
-      typeof window.end !== "string" ||
-      !window.start.endsWith("+00:00") ||
-      !window.end.endsWith("+00:00") ||
-      !(Date.parse(row.period_start) <= Date.parse(window.start) &&
-        Date.parse(window.start) < Date.parse(window.end) &&
-        Date.parse(window.end) <= Date.parse(row.period_end_exclusive))
-    )) {
+    if (
+      window !== undefined &&
+      (!window ||
+        typeof window.start !== "string" ||
+        typeof window.end !== "string" ||
+        !window.start.endsWith("+00:00") ||
+        !window.end.endsWith("+00:00") ||
+        !(
+          Date.parse(row.period_start) <= Date.parse(window.start) &&
+          Date.parse(window.start) < Date.parse(window.end) &&
+          Date.parse(window.end) <= Date.parse(row.period_end_exclusive)
+        ))
+    ) {
       throw new Error("비용 내보내기의 실제 과금 기간이 올바르지 않습니다.");
     }
     if (
@@ -138,7 +144,8 @@ export function FocusBilling({
                     <small>
                       <br />
                       과금 범위 (UTC){" "}
-                      {row.charge_window.start.slice(0, -6).replace("T", " ")}–{row.charge_window.end.slice(0, -6).replace("T", " ")}
+                      {row.charge_window.start.slice(0, -6).replace("T", " ")}–
+                      {row.charge_window.end.slice(0, -6).replace("T", " ")}
                     </small>
                   )}
                 </td>
@@ -149,7 +156,9 @@ export function FocusBilling({
                   {current ? `${row.currency} ${row.effective_cost}` : "—"}
                 </td>
                 <td>
-                  {row.state === "unavailable" && row.reason && UNAVAILABLE[row.reason]}
+                  {row.state === "unavailable" &&
+                    row.reason &&
+                    UNAVAILABLE[row.reason]}
                   {current && (
                     <details>
                       <summary>{row.matched_rows}개 항목</summary>

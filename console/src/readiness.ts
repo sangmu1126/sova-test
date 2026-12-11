@@ -38,10 +38,17 @@ const runLedgerReasons = [
 export type RunVerification = {
   run_id: string;
 } & (
-  | { status: "verified"; reason: null; phase_receipts: { cutover: string; postcheck: string } }
+  | {
+      status: "verified";
+      reason: null;
+      phase_receipts: { cutover: string; postcheck: string };
+    }
   | {
       status: "incomplete";
-      reason: "evidence_missing" | "client_completion_missing" | (typeof runLedgerReasons)[number];
+      reason:
+        | "evidence_missing"
+        | "client_completion_missing"
+        | (typeof runLedgerReasons)[number];
       phase_receipts: null;
     }
 );
@@ -120,14 +127,29 @@ const clientCompletionVerifier = "resource-client-completion-budget-v1";
 
 function clientCompletion(proof: unknown) {
   if (!object(proof) || Object.keys(proof).length !== 5) return false;
-  const { requests, maximum_completion_ms, completion_budget_ms,
-    write_admission_pause_ms, write_pause_budget_ms } = proof;
-  return [requests, maximum_completion_ms, completion_budget_ms,
-    write_admission_pause_ms, write_pause_budget_ms].every(
-    (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0,
-  ) && Number(requests) >= 1 && Number(requests) <= 1_000_000 &&
+  const {
+    requests,
+    maximum_completion_ms,
+    completion_budget_ms,
+    write_admission_pause_ms,
+    write_pause_budget_ms,
+  } = proof;
+  return (
+    [
+      requests,
+      maximum_completion_ms,
+      completion_budget_ms,
+      write_admission_pause_ms,
+      write_pause_budget_ms,
+    ].every(
+      (value) =>
+        typeof value === "number" && Number.isSafeInteger(value) && value >= 0,
+    ) &&
+    Number(requests) >= 1 &&
+    Number(requests) <= 1_000_000 &&
     Number(maximum_completion_ms) <= Number(completion_budget_ms) &&
-    Number(write_admission_pause_ms) <= Number(write_pause_budget_ms);
+    Number(write_admission_pause_ms) <= Number(write_pause_budget_ms)
+  );
 }
 
 function currentProof(
@@ -170,16 +192,27 @@ function validRunVerification(
     !value.run_id ||
     /[\x00-\x1f\x7f]/.test(value.run_id) ||
     value.run_id.length > 128
-  ) return false;
-  const hasClientProof = actual.some((req) =>
-    req.id.startsWith("migration:") && req.due_gate === 8 && req.proof?.client_completion,
+  )
+    return false;
+  const hasClientProof = actual.some(
+    (req) =>
+      req.id.startsWith("migration:") &&
+      req.due_gate === 8 &&
+      req.proof?.client_completion,
   );
   if (value.status === "verified") {
-    return allPassed && hasClientProof && value.reason === null &&
-      object(value.phase_receipts) && Object.keys(value.phase_receipts).length === 2 &&
+    return (
+      allPassed &&
+      hasClientProof &&
+      value.reason === null &&
+      object(value.phase_receipts) &&
+      Object.keys(value.phase_receipts).length === 2 &&
       [value.phase_receipts.cutover, value.phase_receipts.postcheck].every(
-        (receipt) => typeof receipt === "string" && /^[a-f0-9]{64}$/.test(receipt),
-      ) && value.phase_receipts.cutover !== value.phase_receipts.postcheck;
+        (receipt) =>
+          typeof receipt === "string" && /^[a-f0-9]{64}$/.test(receipt),
+      ) &&
+      value.phase_receipts.cutover !== value.phase_receipts.postcheck
+    );
   }
   if (value.status !== "incomplete" || value.phase_receipts !== null)
     return false;
@@ -232,9 +265,13 @@ export function readiness(value: unknown, now = Date.now()): Readiness {
   const native =
     value.evidence_boundary === "registered_program_signed_observations";
   const gate = r.gate;
-  const future = new Set(actual.filter((req) => req.due_gate > gate).map((req) => req.id));
+  const future = new Set(
+    actual.filter((req) => req.due_gate > gate).map((req) => req.id),
+  );
   const duePassed = actual.every(
-    (req) => req.due_gate > gate || req.result === "pass" ||
+    (req) =>
+      req.due_gate > gate ||
+      req.result === "pass" ||
       (!native && req.result === "not_applicable"),
   );
   if (
@@ -266,7 +303,13 @@ export function readiness(value: unknown, now = Date.now()): Readiness {
     r.all_areas_verified !==
       r.areas.every((area) => area.fully_verified === true) ||
     (r.run_verification !== undefined &&
-      (!native || gate !== 8 || !validRunVerification(r.run_verification, actual, r.all_areas_verified)))
+      (!native ||
+        gate !== 8 ||
+        !validRunVerification(
+          r.run_verification,
+          actual,
+          r.all_areas_verified,
+        )))
   )
     throw new ApiError("계획 요구사항과 검증 결과의 연결이 다릅니다.");
   return value as unknown as Readiness;
