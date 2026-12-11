@@ -148,6 +148,8 @@ SKU의 선언은 전역, 공급자가 지정한 데이터 영역, Azure 지리 �
 
 별도 300초 진단에서는 컨테이너 내부 TCP에 8회 연결을 시도했으며 모두 응답이 없었다. 프로세스 스택은 토치·모델 설정·벤치마크·OpenAI 진입점 import 사이에서 바뀌었다. 마지막 표본의 CPU 사용률은 약 98%였고 OOM은 없었다. TLS 중계에 닿기 전에 내부 API가 열리지 않은 상태였으며, 특정 라이브러리나 모델 초기화 실패로 원인을 확정하지 않았다. 시험 컨테이너와 중계기는 제거했다. 원문은 `local-dev-records/sova-vllm-diagnostics-dec12-3jC9bD/vllm`이다. 준비 상태와 스택 원문의 SHA-256은 각각 `c34eaf18a14f69ec3bbe77fbb1dde5499d62c171e49142819271efff14452488`, `1c37312e19dffb28f8a7f5a854ddce4490e92164e71415346d53a2a44420875b`다. [vLLM 진입점 원본](https://github.com/vllm-project/vllm/blob/v0.21.0/vllm/entrypoints/cli/main.py)
 
+같은 이미지와 캐시 가중치로 OpenAI 서버 모듈의 직접 실행을 시험했다. CPU 백엔드가 선택됐지만 API 포트가 준비되기 전에 종료 코드 139가 발생했다. OOM은 관측되지 않았고 계측이 함께 활성화되어 있었으므로 종료 원인은 확정하지 않았다. 요청은 보내지 않았으며 컨테이너와 중계기를 제거했다. 원문은 `local-dev-records/sova-vllm-serve-module-dec12-AelmTg/vllm`, 로그 SHA-256은 `fd692ed424f3ce6fe292457ebf572910697088c2f9a49018b5a29b4dfbaf2f9d`다. [vLLM 서버 모듈](https://github.com/vllm-project/vllm/blob/v0.21.0/vllm/entrypoints/openai/api_server.py)
+
 ### 기존 원장의 토큰 예산 마이그레이션
 
 이전 스키마 38개를 실제 PostgreSQL에 적용하고 기존 런타임 권한으로 검증 완료·미확정 예약을 각각 기록했다. 토큰 예산 마이그레이션 1개를 적용한 뒤 두 기록의 시각이 보존됐으며 재적용은 변경 0건이었다. 기존 요청당 512토큰을 집계하고, 다른 환경에서 같은 요청 ID를 재사용하거나 미확정·일일 예산을 넘기면 거부했다. 다른 테넌트의 요청은 통과했다. 공급자 호출 없이 DB 동작을 확인했고 시계 검사와 시험 DB 정리도 통과했다. 원문은 `local-dev-records/sova-ai-schema-upgrade-20261208-PHFb09`, 결과 SHA-256은 `5cb388c5b33b40978ff46f161157c5812f0fa04ad11cd2ea4ba6d436dd547595`다.
