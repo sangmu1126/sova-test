@@ -152,6 +152,8 @@ API 등록에는 `format: focus-projection-v1`, 생성한 집계 파일의 절�
 
 CSV의 압축 원본은 오프라인 집계 입력에 `format: focus-csv-gzip-v1`과 **압축 파일 바이트**의 SHA-256을 지정한다. 같은 명령이 압축·해제 각 64MiB와 최대 25만 행을 검사하고 기존 계정·태그·시간 조건을 적용한다. 압축 원본 해시가 다르거나, 파일이 잘렸거나, 압축 CRC나 행 검증에 실패하면 집계 파일을 발행하지 않는다. API에는 집계 결과를 등록한다. 각 공급자에서 선택 열과 문자열로 변환한 태그를 포함하는 CSV를 준비해야 한다. [AWS 내보내기 파일](https://docs.aws.amazon.com/cur/latest/userguide/dataexports-export-delivery.html) · [BigQuery 내보내기](https://docs.cloud.google.com/bigquery/docs/exporting-data) · [Azure 비용 내보내기](https://learn.microsoft.com/en-us/azure/cost-management-billing/costs/tutorial-improved-exports)
 
+한 전달본이 여러 파일이면 오프라인 집계 입력의 `format`을 `focus-csv-bundle-v1`로 지정한다. `file`과 `file_sha256`은 운영자가 보관한 인덱스 파일과 그 바이트의 해시다. 인덱스는 정수 `version` 1과 `parts`를 갖는다. 각 파트에는 절대경로 `file`, 그 파일의 `file_sha256`, `focus-csv-v1` 또는 `focus-csv-gzip-v1` 형식을 지정한다. 파트는 2–32개이며 같은 컬럼 순서를 사용해야 한다. 귀속 행의 `x_ChargeId`를 전체 파트에서 함께 검사한다. 같은 행 ID가 중복되거나, 한 파트의 해시가 다르거나, 행 ID가 없는 귀속 행을 만나거나, 합계 바이트·행 상한을 넘으면 집계를 내보내지 않는다.
+
 2026-12-07에는 세 공급자 형식의 합성 파일을 각각 12만 행으로 생성해 실제 CLI에서 처리했다. 각 파일의 2만 4천 행이 대상 앱에 귀속됐고 등록된 통화별 합계를 정확히 맞췄다. 원본 읽기·컴파일은 약 3.5–5.0초, 약 600바이트의 집계 조회는 0.8–4.6ms였다. 다른 테넌트의 조회 거부와 합성 원본 제거를 확인했다. 원문 계정의 청구 검증은 별도다. 기록은 `local-dev-records/sova-focus-projection-20261207-b`에 있다.
 
 2026-12-12에는 `dc4e6af`의 같은 CLI에 세 공급자 형식의 합성 Gzip 파일을 각각 12만 행씩 입력했다. 등록한 시간·환경·앱과 맞는 행은 각각 2만 4천 건이었다. 청구 기준과 약정 상각 반영 기준의 입력 합을 각 통화에서 정확히 재현했다. 파일당 5.504–5.694초가 걸렸고 합성 원본은 정리했다. 청구 API를 호출하지 않았다. 원문은 `local-dev-records/sova-focus-gzip-dec12-IhBxD8`이며 보고서 SHA-256은 `7c50f1e09988246a9a395b94ca76f8c634b236356598c3ce58f5eaa3da1c3bf2`다.
@@ -177,6 +179,8 @@ CSV의 압축 원본은 오프라인 집계 입력에 `format: focus-csv-gzip-v1
 첨부 파일을 읽을 때 저장소 파일이 일시적으로 없으면 고정된 HTTP 503 응답을 보낸다. 상태 확인 경로는 독립적으로 평가한다. Collector는 운영 등록에 허용된 고정 첨부 경로 템플릿만 집계하고, 경보는 테넌트·앱·환경·자원·배포에 결속한다.
 
 실제 TLS PostgreSQL과 상담 앱에서 파일을 잠시 격리하고 다시 복구했다. 첨부 요청은 200 → 503 5회 → 200이었고 같은 시각의 상태 확인은 계속 200이었다. 실제 Collector·Prometheus·Alertmanager가 전용 mTLS 수신기에 최초 실패, 재전송 성공, 해제 성공을 전달했다. 첫 실행에서 배달 허용 목록에 첨부 경보가 빠진 것을 발견했다. 허용 목록을 갱신한 반복 실행은 조회·배달·시계·정리를 통과했다. 원문은 `local-dev-records/sova-20261207-qualification-followups/attachment-alert`에 있다.
+
+2026-12-12에는 `b95518a`의 TLS PostgreSQL과 전용 관측 스택으로 DB 인증 실패와 첨부 읽기 실패 두 경로를 각각 재검증했다. 양쪽에서 앱 응답 200 → 503 다섯 건 → 200과 경보 수신 503 → 재전송 204 → 해제 204를 관측했다. DB 경로는 같은 조회 시각에 목적지 상태를 대조했다. 두 경로 모두 시험 컨테이너·네트워크·DB를 정리했고 시계 검사를 통과했다. 원문은 `local-dev-records/sova-alert-delivery-dec12-x8JVun`이며 실행 보고서 SHA-256은 `14a875c3314ad1beaf933db124a3f00cbd8dc88a4321927d3751911bcf042ddd`이다.
 
 
 ### 등록 자격 교체와 회수
