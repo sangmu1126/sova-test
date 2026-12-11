@@ -39,6 +39,12 @@
 
 ## 공통 검증
 
-개인 저장소 Linux CI의 `71f517c`에서 Python 3.11·3.14 각각 2,151개, 콘솔 128개와 빌드·서식이 통과했다. 출발지와 목적지의 고객 자격은 같은 운영 계획·배포·기간으로 결속한 별도 기록을 요구한다. [Linux CI](https://github.com/sangmu1126/sova-test/actions/runs/48881268895) · [이전 종합 기록](six-theme-qualification-2026-12-07.md)
+개인 저장소 Linux CI의 `ee92828`에서 Python 3.11·3.14 각각 2,152개, 콘솔 128개와 빌드·서식이 통과했다. 출발지와 목적지의 고객 자격은 같은 운영 계획·배포·기간으로 결속한 별도 기록을 요구한다. [Linux CI](https://github.com/sangmu1126/sova-test/actions/runs/48888922569) · [이전 종합 기록](six-theme-qualification-2026-12-07.md)
 
 `5849d8e` 고정 소스로 별도 실제 TLS PostgreSQL에서 주요 계약 152개, 복구 13개, 플랫폼 세션 24개를 통과했다. 주요 계약의 환경 의존 시험 5개는 제외했다. 세 실행에서 체크아웃 일치와 DB 시계·종료·파일 정리를 확인했다. 원문은 `local-dev-records/sova-final-native-regression-dec12-Rfrsqf`에 있다.
+
+## 플랫폼 자격 회수의 검증 범위
+
+로컬 통합 시험이 기존 지역 관측기를 찾지 못했을 때 게이트는 출발지 활성 상태에서 변경을 보류했다. 이 실행은 Kubernetes·Keycloak·Versity·TLS PostgreSQL의 시작을 통과했으며 실제 자격 회수 전 단계에서 멈췄다. 시험용 위치 선언은 격리된 로컬 프로필에만 연결했다. 이 시험에서 확정할 수 있는 범위는 플랫폼 권한 회수와 고객 운영이다. 지역별 데이터 배치와 출발 공급자의 물리적 독립성은 별도 관측을 요구한다. 첫 보류 보고서는 `local-dev-records/sova-platform-owned-sequential-dec12-Q4UJGV/qualification`에 있으며 SHA-256은 `a46d016eba8b88b27e6053d2c72d42b1f8fdb3fec16f2c50c30cacf9e12615c0`다.
+
+`ae4188c`의 별도 TLS PostgreSQL 시험에는 제어 DB와 업무 대상 DB를 분리했다. 기존 회수 코드에서 대상 DB의 플랫폼 세션만 종료했다. 같은 DB의 고객 연결과 다른 DB의 기존 연결은 유지됐고 새 플랫폼 로그인은 거부됐다. 두 DB를 비교한 뒤 회수 SQL 변경 후보를 되돌리고 회귀 시험을 남겼다. 세션·권한 회귀 24개, 소스·시계 대조와 전용 DB 정리를 확인했다. 원문은 `local-dev-records/sova-platform-scoped-retirement-dec12-ozBDPs/qualification`, 보고서 SHA-256은 `551c1b07540acb4dba20a655812b5800ef36856faa0fefb9295699c8632e3855`다.
