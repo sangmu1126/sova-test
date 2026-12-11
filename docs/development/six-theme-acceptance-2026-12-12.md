@@ -32,4 +32,4 @@
 
 ## 공통 검증
 
-개인 저장소 Linux CI의 `9ed52d6`에서 Python 3.11·3.14 각각 2,147개, 콘솔 128개와 빌드·서식이 통과했다. 출발지와 목적지의 고객 자격은 같은 운영 계획·배포·기간으로 결속한 별도 기록을 요구한다. [Linux CI](https://github.com/sangmu1126/sova-test/actions/runs/48878247747) · [이전 종합 기록](six-theme-qualification-2026-12-07.md)
+개인 저장소 Linux CI의 `71f517c`에서 Python 3.11·3.14 각각 2,151개, 콘솔 128개와 빌드·서식이 통과했다. 출발지와 목적지의 고객 자격은 같은 운영 계획·배포·기간으로 결속한 별도 기록을 요구한다. [Linux CI](https://github.com/sangmu1126/sova-test/actions/runs/48881268895) · [이전 종합 기록](six-theme-qualification-2026-12-07.md)
