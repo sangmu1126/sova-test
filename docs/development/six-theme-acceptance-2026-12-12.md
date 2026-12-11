@@ -48,3 +48,5 @@
 로컬 통합 시험이 기존 지역 관측기를 찾지 못했을 때 게이트는 출발지 활성 상태에서 변경을 보류했다. 이 실행은 Kubernetes·Keycloak·Versity·TLS PostgreSQL의 시작을 통과했으며 실제 자격 회수 전 단계에서 멈췄다. 시험용 위치 선언은 격리된 로컬 프로필에만 연결했다. 이 시험에서 확정할 수 있는 범위는 플랫폼 권한 회수와 고객 운영이다. 지역별 데이터 배치와 출발 공급자의 물리적 독립성은 별도 관측을 요구한다. 첫 보류 보고서는 `local-dev-records/sova-platform-owned-sequential-dec12-Q4UJGV/qualification`에 있으며 SHA-256은 `a46d016eba8b88b27e6053d2c72d42b1f8fdb3fec16f2c50c30cacf9e12615c0`다.
 
 `ae4188c`의 별도 TLS PostgreSQL 시험에는 제어 DB와 업무 대상 DB를 분리했다. 기존 회수 코드에서 대상 DB의 플랫폼 세션만 종료했다. 같은 DB의 고객 연결과 다른 DB의 기존 연결은 유지됐고 새 플랫폼 로그인은 거부됐다. 두 DB를 비교한 뒤 회수 SQL 변경 후보를 되돌리고 회귀 시험을 남겼다. 세션·권한 회귀 24개, 소스·시계 대조와 전용 DB 정리를 확인했다. 원문은 `local-dev-records/sova-platform-scoped-retirement-dec12-ozBDPs/qualification`, 보고서 SHA-256은 `551c1b07540acb4dba20a655812b5800ef36856faa0fefb9295699c8632e3855`다.
+
+`e128b99`의 재실행에서는 Keycloak의 관리 준비와 로그인 응답까지 확인했으나 첫 시험 영역을 생성하는 요청이 15초 안에 응답하지 않았다. 생성 요청의 결과는 미확정으로 두고 재전송하지 않았다. 로컬 전용 시험에 한해 단일 요청 상한을 45초로 설정했다. 운영 인증 설정과 기존 게이트 기준은 같은 값을 사용한다. 원문은 `local-dev-records/sova-platform-exit-fixture-proof-dec12-d04Xlj/qualification`, 실행 보고서 SHA-256은 `c1c57a6024ff589bb4a64a442ec331b2aa4a15398d9fcc46ed271b5292cc4c7c`다.
