@@ -11,6 +11,7 @@ import ssl
 
 from sova.adapters.kubernetes.https import private_file, private_text
 from sova.adapters.otel_collector import _require_backend
+from sova.adapters.private_https import address_origin, checked_private_address
 from sova.domain.contracts import ContractError, digest, utc
 from sova.domain.json_documents import json_document
 
@@ -28,12 +29,16 @@ _LIMIT = 32768
 
 def check_metrics_backend(spec):
     paths = ("ca_file", "certificate_file", "key_file")
-    if type(spec) is not dict or set(spec) != {"origin", "ca_sha256", *paths}:
+    if type(spec) is not dict or set(spec) - {"network_address"} != {"origin", "ca_sha256", *paths}:
         raise ContractError("Exact operator-registered metrics backend required")
     origin = _require_backend(spec["origin"])
     if origin.path != "" or any(type(spec[name]) is not str or not Path(spec[name]).is_absolute() for name in paths):
         raise ContractError("Registered HTTPS origin and private credential paths required")
     digest(spec["ca_sha256"])
+    if "network_address" in spec:
+        if not origin.netloc.isascii() or "%" in origin.hostname or type(spec["network_address"]) is not str:
+            raise ContractError("Exact private metrics server identity required")
+        checked_private_address(origin.hostname, spec["network_address"])
 
 
 def _context(spec):
@@ -74,10 +79,14 @@ def _query(labels):
                         _currently_sampled(attachment_alert, _ALERT_WINDOW_SECONDS)))
 
 
-async def _read(client, url, query, timestamp, timeout):
+async def _read(client, url, query, timestamp, timeout, *, host=None, tls_name=None):
+    headers = {"accept": "application/json", "accept-encoding": "identity"}
+    if host is not None:
+        headers["host"] = host
+    extensions = {"sni_hostname": tls_name} if tls_name is not None else None
     async with asyncio.timeout(timeout):
         async with client.stream("GET", url, params={"query": query, "time": str(timestamp)},
-                                 headers={"accept": "application/json", "accept-encoding": "identity"}) as response:
+                                 headers=headers, extensions=extensions) as response:
             if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
                 raise ContractError("Metrics response unavailable")
             body = bytearray()
@@ -160,6 +169,11 @@ async def _collect(spec, context, bindings, started, clock, transport):
     budget = started + timedelta(seconds=8)
     timestamp = started.timestamp()
     slots = asyncio.Semaphore(4)
+    origin, host, tls_name = (spec["origin"] if context is not None else None), None, None
+    if context is not None and "network_address" in spec:
+        registered = _require_backend(origin)
+        address = checked_private_address(registered.hostname, spec["network_address"])
+        origin, host, tls_name = address_origin(registered, address), registered.netloc, registered.hostname
 
     async def inspect(client, scope, revision, deadline):
         row = {"environment_id": scope.environment_id, "resource_id": scope.resource_id,
@@ -174,8 +188,8 @@ async def _collect(spec, context, bindings, started, clock, transport):
                 return row, None
             try:
                 labels = sampled_health_labels(scope, revision)
-                raw = await _read(client, spec["origin"] + "/api/v1/query", _query(labels), timestamp,
-                                  min(4, (cutoff - now).total_seconds()))
+                raw = await _read(client, origin + "/api/v1/query", _query(labels), timestamp,
+                                  min(4, (cutoff - now).total_seconds()), host=host, tls_name=tls_name)
                 rows, alerts = _observe(raw, labels, timestamp)
                 finish = utc(clock())
                 if now <= finish < cutoff:
