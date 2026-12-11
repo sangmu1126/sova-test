@@ -84,6 +84,8 @@ S3 무재시작 회전을 사용할 경우 운영자는 동일 버킷과 접두 
 
 실제 Versity·OpenBao·TLS 및 PostgreSQL에서 SDK 응답 유실을 주입했다. 저장됐을 때는 PUT 한 번으로 HTTP 200과 같은 첨부를 확인했다. 저장 전 연결이 끊겼을 때는 503이었고 저장 개체와 읽기 가능한 업무 행이 모두 없었다. 다른 인증서 이름·권한 거부 및 키 회전·회수도 확인했다. 네 시험과 시험 자원 제거는 `local-dev-records/sova-consultation-encrypted-20261207/b`에 있다. 기존 장시간 실행에는 이 변경이 적용되지 않았다.
 
+12월 12일 `7f0502f`에서는 앱의 같은 Transit 클라이언트가 새 연결을 열 때마다 명시된 신뢰 번들을 읽도록 했다. 로컬 TLS 서버의 CA를 바꾼 뒤 기존 번들로는 요청 본문이 서버에 전달되기 전에 연결이 거부됐다. 새 번들을 원자적으로 교체하자 같은 클라이언트에서 연결이 복구됐다. 번들이 사라지면 `transit_ca_unavailable`을 기록했다. TLS 전송과 객체 회귀 27개가 통과했다. 이 회전 시험은 TLS 전송 검사이며 실제 OpenBao 장기 시험은 별도로 기록한다.
+
 ## 독립 VM에서 자격 갱신
 
 [OpenBao Agent 배치 구성](../../examples/consultation/openbao-agent.hcl)은 HTTPS와 고정 CA로 연결하고, 등록된 클라이언트 인증서에 대해서만 앱 토큰을 발급받는다. Kubernetes에 종속되지 않는 VM 배치의 선택 경로다. 운영자가 앱용 인증서 인증 경로와 역할을 등록하고, 이름과 앱 전용 인증서 또는 전용 발급자를 확인한다. 인증서 개인 키는 Agent의 전용 읽기 마운트에만 둔다. [OpenBao 인증서 Auto-Auth](https://openbao.org/docs/2.6.x/agent-and-proxy/autoauth/methods/cert/) · [인증서 정책](https://openbao.org/docs/api/auth/cert/)
