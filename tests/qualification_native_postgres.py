@@ -541,9 +541,17 @@ def main(argv=None):
             report["passed"] = report["passed"] and evidence.is_file()
             if evidence.is_file():
                 recorded = json.loads(evidence.read_bytes())
-                report["passed"] = report["passed"] and all(recorded.get(key) is True for key in (
-                    "effective_approval_required", "vulnerable_rollback_refused", "actual_http_bytes_verified",
-                ))
+                disposition = recorded.get("disposition")
+                report["scanner_runtime_disposition"] = disposition
+                if disposition == "incomplete_assessment_blocked":
+                    valid = (recorded["before"]["counts"]["UNKNOWN"] > 0 and all(recorded.get(key) is False for key in (
+                        "plan_created", "operation_queued", "candidate_executed",
+                    )))
+                else:
+                    valid = disposition == "remediation_applied" and all(recorded.get(key) is True for key in (
+                        "effective_approval_required", "vulnerable_rollback_refused",
+                    ))
+                report["passed"] = report["passed"] and valid and recorded.get("actual_http_bytes_verified") is True
                 report["scanner_runtime_sha256"] = sha256(evidence.read_bytes()).hexdigest()
         result = output / "durable-order-independent-arrivals.json"
         if args.suite == "intake" and result.is_file():

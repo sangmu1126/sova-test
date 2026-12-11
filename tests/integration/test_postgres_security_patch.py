@@ -593,6 +593,29 @@ def test_scanner_backed_kubernetes_remediation_and_vulnerable_rollback_refusal(
         tenant=repository.tenant_id, application=base_plan.application_id,
         clock=lambda: datetime.now(UTC) - timedelta(seconds=1),
     )
+    path = Path(os.environ["SOVA_TEST_QUALIFICATION_ARTIFACTS"]) / "scanner-backed-kind-remediation.json"
+    if deployment.scans["current"]["counts"]["UNKNOWN"]:
+        # Keep every scanner finding. A clean candidate cannot turn an
+        # incomplete baseline assessment into ordinary approval.
+        with pytest.raises(ContractError, match="Ordinary patch cannot bypass incomplete assessment"):
+            prepare_patch((lifecycle, *postgres_bundle[1:]), deployed=deployment, scan_source=deployment)
+        with pytest.raises(RecordNotFound):
+            lifecycle.get_plan(base_plan.application_id, "patch-plan")
+        with pytest.raises(RecordNotFound):
+            PostgresOperationRepository(lifecycle).get(base_plan.application_id, "patch-operation")
+        running = deployment.kube("-n", deployment.namespace, "get", "pods", "-l", "app.kubernetes.io/name=api",
+                                  "-o", "jsonpath={.items[*].status.containerStatuses[*].imageID}").split()
+        assert len(running) == 1 and running[0].endswith(deployment.old_digest)
+        assert deployment.health() == deployment.base_body
+        path.write_text(json.dumps({
+            "scope": "run-owned kind and TLS PostgreSQL",
+            "before": deployment.scans["current"], "candidate": deployment.scans["candidate"],
+            "runtime_manifest": deployment.old_digest,
+            "disposition": "incomplete_assessment_blocked",
+            "plan_created": False, "operation_queued": False, "candidate_executed": False,
+            "actual_http_bytes_verified": True, "production_qualification_issued": False,
+        }, indent=2) + "\n")
+        return
     state, run, _, journal, _, lease, _ = prepare_patch(
         (lifecycle, *postgres_bundle[1:]), deployed=deployment, scan_source=deployment,
     )
@@ -616,6 +639,7 @@ def test_scanner_backed_kubernetes_remediation_and_vulnerable_rollback_refusal(
         "scope": "run-owned kind and TLS PostgreSQL",
         "before": deployment.scans["current"], "candidate": deployment.scans["candidate"],
         "runtime_manifest": deployment.new_digest,
+        "disposition": "remediation_applied",
         "post_rollout_scan_sha256": state["actual_scan"].report_digest,
         "post_rollout_scan_observed_at": state["actual_scan"].observed_at.isoformat(),
         "post_rollout_findings": len(state["actual_scan"].findings),
@@ -624,8 +648,7 @@ def test_scanner_backed_kubernetes_remediation_and_vulnerable_rollback_refusal(
         "ancillary_rehearsal_inputs": "controlled fixture",
         "production_qualification_issued": False,
     }
-    (Path(os.environ["SOVA_TEST_QUALIFICATION_ARTIFACTS"]) / "scanner-backed-kind-remediation.json").write_text(
-        json.dumps(result, indent=2) + "\n")
+    path.write_text(json.dumps(result, indent=2) + "\n")
 
 
 def test_authenticated_detection_hold_blocks_existing_patch_execution(setup):
