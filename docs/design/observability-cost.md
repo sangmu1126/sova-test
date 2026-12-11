@@ -202,3 +202,9 @@ Prometheus 조회기는 권한과 크기를 확인한 열린 파일에서만 클
 `8997889`의 `--suite history`는 실제 Keycloak PKCE 로그인, Chromium, TLS PostgreSQL과 콘솔 API를 연결했다. 합성 FOCUS 데이터에서 AWS의 청구액 USD 12.50과 상각 반영 USD 10.00, Google Cloud의 청구액 KRW 12,400과 상각 반영 KRW 10,700을 각각 표시했다. 선택한 앱에 귀속된 항목이 없는 Azure 행은 미확인으로 표시했고 금액을 반환하지 않았다. 다른 앱의 값과 계정 식별자도 조회 결과에 없었다.
 
 변경 이력과 서명 근거는 HTTP 200으로 조회됐다. 로그아웃 뒤 화면과 토큰이 남지 않았으며 브라우저 오류 0건, DB·Keycloak·네트워크 정리를 확인했다. 실제 공급자의 청구서 조회와 비용 절감 자격은 별도다. 원문은 `local-dev-records/sova-billing-browser-dec12-qzoqAu/qualification`이며 요약 SHA-256은 `30f5c0ab4a8e91ac4d9da332dcb5d0745ec6e28baa311831e556b77365085bbb`다.
+
+### Collector 자격 회수와 관측 저장 재검증
+
+`2102494`에서 실제 mTLS Collector, Prometheus와 TLS PostgreSQL을 연결했다. 두 환경의 Prometheus 표본은 재시작 전후 같은 조회 시각에서 일치했다. 출발지 앱의 준비·저하·회복 기록 세 건은 PostgreSQL에서 각각 해당 추적과 일치했고, 목적지 기록 한 건은 별도 범위로 읽었다. 입력에는 시험용 데이터와 통제된 상태 변경을 사용했다.
+
+자격 교체 중에는 기존 자격으로 HTTP 200을 받았다. 회수 뒤에는 HTTP 401이었고 새 자격을 다른 환경 수신기에 보냈을 때도 401이었다. 상담 앱 프로세스는 유지했고 Collector만 두 차례 재시작했다. 시험 2개, PostgreSQL 시계, 전용 컨테이너·볼륨 정리를 확인했다. 원문은 `local-dev-records/sova-collector-persistence-dec12-SKTdFU/qualification`이다. 저장 관측의 SHA-256은 `25dc023a1ad2ad23b0e40aa9c43ff36213b65229f065b5171da2248546c6a4aa`다.
