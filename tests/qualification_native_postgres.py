@@ -17,6 +17,7 @@ import sys
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from uuid import uuid4
+from xml.etree.ElementTree import ParseError, parse
 
 import psycopg
 from psycopg.conninfo import make_conninfo
@@ -25,6 +26,15 @@ from qualification_postgres import ClockWatch, INTAKE_LOAD_PROFILES, certificate
 from qualification_source_integrity import changed_sources
 
 repo = Path(__file__).resolve().parents[1]
+CORE_TESTS = (
+    "tests/integration/test_postgres_migration_programs.py",
+    "tests/integration/test_migration_phase_runner.py",
+    "tests/integration/test_postgres_security_patch.py",
+    "tests/integration/test_workload_telemetry_postgres.py",
+    "tests/integration/test_hosted_ai_text.py",
+    "tests/unit/test_operational_reads.py",
+    "tests/unit/test_prometheus_samples.py",
+)
 
 
 def checked_inputs(args):
@@ -201,7 +211,9 @@ def main(argv=None):
     )
     parser.add_argument("--artifacts", type=Path, required=True)
     parser.add_argument("--profile", choices=("moderate", "high"), default="high")
-    parser.add_argument("--suite", choices=("intake", "authority", "journey", "ai-upgrade"), default="intake")
+    parser.add_argument("--suite",
+                        choices=("intake", "authority", "journey", "ai-upgrade", "ai-model", "core", "scanned-runtime"),
+                        default="intake")
     parser.add_argument("--split-status-pool", action="store_true",
                         help="Reserve four admission and four status connections instead of sharing eight")
     clients = parser.add_mutually_exclusive_group()
@@ -213,18 +225,37 @@ def main(argv=None):
     parser.add_argument("--browser-tools", type=Path)
     parser.add_argument("--browser-executable", type=Path)
     parser.add_argument("--browser-node", type=Path)
+    parser.add_argument("--scanner-runtime", type=Path)
+    parser.add_argument("--scanner-tool", type=Path)
+    parser.add_argument("--local-model-config", type=Path)
     args = parser.parse_args(argv)
     intake_clients = args.intake_clients or (2 if args.parallel_intake_clients else 1)
     pg, security_source, pool_source = checked_inputs(args)
     suite_env, identity_owner, suite_timeout = {}, None, 270
     if args.suite == "intake":
-        file = "test_order_intake.py"
+        tests = ("tests/integration/test_order_intake.py",)
         selector = ("logical-independent-servers or status_pool_saturation or pooled_intake_checks "
                     "or role_bound_durable_intake or conflicting_role_defaults or http_accepts_while or restart_recovers")
     elif args.suite == "ai-upgrade":
-        file, selector = "test_ai_dispatch_schema_upgrade.py", None
+        tests, selector = ("tests/integration/test_ai_dispatch_schema_upgrade.py",), None
+    elif args.suite == "ai-model":
+        if not args.local_model_config or not args.local_model_config.is_file():
+            parser.error("AI model qualification requires an explicit local HTTPS test registration")
+        tests, selector = ("tests/integration/test_hosted_ai_text.py",), "local_dispatch_reaches_the_registered_model_once"
+        suite_env = {"SOVA_TEST_LOCAL_MODEL_CONFIG": str(args.local_model_config.resolve())}
+    elif args.suite == "core":
+        tests, selector, suite_timeout = CORE_TESTS, None, 480
+    elif args.suite == "scanned-runtime":
+        if (not args.scanner_runtime or not args.scanner_runtime.is_dir() or not args.scanner_tool
+                or not args.scanner_tool.is_file() or os.environ.get("DOCKER_CONTEXT") != "desktop-linux"):
+            parser.error("Scanned runtime requires explicit local Docker, owned kind assets and a scanner binary")
+        tests = ("tests/integration/test_postgres_security_patch.py",)
+        selector, suite_timeout = "scanner_backed_kubernetes_remediation", 750
+        suite_env = {"DOCKER_CONTEXT": "desktop-linux", "SOVA_TEST_CONTROL_POOL_PINNED": "1",
+                     "SOVA_TEST_LOCAL_SCANNED_RUNTIME": str(args.scanner_runtime.resolve()),
+                     "SOVA_TEST_LOCAL_TRIVY": str(args.scanner_tool.resolve())}
     elif args.suite == "authority":
-        file, selector = "test_s3_authority_witness.py", None
+        tests, selector = ("tests/integration/test_s3_authority_witness.py",), None
         keys = ("SOVA_TEST_S3_ENDPOINTS", "SOVA_TEST_S3_ROOT", "SOVA_TEST_S3_WRITERS")
         suite_env = {key: os.environ.get(key, "") for key in keys}
         if (not all(suite_env.values()) or not re.fullmatch(r"https?://127\.0\.0\.1:[0-9]{1,5}", suite_env[keys[0]])):
@@ -238,7 +269,7 @@ def main(argv=None):
                 or not (repo / "console/dist/workspace/index.html").is_file()
                 or os.environ.get("DOCKER_CONTEXT") != "desktop-linux"):
             parser.error("Journey requires a case, built console, the local Docker context and exact Chromium/Playwright paths")
-        file, selector = "test_workspace_user_journey.py", args.journey_case
+        tests, selector = ("tests/integration/test_workspace_user_journey.py",), args.journey_case
         identity_owner = "workspace-journey-" + uuid4().hex
         suite_timeout = 750
         suite_env = {"DOCKER_CONTEXT": "desktop-linux", "SOVA_TEST_WORKSPACE_JOURNEY_OWNER": identity_owner,
@@ -285,8 +316,18 @@ def main(argv=None):
         report["browser_driver_lock_sha256"] = sha256((args.browser_tools / "package-lock.json").read_bytes()).hexdigest()
     sources = [repo / "tests" / path for path in (
         "qualification_native_postgres.py", "qualification_postgres.py", "qualification_source_integrity.py",
-        "integration/" + file, "qualification_intake_client.py", "handoff_drive.py",
+        "qualification_intake_client.py", "handoff_drive.py",
     )]
+    sources.extend(repo / test for test in tests)
+    if args.suite == "core":
+        sources.extend(repo / "tests" / path for path in (
+            "postgres_fixtures.py", "security_patch_support.py", "oidc_fixture.py", "ai_quality_samples.py",
+        ))
+    if args.suite == "scanned-runtime":
+        sources.extend(repo / "tests" / path for path in (
+            "qualification_kind_scanner.py", "qualification_kind_harbor.py", "qualification_pool.py",
+            "postgres_fixtures.py", "security_patch_support.py",
+        ))
     sources.extend(sorted(path for path in (repo / "src/sova").rglob("*") if path.suffix in {".py", ".sql"}))
     if identity_owner:
         sources.extend([repo / "tests" / path for path in (
@@ -359,7 +400,7 @@ def main(argv=None):
                         "--tb=short",
                         "-p",
                         "no:cacheprovider",
-                        "tests/integration/" + file,
+                        *tests,
                         *(["-k", selector] if selector else []),
                         "--junitxml=" + str(output / "results.xml"),
                     ]
@@ -367,7 +408,18 @@ def main(argv=None):
             finally:
                 report["clock_checks"] = monitor.stop()
         report["database_files_removed"] = not root.exists()
+        result_file = output / "results.xml"
+        test_fields = ("tests", "skipped", "failures", "errors")
+        counts = dict.fromkeys(test_fields, 0)
+        try:
+            testsuite = parse(result_file).find("testsuite")
+            if testsuite is not None:
+                counts = {key: int(testsuite.get(key, "0")) for key in test_fields}
+        except (OSError, ParseError, ValueError):
+            pass
+        report["test_counts"] = counts
         report["passed"] = (report["pytest_exit_code"] == 0 and report["clock_checks"]["passed"]
+                            and counts["tests"] > counts["skipped"] and not (counts["failures"] or counts["errors"])
                             and report["database_files_removed"] and stopped == transport_denials
                             and set(stopped) == set(sides) and all(stopped.values()))
         if identity_owner and report["passed"]:
@@ -381,6 +433,24 @@ def main(argv=None):
             report["passed"] = report["passed"] and evidence.is_file()
             if evidence.is_file():
                 report["ai_schema_upgrade_sha256"] = sha256(evidence.read_bytes()).hexdigest()
+        if args.suite == "ai-model":
+            evidence = output / "local-model-dispatch.json"
+            report["passed"] = report["passed"] and evidence.is_file()
+            if evidence.is_file():
+                recorded = json.loads(evidence.read_bytes())
+                report["passed"] = (report["passed"] and recorded.get("reservation_count") == 1
+                                    and recorded.get("block_before_dispatch") is True
+                                    and recorded.get("duplicate_http_status") == 409)
+                report["local_model_dispatch_sha256"] = sha256(evidence.read_bytes()).hexdigest()
+        if args.suite == "scanned-runtime":
+            evidence = output / "scanner-backed-kind-remediation.json"
+            report["passed"] = report["passed"] and evidence.is_file()
+            if evidence.is_file():
+                recorded = json.loads(evidence.read_bytes())
+                report["passed"] = report["passed"] and all(recorded.get(key) is True for key in (
+                    "effective_approval_required", "vulnerable_rollback_refused", "actual_http_bytes_verified",
+                ))
+                report["scanner_runtime_sha256"] = sha256(evidence.read_bytes()).hexdigest()
         result = output / "durable-order-independent-arrivals.json"
         if result.is_file():
             raw = result.read_bytes()
