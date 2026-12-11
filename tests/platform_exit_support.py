@@ -81,14 +81,19 @@ def grant(*, admin_dsn, target_db, keycloak, s3_root, bucket, platform_principal
 def lockouts(granted, *, kubernetes_request, admin_dsn, target_db, keycloak, platform_s3,
              bucket):
     """``kubernetes_request()`` makes one request the platform's token was allowed."""
+    def identity():
+        with httpx.Client(timeout=10, trust_env=False, follow_redirects=False) as client:
+            return lockout.oidc_admin(
+                client, f"{keycloak.url}/realms/master/protocol/openid-connect/token",
+                username=granted["admin_user"][0], password=granted["admin_user"][1],
+            )
+
     return {
         "kubernetes": lambda: lockout.kubernetes_token(kubernetes_request),
         "postgresql": lambda: lockout.postgres_role(lambda: psycopg.connect(
             admin_dsn, dbname=target_db, user=granted["role"], connect_timeout=5)),
         "postgresql-sessions": lambda: _platform_session_refusal(admin_dsn, target_db, granted["role"]),
-        "identity-provider": lambda: lockout.oidc_admin(
-            httpx.Client(timeout=10), f"{keycloak.url}/realms/master/protocol/openid-connect"
-            "/token", username=granted["admin_user"][0], password=granted["admin_user"][1]),
+        "identity-provider": identity,
         "object-storage": lambda: lockout.s3_account(platform_s3, bucket),
     }
 
