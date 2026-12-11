@@ -20,7 +20,7 @@ from starlette.concurrency import run_in_threadpool
 from sova.adapters.kubernetes.https import private_text
 from sova.domain.json_documents import json_document
 from sova.qualification.http_orders import fixed_origin, order_response
-from sova.qualification.order_intake import IntakeBusy, IntakeConflict, PostgresOrderIntake, open_intake
+from sova.qualification.order_intake import MAX_STATUS_IDS, IntakeBusy, IntakeConflict, PostgresOrderIntake, open_intake
 from sova.qualification.requests import OrderIntent, identifier, receipt_matches
 from sova.service.http_boundary import RequestBodyBoundary
 
@@ -199,23 +199,52 @@ def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, tra
                 response.headers["retry-after"] = "1"
             return response
 
+        async def read_status(request, load, keys):
+            customers = request.headers.getlist("x-order-customer")
+            if request.query_params or len(customers) != 1:
+                return None, result(422, body={"error": "invalid acceptance inquiry"})
+            if app.state.intake_lookups.locked():
+                return None, result(503, body={"error": "order status capacity reached"})
+            try:
+                async with app.state.intake_lookups:
+                    return await run_in_threadpool(load, keys, customers[0]), None
+            except ValueError:
+                return None, result(422, body={"error": "invalid acceptance inquiry"})
+            except PostgresError:
+                return None, result(503, body={"error": "order status unconfirmed"})
+
+        @app.post("/order-intake/status")
+        async def order_statuses(request: Request):
+            error = authorization_error(request)
+            if error is not None:
+                return error
+            try:
+                payload = json_document((await request.body()).decode(), 4096)
+                keys = payload["acceptance_ids"] if type(payload) is dict and set(payload) == {"acceptance_ids"} else None
+                if (type(keys) is not list or not 1 <= len(keys) <= MAX_STATUS_IDS
+                        or any(type(key) is not str or not re.fullmatch(r"[a-f0-9]{32}", key) for key in keys)
+                        or len(set(keys)) != len(keys)):
+                    raise ValueError("Invalid acceptance inquiry")
+            except ValueError:
+                return result(422, body={"error": "invalid acceptance inquiry"})
+            rows, error = await read_status(request, intake.statuses, tuple(UUID(hex=key) for key in keys))
+            if error is not None:
+                return error
+            response = result(200, body={"orders": rows})
+            if any(row["state"] == "accepted" for row in rows):
+                response.headers["retry-after"] = "1"
+            return response
+
         @app.get("/order-intake/{acceptance_id}")
         async def order_status(request: Request, acceptance_id: str):
             error = authorization_error(request)
             if error is not None:
                 return error
-            customers = request.headers.getlist("x-order-customer")
-            if not re.fullmatch(r"[a-f0-9]{32}", acceptance_id) or request.query_params or len(customers) != 1:
+            if not re.fullmatch(r"[a-f0-9]{32}", acceptance_id):
                 return result(422, body={"error": "invalid acceptance inquiry"})
-            if app.state.intake_lookups.locked():
-                return result(503, body={"error": "order status capacity reached"})
-            try:
-                async with app.state.intake_lookups:
-                    row = await run_in_threadpool(intake.status, UUID(hex=acceptance_id), customers[0])
-            except ValueError:
-                return result(422, body={"error": "invalid acceptance inquiry"})
-            except PostgresError:
-                return result(503, body={"error": "order status unconfirmed"})
+            row, error = await read_status(request, intake.status, UUID(hex=acceptance_id))
+            if error is not None:
+                return error
             if row is None:
                 return result(404, body={"error": "not found"})
             response = result(200, body=row)

@@ -3,11 +3,14 @@
 import asyncio
 import json
 from pathlib import Path
+import re
 import ssl
 import sys
 import time
 
 import httpx
+
+from sova.qualification.order_intake import MAX_STATUS_IDS
 
 
 def retry_delay(response, default):
@@ -15,8 +18,37 @@ def retry_delay(response, default):
     return min(4, max(1, int(value))) if value.isascii() and value.isdecimal() and len(value) <= 2 else default
 
 
+async def poll_status_batches(queue, reader, entry, headers):
+    while True:
+        group = [await queue.get()]
+        await asyncio.sleep(.025)
+        while len(group) < MAX_STATUS_IDS and not queue.empty():
+            group.append(queue.get_nowait())
+        group = [(key, future) for key, future in group if not future.done()]
+        if not group:
+            continue
+        keys = [key for key, _ in group]
+        response, orders = None, {}
+        try:
+            response = await reader.post(entry + "/order-intake/status", headers=headers, json={"acceptance_ids": keys})
+            if response.status_code == 200:
+                body = response.json()
+                items = body["orders"] if type(body) is dict and set(body) == {"orders"} else None
+                if type(items) is not list or any(type(item) is not dict for item in items):
+                    raise ValueError("Exact order status response required")
+                orders = {item["acceptance_id"]: item for item in items}
+                if (len(orders) != len(items) or orders.keys() - set(keys)
+                        or any(item.get("customer") != headers["x-order-customer"] for item in items)):
+                    raise ValueError("Unbound order status response")
+        except (httpx.TransportError, KeyError, TypeError, ValueError):
+            orders = {}
+        for position, (key, future) in enumerate(group):
+            if not future.done():
+                future.set_result((response, orders.get(key), int(position == 0)))
+
+
 async def observe_intake(entry, *, tls, headers, count, interval, accepted, confirmed,
-                         shard=0, client_count=1, start_at=None):
+                         shard=0, client_count=1, start_at=None, batch_status=False):
     async with (
         httpx.AsyncClient(verify=tls, trust_env=False, timeout=3,
                           limits=httpx.Limits(max_connections=16 // client_count)) as writer,
@@ -25,6 +57,19 @@ async def observe_intake(entry, *, tls, headers, count, interval, accepted, conf
     ):
         loop = asyncio.get_running_loop()
         timings = {}
+        queue = asyncio.Queue() if batch_status else None
+
+        async def lookup(acceptance_uri):
+            if queue is None:
+                try:
+                    response = await reader.get(entry + acceptance_uri, headers=headers)
+                    return response, response.json() if response.status_code == 200 else None, 1
+                except httpx.TransportError:
+                    return None, None, 1
+            key = acceptance_uri.removeprefix("/order-intake/")
+            future = loop.create_future()
+            queue.put_nowait((key, future))
+            return await future
 
         async def user_order(number, offered_at):
             started = loop.time()
@@ -79,28 +124,35 @@ async def observe_intake(entry, *, tls, headers, count, interval, accepted, conf
             accepted()
             timing["elapsed_ms"] = round((loop.time() - started) * 1000, 2)
             acceptance_uri = admitted.headers["location"]
+            if not re.fullmatch(r"/order-intake/[a-f0-9]{32}", acceptance_uri):
+                raise ValueError("The accepted order must reference one local status path")
             deadline = started + 110
             unavailable_polls = 0
             failed_polls = 0
             pause = retry_delay(admitted, 1)
+            timing["status_http_requests"] = 0
             while deadline - loop.time() > pause:
                 await asyncio.sleep(pause)
                 try:
-                    response = await reader.get(entry + acceptance_uri, headers=headers)
-                    if response.status_code == 200:
-                        report = response.json()
-                        failed_polls = 0
-                        pause = retry_delay(response, 1)
-                        if report["state"] in ("confirmed", "review"):
-                            timing["completion_wait_ms"] = round((loop.time() - started) * 1000, 2)
-                            timing["unavailable_status_polls"] = unavailable_polls
-                            if report["state"] == "confirmed":
-                                confirmed(report)
-                            return key, report
+                    async with asyncio.timeout_at(deadline):
+                        response, report, requests = await lookup(acceptance_uri)
+                except TimeoutError:
+                    unavailable_polls += 1
+                    break
+                timing["status_http_requests"] += requests
+                retry = retry_delay(response, 1) if response is not None else 1
+                if (type(report) is dict and report.get("idempotency_key") == key
+                        and report.get("customer") == "load-test"
+                        and acceptance_uri == "/order-intake/" + str(report.get("acceptance_id"))
+                        and report.get("state") in ("accepted", "confirmed", "review")):
+                    failed_polls, pause = 0, retry
+                    if report["state"] == "accepted":
                         continue
-                    retry = retry_delay(response, 1)
-                except httpx.TransportError:
-                    retry = 1
+                    timing["completion_wait_ms"] = round((loop.time() - started) * 1000, 2)
+                    timing["unavailable_status_polls"] = unavailable_polls
+                    if report["state"] == "confirmed":
+                        confirmed(report)
+                    return key, report
                 unavailable_polls += 1
                 failed_polls += 1
                 pause = max(retry, 2 ** min(failed_polls, 2)) + (number % 11) / 50
@@ -109,11 +161,20 @@ async def observe_intake(entry, *, tls, headers, count, interval, accepted, conf
 
         start = loop.time() if start_at is None else start_at
         tasks = []
-        for number in range(shard, count, client_count):
-            offered_at = start + interval * number
-            await asyncio.sleep(max(0, offered_at - loop.time()))
-            tasks.append(asyncio.create_task(user_order(number, offered_at)))
-        final = {key: result for key, result in await asyncio.gather(*tasks) if result is not None}
+        batcher = asyncio.create_task(poll_status_batches(queue, reader, entry, headers)) if batch_status else None
+        try:
+            for number in range(shard, count, client_count):
+                offered_at = start + interval * number
+                await asyncio.sleep(max(0, offered_at - loop.time()))
+                tasks.append(asyncio.create_task(user_order(number, offered_at)))
+            final = {key: result for key, result in await asyncio.gather(*tasks) if result is not None}
+        finally:
+            if batcher is not None:
+                tasks.append(batcher)
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
         return timings, final
 
 

@@ -29,6 +29,7 @@ class IntakeLeaseLost(ContractError):
 
 
 _MAX_ATTEMPTS = 16
+MAX_STATUS_IDS = 32
 _FIELDS = "acceptance_id,customer,idempotency_key,amount,state,receipt,served_by,expires_at,attempts,lease_until"
 
 
@@ -221,15 +222,23 @@ class PostgresOrderIntake:
         return result  # Only after the PostgreSQL fsync commitment returns.
 
     def status(self, acceptance_id, customer):
-        if not isinstance(acceptance_id, UUID):
-            raise ContractError("Valid acceptance ID required")
+        rows = self.statuses((acceptance_id,), customer)
+        return rows[0] if rows else None
+
+    def statuses(self, acceptance_ids, customer):
+        if (type(acceptance_ids) not in (tuple, list) or not 1 <= len(acceptance_ids) <= MAX_STATUS_IDS
+                or any(not isinstance(value, UUID) for value in acceptance_ids)
+                or len(set(acceptance_ids)) != len(acceptance_ids)):
+            raise ContractError("A bounded set of distinct acceptance IDs is required")
+        customer = identifier(customer)
         connect = self.status_pool.connection if self.status_pool is not None else self.connect
         with connect() as conn:
             self._configure_transaction(conn, read_only=True)
-            row = conn.execute("SELECT " + _FIELDS + ",clock_timestamp() FROM sova_order_intake.orders "
-                "WHERE tenant_id=%s AND run_id=%s AND acceptance_id=%s AND customer=%s",
-                (*self.scope, acceptance_id, identifier(customer))).fetchone()
-            return self._snapshot(row[:-1], utc(row[-1])) if row else None
+            rows = conn.execute("SELECT " + _FIELDS + ",statement_timestamp() FROM sova_order_intake.orders "
+                "WHERE tenant_id=%s AND run_id=%s AND acceptance_id=ANY(%s::uuid[]) AND customer=%s",
+                (*self.scope, list(acceptance_ids), customer)).fetchall()
+        found = {row[0]: self._snapshot(row[:-1], utc(row[-1])) for row in rows}
+        return [found[value] for value in acceptance_ids if value in found]
 
     def claim(self, *, lease_seconds=20):
         if type(lease_seconds) is not int or not 1 <= lease_seconds <= 60:

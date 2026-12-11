@@ -21,6 +21,7 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 import pytest
+from fastapi.testclient import TestClient
 
 from handoff_drive import local_budgets
 from handoff_support import admitted_handoff
@@ -158,6 +159,42 @@ def test_role_bound_durable_intake_is_idempotent_and_capacity_limited(intake_rol
         with pytest.raises(ContractError, match="another scope"):
             bind_order_intake_role(admin, intake_role, tenant="other", run=run, dispatch=False)
     assert dispatch.claim() is not None
+
+
+def test_status_batch_returns_only_scoped_orders_and_observes_revocation(intake_roles, postgres_database):
+    run = uuid4().hex
+    store, role = intake_roles("orders", run, pool_connections=1, status_pool_connections=1)
+    foreign, _ = intake_roles("foreign", run)
+    first = store.accept(OrderIntent("test", "buyer", "first", "1"))
+    second = store.accept(OrderIntent("test", "buyer", "second", "2"))
+    other_customer = store.accept(OrderIntent("test", "other", "third", "3"))
+    other_tenant = foreign.accept(OrderIntent("test", "buyer", "fourth", "4"))
+    token = "a" * 32
+    app = order_gateway(
+        "https://active.example.test", ca_file=ssl.get_default_verify_paths().cafile, bearer_token="b" * 32,
+        tenant="orders", run=run, intake=store, client_token=token,
+    )
+    headers = {"authorization": "Bearer " + token, "x-qualification-tenant": "orders",
+               "x-qualification-run": run, "x-order-customer": "buyer"}
+    keys = [row["acceptance_id"] for row in (second, other_customer, other_tenant, first)] + [uuid4().hex]
+    body = {"acceptance_ids": keys}
+    endpoint = "/order-intake/status"
+    with TestClient(app) as client:
+        response = client.post(endpoint, json=body, headers=headers)
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        assert response.headers["retry-after"] == "1"
+        assert response.json() == {"orders": [second, first]}
+        assert client.get("/order-intake/" + keys[2], headers=headers).status_code == 404
+        for invalid in ([], [keys[0], keys[0]], [None], [keys[0].upper()], [uuid4().hex for _ in range(33)]):
+            assert client.post(endpoint, json={"acceptance_ids": invalid}, headers=headers).status_code == 422
+        assert client.post(endpoint, json=body, headers=headers | {"authorization": "Bearer " + "b" * 32}
+                           ).status_code == 401
+        assert client.post(endpoint, json=body, headers=headers | {"x-qualification-run": "other"}).status_code == 403
+        assert client.post(endpoint, json=body, headers=list(headers.items()) + [("x-order-customer", "other")]
+                           ).status_code == 422
+        with psycopg.connect(postgres_database[0]) as admin:
+            admin.execute("DELETE FROM sova_order_intake.run_roles WHERE role_name=%s", (role,))
+        assert client.post(endpoint, json=body, headers=headers).json() == {"orders": []}
 
 
 def test_intake_and_dispatch_preserve_transaction_contract_with_conflicting_role_defaults(
@@ -331,6 +368,7 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
     scope = {"tenant_id": tenant, "run_id": run}
     profile = os.environ.get("SOVA_TEST_INTAKE_LOAD_PROFILE", "baseline")
     count, interval = INTAKE_LOAD_PROFILES[profile]
+    batch_status = os.environ.get("SOVA_TEST_BATCH_INTAKE_STATUS") == "1"
     capacity, completion_window = count + 40, 240
     use_intake_pool = independent and os.environ.get("SOVA_TEST_INTAKE_STORE_POOL") == "1"
     split_status = use_intake_pool and os.environ.get("SOVA_TEST_SPLIT_STATUS_POOL") == "1"
@@ -399,7 +437,7 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
             running = None if separate_dispatchers else asyncio.create_task(dispatch_orders())
             try:
                 return await observe_intake(entry, tls=tls, headers=headers, count=count, interval=interval,
-                                            accepted=accepted, confirmed=confirmed)
+                                            accepted=accepted, confirmed=confirmed, batch_status=batch_status)
             finally:
                 if running is not None:
                     running.cancel()
@@ -410,7 +448,7 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
 
     def observe_independent_client(entry):
         body = {"entry": entry, "ca_file": ca, "headers": headers, "count": count,
-                "interval": interval, "events_directory": str(events_dir)}
+                "interval": interval, "events_directory": str(events_dir), "batch_status": batch_status}
         command = [sys.executable, str(Path(__file__).resolve().parents[1] / "qualification_intake_client.py")]
         children = []
         with ExitStack() as clients:
@@ -541,6 +579,8 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
                "submission_refusals_by_reason": dict(Counter(reason for item in timings.values() for reason in item["refusals"])),
                "order_submission_retries": sum(len(item["attempt_statuses"]) - 1 for item in timings.values()),
                "unavailable_status_polls": sum(item.get("unavailable_status_polls", 0) for item in timings.values()),
+               "status_http_requests": sum(item.get("status_http_requests", 0) for item in timings.values()),
+               "batch_status": batch_status,
                "client_completion_wait_ms": waits,
                "pause_to_activation_ms": round(write_pause_ms, 2) if write_pause_ms is not None else None,
                "example_contract": {

@@ -212,10 +212,13 @@ def main(argv=None):
     parser.add_argument("--artifacts", type=Path, required=True)
     parser.add_argument("--profile", choices=("moderate", "high"), default="high")
     parser.add_argument("--suite",
-                        choices=("intake", "authority", "journey", "ai-upgrade", "ai-model", "core", "scanned-runtime"),
+                        choices=("intake", "intake-status", "authority", "journey", "ai-upgrade", "ai-model",
+                                 "core", "scanned-runtime"),
                         default="intake")
     parser.add_argument("--split-status-pool", action="store_true",
                         help="Reserve four admission and four status connections instead of sharing eight")
+    parser.add_argument("--batch-intake-status", action="store_true",
+                        help="Collect pending confirmations through the bounded status endpoint")
     clients = parser.add_mutually_exclusive_group()
     clients.add_argument("--parallel-intake-clients", action="store_true",
                          help="Split the same arrival schedule between two process-local event loops")
@@ -235,7 +238,10 @@ def main(argv=None):
     if args.suite == "intake":
         tests = ("tests/integration/test_order_intake.py",)
         selector = ("logical-independent-servers or status_pool_saturation or pooled_intake_checks "
-                    "or role_bound_durable_intake or conflicting_role_defaults or http_accepts_while or restart_recovers")
+                    "or role_bound_durable_intake or status_batch or conflicting_role_defaults "
+                    "or http_accepts_while or restart_recovers")
+    elif args.suite == "intake-status":
+        tests, selector = ("tests/integration/test_order_intake.py",), "status_batch"
     elif args.suite == "ai-upgrade":
         tests, selector = ("tests/integration/test_ai_dispatch_schema_upgrade.py",), None
     elif args.suite == "ai-model":
@@ -298,6 +304,7 @@ def main(argv=None):
         "split_status_pool": args.split_status_pool,
         "parallel_intake_clients": intake_clients > 1,
         "intake_client_processes": intake_clients if args.suite == "intake" else None,
+        "batch_intake_status": args.batch_intake_status if args.suite == "intake" else None,
         "cloud_resources_created": False,
         "qualification_issued": False,
         "started_at": datetime.now(UTC).isoformat(),
@@ -386,6 +393,7 @@ def main(argv=None):
                              SOVA_TEST_INTAKE_CONTROL_POOL="1", SOVA_TEST_CONTROL_POOL_PINNED="1",
                              SOVA_TEST_INTAKE_STORE_POOL="1", SOVA_TEST_INDEPENDENT_INTAKE_CLIENT="1",
                              SOVA_TEST_SPLIT_STATUS_POOL="1" if args.split_status_pool else "0",
+                             SOVA_TEST_BATCH_INTAKE_STATUS="1" if args.batch_intake_status else "0",
                              SOVA_TEST_INTAKE_CLIENT_PROCESSES=str(intake_clients),
                              SOVA_TEST_INTAKE_LOAD_PROFILE=args.profile)
             monitor = ClockWatch(servers["control"])
@@ -452,7 +460,7 @@ def main(argv=None):
                 ))
                 report["scanner_runtime_sha256"] = sha256(evidence.read_bytes()).hexdigest()
         result = output / "durable-order-independent-arrivals.json"
-        if result.is_file():
+        if args.suite == "intake" and result.is_file():
             raw = result.read_bytes()
             proof = json.loads(raw)
             count, _ = INTAKE_LOAD_PROFILES[args.profile]
@@ -464,6 +472,7 @@ def main(argv=None):
                 and all(stopped.values())
                 and len(stopped) == 3
                 and proof["client_processes"] == intake_clients
+                and proof.get("batch_status", False) is args.batch_intake_status
                 and proof["offered_schedule_met"]
                 and proof["first_attempt_accepted"] == proof["confirmed"] == count
                 and proof["matching_receipt_ids"]
