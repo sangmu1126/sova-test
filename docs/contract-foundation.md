@@ -1014,6 +1014,7 @@ Identity Pool·IAM role 연계, 앱 클라이언트·redirect URI·Lambda trigge
    - 새 연결로 데이터를 저장한다.
    - DB 컨테이너의 `pg_dump`·`pg_restore`로 백업·복원하고 내용이 같은지 본다.
    - 사용자 비밀번호를 재설정하고 로그인한다.
+4. 고객 작업이 모두 끝나면 플랫폼 권한 회수 상태를 다시 확인한다. 첫 확인이나 고객 작업이 실패하면 후속 운영 단계는 시작하지 않는다.
 
 기존 통합 실행에서 `PLATFORM_EXIT_VERIFIED` 통과와 Keycloak 관리자 회수 누락의 실패를 확인했다. 12월 12일에는 네이티브 TLS PostgreSQL에서 `NOLOGIN` 뒤 새 접속만 거부되고 이미 열어 둔 연결이 유지되는 것을 직접 확인했다. 등록 역할의 기존 세션을 종료하면 그 연결은 사라지고 별도 고객 세션은 유지됐다. 전체 단위·TLS DB 시험 23개가 통과했고 DB를 제거했다. 이 변경을 반영한 클라우드 전체의 인수는 별도로 필요하다. 원문은 `local-dev-records/sova-retired-platform-sessions-dec12-LY6RGl`이며 실행 보고서 SHA-256은 `0b49b558e203dc54a89ad747364f8526063643298c210fafdcbe90846a699e79`다.
 

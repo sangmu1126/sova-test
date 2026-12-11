@@ -476,7 +476,8 @@ def main(argv=None):
             if evidence.is_file():
                 recorded = json.loads(evidence.read_bytes())
                 report["passed"] = (report["passed"] and recorded["profiles"].get("PLATFORM_EXIT_VERIFIED") == "PASS"
-                                    and recorded["profiles"].get("PROVIDER_EXIT_VERIFIED") == "UNKNOWN")
+                                    and recorded["profiles"].get("PROVIDER_EXIT_VERIFIED") == "UNKNOWN"
+                                    and recorded.get("observation", {}).get("platform_rechecked") is True)
                 report["platform_exit_sha256"] = sha256(evidence.read_bytes()).hexdigest()
         if args.suite == "ai-model":
             evidence = output / "local-model-dispatch.json"
