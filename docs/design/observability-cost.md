@@ -158,6 +158,8 @@ CSV의 압축 원본은 오프라인 집계 입력에 `format: focus-csv-gzip-v1
 
 2026-12-12에는 `dc4e6af`의 같은 CLI에 세 공급자 형식의 합성 Gzip 파일을 각각 12만 행씩 입력했다. 등록한 시간·환경·앱과 맞는 행은 각각 2만 4천 건이었다. 청구 기준과 약정 상각 반영 기준의 입력 합을 각 통화에서 정확히 재현했다. 파일당 5.504–5.694초가 걸렸고 합성 원본은 정리했다. 청구 API를 호출하지 않았다. 원문은 `local-dev-records/sova-focus-gzip-dec12-IhBxD8`이며 보고서 SHA-256은 `7c50f1e09988246a9a395b94ca76f8c634b236356598c3ce58f5eaa3da1c3bf2`다.
 
+`6d8fcca`에서는 공급자 형식마다 CSV·Gzip이 섞인 4만 행 파일 세 개를 같은 전달본으로 집계했다. 공급자별 12만 행 중 2만 4천 행이 대상 범위에 속했고, 5.671–7.827초에 청구 기준과 약정 상각 반영 기준 합계가 각각 일치했다. 마지막 파일의 고정 해시를 틀리게 한 별도 시도는 세 형식 모두 결과 발행을 막았다. 공급자 API를 호출하지 않았으며 임시 입력은 제거했다. 원문은 `local-dev-records/sova-focus-bundle-dec12-7MMWzj`, 보고서 SHA-256은 `22edceacdf21877e88f43c794c32c6b242e190ae8b186f9fb9fbca2bf35c568d`다.
+
 2026-12-12에는 이전 개인 GCP 시험에서 사용한 프로젝트의 활성 상태와 결제 연결을 읽기 전용으로 확인했다. 그 프로젝트에서 조회 가능한 BigQuery 데이터셋은 0개였다. 다른 프로젝트에 위치하거나 현재 신원에 보이지 않는 내보내기는 확인 범위 밖이다. SQL 실행·청구액 조회·데이터셋 생성은 없었다. 이 환경의 귀속 비용은 미확인으로 유지한다. 원문은 `local-dev-records/sova-gcp-billing-metadata-dec12-jHVrMd`이며 보고서 SHA-256은 `a796eeb852fd5cb7919764032a0c72a18ddda6849cda37b4ab8d1a7e3dec3afc`다. [Google Cloud 결제 상태](https://docs.cloud.google.com/billing/docs/how-to/verify-billing-enabled) · [FOCUS 내보내기 위치](https://docs.cloud.google.com/billing/docs/how-to/export-data-bigquery-tables/focus-export)
 
 ### 실제 앱 DB 연결 실패에서 복구 경보까지
