@@ -4,6 +4,7 @@ import base64
 import hashlib
 from io import BytesIO
 import json
+import ssl
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -14,7 +15,7 @@ from botocore.stub import Stubber
 import pytest
 
 from examples.consultation.objects import S3Objects, ObjectUnavailable
-from examples.consultation.onprem_objects import OnPremS3Objects, _RotatingS3Client
+from examples.consultation.onprem_objects import OnPremS3Objects, TransitCipher, _RotatingS3Client
 
 ACCOUNT = "111122223333"
 KMS = (
@@ -22,6 +23,38 @@ KMS = (
     + ACCOUNT
     + ":key/12345678-1234-1234-1234-123456789abc"
 )
+
+
+@pytest.mark.parametrize("exception,alert,reason", [
+    (ssl.SSLCertVerificationError, None, "transit_tls_peer_identity"),
+    (ssl.SSLEOFError, None, "transit_tls_interrupted"),
+    (ssl.SSLError, "TLSV13_ALERT_CERTIFICATE_REQUIRED", "transit_tls_client_rejected"),
+    (ssl.SSLError, "TLSV1_ALERT_UNKNOWN_CA", "transit_tls_client_rejected"),
+    (ssl.SSLError, "TLSV1_ALERT_INTERNAL_ERROR", "transit_tls_peer_error"),
+    (ssl.SSLError, "private host diagnostic", "transit_tls"),
+])
+def test_transit_returns_only_safe_tls_diagnosis_and_never_retries(monkeypatch, exception, alert, reason):
+    error = exception("private transport error")
+    error.reason = alert
+    connection = Mock()
+    connection.getresponse.side_effect = error
+    tls = object()
+    monkeypatch.setattr(TransitCipher, "_context", lambda self: tls)
+    monkeypatch.setattr("examples.consultation.onprem_objects.private_ca", lambda path: path)
+    monkeypatch.setattr("examples.consultation.onprem_objects.private_text", lambda path: "fixture-token")
+    connect = Mock(return_value=connection)
+    monkeypatch.setattr("examples.consultation.onprem_objects.http.client.HTTPSConnection", connect)
+    cipher = TransitCipher(
+        endpoint="https://transit.invalid", ca_file="/ca", token_file="/token",
+        mount="transit", key="attachments", scope="tenant/app",
+    )
+    with pytest.raises(ObjectUnavailable, match="^" + reason + "$"):
+        cipher.encrypt(str(uuid4()), b"synthetic")
+    connect.assert_called_once_with("transit.invalid", None, timeout=5, context=tls)
+    connection.request.assert_called_once()
+    connection.getresponse.assert_called_once()
+    connection.close.assert_called_once()
+
 
 @pytest.mark.parametrize("failure,reason", [
     (exceptions.SSLError(endpoint_url="https://storage.fixture", error="bad certificate"), "s3_read_tls"),

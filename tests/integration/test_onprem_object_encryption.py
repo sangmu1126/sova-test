@@ -280,7 +280,7 @@ def test_transit_client_certificate_is_required_and_rotates_without_app_restart(
     no_client_identity = TransitCipher(**mount)
     attachment = str(uuid4())
     content = b"isolated consultation mTLS attachment"
-    with pytest.raises(ObjectUnavailable, match="^transit_tls$"):
+    with pytest.raises(ObjectUnavailable, match="^transit_tls(_client_rejected|_interrupted)?$"):
         no_client_identity.encrypt(attachment, content)
 
     pem_file = tmp_path / "active-client.pem"
@@ -294,7 +294,7 @@ def test_transit_client_certificate_is_required_and_rotates_without_app_restart(
     assert client.decrypt(attachment, ciphertext) == content
 
     rotate(untrusted)
-    with pytest.raises(ObjectUnavailable, match="^transit_tls$"):
+    with pytest.raises(ObjectUnavailable, match="^transit_tls(_client_rejected|_interrupted)?$"):
         client.decrypt(attachment, ciphertext)
     rotate(replacement)
     assert client.decrypt(attachment, ciphertext) == content
@@ -372,11 +372,13 @@ def unavailable_reason(error):
     if isinstance(code, str) and code in {
         "transit_credential_invalid", "transit_denied", "transit_unavailable", "transit_invalid_reply",
         "transit_timeout", "transit_transport", "transit_tls", "transit_tls_peer_identity",
+        "transit_tls_client_rejected", "transit_tls_interrupted", "transit_tls_peer_error",
         "transit_credential_unavailable", "transit_client_identity_unavailable",
         "s3_write_denied", "s3_write_unavailable", "s3_write_transport", "s3_write_unconfirmed", "s3_write_tls",
         "s3_read_metadata_invalid", "s3_read_integrity_failed", "s3_read_denied", "s3_read_not_found",
         "s3_read_unavailable", "s3_read_transport", "s3_read_tls", "s3_read_connection",
         "s3_read_timeout", "s3_read_interrupted", "attachment_ciphertext_invalid",
+        "s3_credentials_unavailable",
     }:
         return code
     return "other_io"

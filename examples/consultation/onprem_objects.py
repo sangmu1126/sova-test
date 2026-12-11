@@ -137,8 +137,24 @@ class TransitCipher:
             raise ObjectUnavailable("transit_timeout") from None
         except ssl.SSLCertVerificationError:
             raise ObjectUnavailable("transit_tls_peer_identity") from None
-        except ssl.SSLError:
-            raise ObjectUnavailable("transit_tls") from None
+        except ssl.SSLEOFError:
+            raise ObjectUnavailable("transit_tls_interrupted") from None
+        except ssl.SSLError as error:
+            # Keep only known alert categories. OpenSSL diagnostics may include
+            # transport details that should stay out of attachment evidence.
+            alert = getattr(error, "reason", None)
+            if alert in {
+                "SSLV3_ALERT_BAD_CERTIFICATE",
+                "SSLV3_ALERT_CERTIFICATE_UNKNOWN",
+                "TLSV1_ALERT_UNKNOWN_CA",
+                "TLSV13_ALERT_CERTIFICATE_REQUIRED",
+            }:
+                reason = "transit_tls_client_rejected"
+            elif alert == "TLSV1_ALERT_INTERNAL_ERROR":
+                reason = "transit_tls_peer_error"
+            else:
+                reason = "transit_tls"
+            raise ObjectUnavailable(reason) from None
         except (OSError, http.client.HTTPException):
             raise ObjectUnavailable("transit_transport") from None
         except (ValueError, TypeError, KeyError):
