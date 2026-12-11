@@ -7,6 +7,7 @@ from contextlib import ExitStack, closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 import json
+from math import ceil
 import os
 from pathlib import Path
 import ssl
@@ -556,6 +557,20 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
             for line in path.read_text().splitlines()) for path in worker_logs
     )
     intake_stats = intake.pool.get_stats() if intake.pool is not None else {}
+    stages = {}
+    for name, field, keys in (
+        ("scheduled_to_launch", "launch_delay_ms", timings),
+        ("launch_to_first_upload", "first_upload_from_launch_ms", timings),
+        ("launch_to_acceptance", "elapsed_ms", timings),
+        ("acceptance_to_confirmation", "completion_after_ack_ms", settled),
+        ("scheduled_to_confirmation", "completion_from_offer_ms", settled),
+    ):
+        points = sorted(timings[key][field] for key in keys if timings[key].get(field) is not None)
+        stages[name] = {
+            "samples": len(points),
+            "p95_ms": round(points[ceil(len(points) * .95) - 1], 2) if points else None,
+            "max_ms": round(points[-1], 2) if points else None,
+        }
     summary = {"scheduled": count, "accepted": sum(item["accepted"] for item in timings.values()),
                "load_profile": profile, "offered_interval_ms": round(interval * 1000),
                "separate_client_process": separate_client,
@@ -564,6 +579,7 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
                "first_attempt_uploads_observed": len(uploads),
                "first_attempt_uploads_within_interval": on_time_uploads,
                "maximum_first_upload_delay_ms": max_upload_delay,
+               "client_stage_latency": stages,
                "offered_schedule_met": (len(timings) == on_time_uploads == count
                                         and max_launch_delay <= interval * 1000),
                "intake_db_connections_opened": intake_stats.get("connections_num"),
@@ -606,6 +622,9 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
     assert summary["accepted"] == summary["confirmed"] == count, summary
     assert summary["matching_receipt_ids"] and summary["matching_committed_amounts"]
     assert summary["both_sides"] == ["source", "target"] and summary["accepted_while_old_writer_fenced"]
+    assert stages["scheduled_to_launch"]["samples"] == stages["launch_to_acceptance"]["samples"] == count
+    assert stages["acceptance_to_confirmation"]["samples"] == stages["scheduled_to_confirmation"]["samples"] == count
+    assert stages["launch_to_first_upload"]["samples"] == len(uploads)
 
 
 def independent_business(control_dsn):

@@ -121,13 +121,16 @@ async def observe_intake(entry, *, tls, headers, count, interval, accepted, conf
                 "launch_delay_ms": max(0, (started - offered_at) * 1000),
                 "first_upload_delay_ms": (max(0, (first_sent_at - offered_at) * 1000)
                                           if first_sent_at is not None else None),
+                "first_upload_from_launch_ms": (max(0, (first_sent_at - started) * 1000)
+                                                if first_sent_at is not None else None),
             }
             timings[key] = timing
             if admitted is None:
                 return key, None
 
+            acknowledged = loop.time()
             accepted()
-            timing["elapsed_ms"] = round((loop.time() - started) * 1000, 2)
+            timing["elapsed_ms"] = round((acknowledged - started) * 1000, 2)
             acceptance_uri = admitted.headers["location"]
             if not re.fullmatch(r"/order-intake/[a-f0-9]{32}", acceptance_uri):
                 raise ValueError("The accepted order must reference one local status path")
@@ -152,7 +155,10 @@ async def observe_intake(entry, *, tls, headers, count, interval, accepted, conf
                     failed_polls, pause = 0, retry
                     if report["state"] == "accepted":
                         continue
-                    timing["completion_wait_ms"] = round((loop.time() - started) * 1000, 2)
+                    completed = loop.time()
+                    timing["completion_wait_ms"] = round((completed - started) * 1000, 2)
+                    timing["completion_from_offer_ms"] = max(0, (completed - offered_at) * 1000)
+                    timing["completion_after_ack_ms"] = (completed - acknowledged) * 1000
                     timing["unavailable_status_polls"] = unavailable_polls
                     if report["state"] == "confirmed":
                         confirmed(report)
