@@ -154,3 +154,9 @@ ARM64 Versity의 전용 버킷과 실제 TLS OpenBao Agent를 같은 시험에 �
 전용 TLS PostgreSQL과 상담 API 시험에서 첨부 읽기 네 건을 지연시킨 동안 새 첨부에 503, 다른 사용자의 채팅 쓰기에 200, 다른 방의 첨부 요청에 403을 확인했다. 지연이 풀린 후 같은 첨부 요청이 성공했다. 단위 시험에서는 호출 취소 후 백엔드 처리가 끝날 때까지 자리가 반환되지 않았다. 단위 37개와 실제 PostgreSQL 연동 20개가 통과했다. 이 시험의 지연은 지정한 첨부 백엔드에서 통제했으며 분산 스토리지의 지연 상한과 운영 동시 처리율은 별도다.
 
 검증 원문은 `local-dev-records/sova-attachment-capacity-dec12-LoSL8J/committed`에 있다. 실행 보고서 SHA-256은 `a30125b10e9c9c84fcccfbd48ed0182b91c798f3c72e2e8f98de5d5064714d30`다.
+
+### 신뢰 갱신 코드를 포함한 양방향 재시험
+
+`ffe5bd6`에서 독립 TLS PostgreSQL 두 대, 실제 Versity·OpenBao 인증서 경로를 사용했다. 순방향에서 두 첨부를 대조했고, 하나는 쓰기를 받는 동안 사전 복사했다. 차단 직전의 업로드도 포함됐다. 출발 객체 저장소를 사용할 수 없는 상태에서 목적지로 첨부를 읽었다. 목적지에서 만든 새 첨부를 포함해 세 개가 원본 복귀 뒤 남았다. 실제 스토리지와 DB를 사용하고, 업무 요청은 프로세스 내부 시험 클라이언트에서 보냈다. 복귀 제어는 시험 소유자의 SQL을 사용했다. 동일 경로의 운영 승인과 클라우드 장애 시험은 별도다.
+
+관련 시험 3개가 통과했고 DB·Versity 컨테이너·볼륨을 정리했다. 원문은 `local-dev-records/sova-encrypted-current-recheck-dec12-oNOwRC/qualification`에 있다. 양방향 보고서의 SHA-256은 `e3199dea44d704127ffc5761420e825f687d74ead3cb06845d36f422baf46e18`이다.
