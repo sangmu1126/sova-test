@@ -150,6 +150,8 @@ Prometheus가 성공 응답에 `warnings` 또는 `infos`를 함께 반환하면 
 
 API 등록에는 `format: focus-projection-v1`, 생성한 집계 파일의 절대경로와 출력한 SHA-256을 넣는다. 원본과 같은 범위·기간·통화·수집 시각·유효기간을 등록한다. 집계에는 원본 해시가 들어가고 응답에는 계정·행·태그가 포함되지 않는다. 집계 파일만 교체하거나 다른 테넌트에 등록하거나 유효기간만 늘리면 미확인으로 표시한다. 집계의 완전 청구·경제성·실행 권한은 계속 미확인이다.
 
+CSV의 압축 원본은 오프라인 집계 입력에 `format: focus-csv-gzip-v1`과 **압축 파일 바이트**의 SHA-256을 지정한다. 같은 명령이 압축·해제 각 64MiB와 최대 25만 행을 검사하고 기존 계정·태그·시간 조건을 적용한다. 압축 원본 해시가 다르거나, 파일이 잘렸거나, 압축 CRC나 행 검증에 실패하면 집계 파일을 발행하지 않는다. API에는 집계 결과를 등록한다. 각 공급자에서 선택 열과 문자열로 변환한 태그를 포함하는 CSV를 준비해야 한다. [AWS 내보내기 파일](https://docs.aws.amazon.com/cur/latest/userguide/dataexports-export-delivery.html) · [BigQuery 내보내기](https://docs.cloud.google.com/bigquery/docs/exporting-data) · [Azure 비용 내보내기](https://learn.microsoft.com/en-us/azure/cost-management-billing/costs/tutorial-improved-exports)
+
 2026-12-07에는 세 공급자 형식의 합성 파일을 각각 12만 행으로 생성해 실제 CLI에서 처리했다. 각 파일의 2만 4천 행이 대상 앱에 귀속됐고 등록된 통화별 합계를 정확히 맞췄다. 원본 읽기·컴파일은 약 3.5–5.0초, 약 600바이트의 집계 조회는 0.8–4.6ms였다. 다른 테넌트의 조회 거부와 합성 원본 제거를 확인했다. 원문 계정의 청구 검증은 별도다. 기록은 `local-dev-records/sova-focus-projection-20261207-b`에 있다.
 
 2026-12-12에는 이전 개인 GCP 시험에서 사용한 프로젝트의 활성 상태와 결제 연결을 읽기 전용으로 확인했다. 그 프로젝트에서 조회 가능한 BigQuery 데이터셋은 0개였다. 다른 프로젝트에 위치하거나 현재 신원에 보이지 않는 내보내기는 확인 범위 밖이다. SQL 실행·청구액 조회·데이터셋 생성은 없었다. 이 환경의 귀속 비용은 미확인으로 유지한다. 원문은 `local-dev-records/sova-gcp-billing-metadata-dec12-jHVrMd`이며 보고서 SHA-256은 `a796eeb852fd5cb7919764032a0c72a18ddda6849cda37b4ab8d1a7e3dec3afc`다. [Google Cloud 결제 상태](https://docs.cloud.google.com/billing/docs/how-to/verify-billing-enabled) · [FOCUS 내보내기 위치](https://docs.cloud.google.com/billing/docs/how-to/export-data-bigquery-tables/focus-export)
