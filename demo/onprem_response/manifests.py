@@ -73,6 +73,29 @@ def names(run_id):
     return {side: f"sova-wr-{run_id}-{side}" for side in ("blue", "green", "probe")}
 
 
+def scoped_isolation(namespace, run_id, application, component, source_uid):
+    if component not in ("api", "worker") or not isinstance(source_uid, str) or not source_uid:
+        raise ValueError("One registered source component required")
+    return {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {
+            "name": "isolate-" + component,
+            "namespace": namespace,
+            "labels": {"sova.io/trial": run_id},
+            "annotations": {"sova.io/incident": run_id, "sova.io/source-uid": source_uid},
+        },
+        "spec": {
+            "podSelector": {"matchLabels": {
+                "app.kubernetes.io/name": component, "app.kubernetes.io/part-of": application,
+            }},
+            "policyTypes": ["Ingress", "Egress"],
+            "ingress": [],
+            "egress": [],
+        },
+    }
+
+
 def manifests(run_id, image):
     validate_names(run_id, image)
     ns = names(run_id)

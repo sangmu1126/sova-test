@@ -35,6 +35,7 @@ from sova_security.domain.signed_evidence import evidence_document
 from .controls import read
 from .egress import EgressProbe
 from .expanded_fixture import expanded_manifests
+from .manifests import scoped_isolation
 from .terminal import ProxyRoutes, TerminalTrial
 from .trial import atomic_json, now
 
@@ -534,30 +535,9 @@ class IncidentTrial(TerminalTrial):
         return result
 
     def policy(self, component):
-        return {
-            "apiVersion": "networking.k8s.io/v1",
-            "kind": "NetworkPolicy",
-            "metadata": {
-                "name": "isolate-" + component,
-                "namespace": self.ns["blue"],
-                "labels": {"sova.io/trial": self.run_id},
-                "annotations": {
-                    "sova.io/incident": self.run_id,
-                    "sova.io/source-uid": self.artifacts["blue", component]["uid"],
-                },
-            },
-            "spec": {
-                "podSelector": {
-                    "matchLabels": {
-                        "app.kubernetes.io/name": component,
-                        "app.kubernetes.io/part-of": self.app,
-                    }
-                },
-                "policyTypes": ["Ingress", "Egress"],
-                "ingress": [],
-                "egress": [],
-            },
-        }
+        return scoped_isolation(
+            self.ns["blue"], self.run_id, self.app, component, self.artifacts["blue", component]["uid"],
+        )
 
     def policy_matches(self, component, observed):
         expected = self.policy(component)
