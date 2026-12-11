@@ -221,7 +221,7 @@ def main(argv=None):
                         choices=("intake", "intake-status", "authority", "journey", "history", "ai-upgrade", "ai-model",
                                  "core", "scanned-runtime", "platform-sessions", "platform-exit", "recovery",
                                  "alert-delivery", "independence", "attachment-rotation", "ai-transport",
-                                 "consultation", "consultation-transition", "program"),
+                                 "consultation", "consultation-transition", "program", "collector"),
                         default="intake")
     parser.add_argument("--split-status-pool", action="store_true",
                         help="Reserve four admission and four status connections instead of sharing eight")
@@ -292,20 +292,24 @@ def main(argv=None):
         tests = ("tests/integration/test_hosted_ai_text.py", "tests/unit/test_ai_local_route.py")
         selector = ("not local_dispatch_reaches_the_registered_model_once "
                     "and not local_model_quality_for_synthetic_ticket_classification")
-    elif args.suite == "alert-delivery":
+    elif args.suite in ("alert-delivery", "collector"):
         if (not args.alert_runtime or not args.alert_runtime.is_file()
                 or os.environ.get("DOCKER_CONTEXT") != "desktop-linux"):
-            parser.error("Alert delivery requires a local Docker context and exact runtime image registrations")
+            parser.error("Observability qualification requires local Docker and exact runtime image registrations")
         bindings = json.loads(args.alert_runtime.read_text())
         if (type(bindings) is not dict or set(bindings) != {"prometheus", "alertmanager", "haproxy", "python", "collector"}
                 or any(type(value) is not str or not re.fullmatch(r"(?:[a-z0-9./_-]+@)?sha256:[0-9a-f]{64}", value)
                        for value in bindings.values())):
-            parser.error("Alert delivery requires all five pinned local images")
-        tests, selector, suite_timeout = (("tests/integration/test_otel_collector_runtime.py",),
-                                          "test_actual_database_login_failure_alerts or test_actual_attachment_unavailability_alerts",
-                                          720)
-        suite_env = {"DOCKER_CONTEXT": "desktop-linux", "SOVA_TEST_COLLECTOR": "1",
-                     "SOVA_TEST_LOCAL_ALERT_RUNTIME": str(args.alert_runtime.resolve())}
+            parser.error("Observability qualification requires all five pinned local image registrations")
+        tests, suite_timeout = ("tests/integration/test_otel_collector_runtime.py",), 720
+        suite_env = {"DOCKER_CONTEXT": "desktop-linux", "SOVA_TEST_COLLECTOR": "1"}
+        if args.suite == "collector":
+            selector = "test_real_collector_tls_auth_scope_and_minimal_projection"
+            suite_env.update(SOVA_TEST_COLLECTOR_IMAGE=bindings["collector"],
+                             SOVA_TEST_PROMETHEUS_IMAGE=bindings["prometheus"], SOVA_TEST_OTLP_POSTGRES="1")
+        else:
+            selector = "test_actual_database_login_failure_alerts or test_actual_attachment_unavailability_alerts"
+            suite_env["SOVA_TEST_LOCAL_ALERT_RUNTIME"] = str(args.alert_runtime.resolve())
     elif args.suite == "platform-exit":
         tests, selector, suite_timeout = ("tests/integration/test_platform_exit.py",), None, 660
         keys = ("SOVA_TEST_KUBECONFIG", "SOVA_TEST_KUBE_CONTEXT", "SOVA_TEST_KEYCLOAK_URLS",
@@ -470,7 +474,7 @@ def main(argv=None):
             "src/sova/adapters/ai_text_routes.py", "src/sova/service/ai_text.py",
             "tests/postgres_fixtures.py", "tests/ai_quality_samples.py",
         ))
-    if args.suite == "alert-delivery":
+    if args.suite in ("alert-delivery", "collector"):
         sources.extend(repo / "tests" / path for path in (
             "postgres_fixtures.py", "qualification_alert_delivery.py", "qualification_alert_receiver.py",
             "integration/otel_metrics_backend.py",
@@ -656,6 +660,15 @@ def main(argv=None):
             report["passed"] = report["passed"] and set(receipts) == {"database", "attachment"}
             if sha256(args.alert_runtime.read_bytes()).hexdigest() != report["alert_runtime_sha256"]:
                 report["passed"] = False
+        if args.suite == "collector" and report["passed"]:
+            receipts = ("sampled-metric-restart.json", "collector-credential-rotation.json",
+                        "collector-persisted-health.json")
+            report["collector_receipts_sha256"] = {
+                name: sha256((output / name).read_bytes()).hexdigest() for name in receipts if (output / name).is_file()
+            }
+            report["passed"] = (counts["tests"] == 2 and counts["skipped"] == 0
+                                and len(report["collector_receipts_sha256"]) == len(receipts)
+                                and sha256(args.alert_runtime.read_bytes()).hexdigest() == report["alert_runtime_sha256"])
         if args.suite == "ai-model":
             evidence = output / "local-model-dispatch.json"
             report["passed"] = report["passed"] and evidence.is_file()

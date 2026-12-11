@@ -98,3 +98,6 @@ def prometheus_runtime(docker, session, tmp_path, image):
     finally:
         docker("rm", "-f", run_id, check=False)
         docker("volume", "rm", volume, check=False)
+        label = "label=io.sova.fixture=" + run_id
+        assert not docker("ps", "-aq", "--filter", label).stdout.strip()
+        assert not docker("volume", "ls", "-q", "--filter", label).stdout.strip()

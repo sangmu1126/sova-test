@@ -450,6 +450,7 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
     name = "sova-otel-test-" + uuid4().hex[:12]
     common = [
         "--pull", "never",
+        "--label", "io.sova.owner=" + name,
         "--user",
         str(os.getuid()),
         "--read-only",
@@ -889,6 +890,13 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
                 ]
                 target_history = reader.recent_health(target.scope, target.deployment_digest, now=datetime.now(UTC))
                 assert len(target_history["events"]) == 1 and not history["authorizes_execution"]
+                if artifacts := os.environ.get("SOVA_TEST_QUALIFICATION_ARTIFACTS"):
+                    (Path(artifacts) / "collector-persisted-health.json").write_text(json.dumps({
+                        "source_events": [{"event": row["event"], "correlation": row["correlation"]}
+                                          for row in current],
+                        "destination_events": len(target_history["events"]),
+                        "authorizes_execution": False,
+                    }) + "\n")
     finally:
         try:
             docker("rm", "-f", name, name + "-validate", check=False)
@@ -898,3 +906,4 @@ def test_real_collector_tls_auth_scope_and_minimal_projection(tmp_path, operatio
             server.server_close()
             thread.join(timeout=3)
             session.close()
+        assert not docker("ps", "-aq", "--filter", "label=io.sova.owner=" + name).stdout.strip()
