@@ -3,7 +3,7 @@ CREATE OR REPLACE FUNCTION sova_order_intake.admitted_scope(dispatch boolean)
 RETURNS TABLE (tenant_id text, run_id text) LANGUAGE sql STABLE SECURITY DEFINER
 SET search_path = pg_catalog AS $function$
     SELECT r.tenant_id, r.run_id FROM sova_order_intake.run_roles r
-    WHERE r.role_name=session_user AND r.role_oid=to_regrole(session_user)::oid
+    WHERE r.role_name=session_user AND r.role_oid=to_regrole(quote_ident(session_user))::oid
       AND (NOT dispatch OR r.can_dispatch)
 $function$;
 REVOKE ALL ON FUNCTION sova_order_intake.admitted_scope(boolean) FROM PUBLIC;

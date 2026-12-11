@@ -56,8 +56,8 @@ def intake_roles(postgres_database, tmp_path):
         install_order_intake(admin)
 
     def create(tenant, run, *, dispatch=False, capacity=50, window=120, pool_connections=0,
-               status_pool_connections=0):
-        role = "intake_" + uuid4().hex
+               status_pool_connections=0, role_prefix="intake_"):
+        role = role_prefix + uuid4().hex
         password = uuid4().hex
         with psycopg.connect(dsn, autocommit=True) as admin:
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN NOINHERIT PASSWORD {}").format(
@@ -107,6 +107,21 @@ def test_pooled_intake_checks_revocation_on_the_existing_session(intake_roles, p
         store.accept(OrderIntent("test", "customer-a", "after-revocation", "17.00"))
     with store.connect() as conn:
         assert conn.execute("SELECT pg_backend_pid()").fetchone()[0] == original
+
+
+def test_role_binding_preserves_the_case_of_registered_logins(intake_roles):
+    tenant, run = "intake-case", uuid4().hex
+    writer, _ = intake_roles(tenant, run, role_prefix="Intake_")
+    dispatcher, _ = intake_roles(tenant, run, dispatch=True, role_prefix="Dispatch_")
+    other, _ = intake_roles(tenant, uuid4().hex, role_prefix="Other_")
+    with writer.connect() as conn:
+        assert conn.execute("SELECT sova_order_intake.run_allowed(%s,%s,false)", (tenant, run)).fetchone() == (True,)
+
+    accepted = writer.accept(OrderIntent("case", "buyer", "before", "12.00"))
+    receipt = UUID(hex=accepted["acceptance_id"])
+    assert writer.status(receipt, "buyer") == accepted
+    assert other.status(receipt, "buyer") is None
+    assert dispatcher.claim().acceptance_id == receipt
 
 
 def test_status_pool_saturation_does_not_consume_an_admission_connection(intake_roles, postgres_database):

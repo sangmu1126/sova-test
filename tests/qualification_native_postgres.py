@@ -249,9 +249,9 @@ def main(argv=None):
         tests = ("tests/integration/test_order_intake.py",)
         selector = ("logical-independent-servers or status_pool_saturation or pooled_intake_checks "
                     "or role_bound_durable_intake or status_batch or conflicting_role_defaults "
-                    "or scope_policy_upgrade or http_accepts_while or restart_recovers")
+                    "or scope_policy_upgrade or preserves_the_case or http_accepts_while or restart_recovers")
     elif args.suite == "intake-status":
-        tests, selector = ("tests/integration/test_order_intake.py",), "status_batch or scope_policy_upgrade"
+        tests, selector = ("tests/integration/test_order_intake.py",), "status_batch or scope_policy_upgrade or preserves_the_case"
     elif args.suite == "consultation":
         tests, selector = ("tests/integration/test_consultation_workload.py",
                            "tests/integration/test_consultation_management.py"), None

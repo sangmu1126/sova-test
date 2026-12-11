@@ -15,7 +15,7 @@ CREATE OR REPLACE FUNCTION sova_order_intake.run_allowed(tenant text, run text, 
 RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER
 SET search_path = pg_catalog AS $function$
     SELECT EXISTS (SELECT 1 FROM sova_order_intake.run_roles r
-                   WHERE r.role_name=session_user AND r.role_oid=to_regrole(session_user)::oid
+                   WHERE r.role_name=session_user AND r.role_oid=to_regrole(quote_ident(session_user))::oid
                      AND r.tenant_id=tenant AND r.run_id=run
                      AND (NOT dispatch OR r.can_dispatch))
 $function$;
