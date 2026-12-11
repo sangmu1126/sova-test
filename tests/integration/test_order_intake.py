@@ -467,6 +467,9 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
     waits = [timings[key]["completion_wait_ms"] for key in settled]
     first_valid = sum(item["attempt_statuses"][0] in (200, 202) for item in timings.values())
     max_launch_delay = max((item["launch_delay_ms"] for item in timings.values()), default=None)
+    uploads = [item["first_upload_delay_ms"] for item in timings.values() if item["first_upload_delay_ms"] is not None]
+    max_upload_delay = max(uploads, default=None)
+    on_time_uploads = sum(delay <= interval * 1000 for delay in uploads)
     rejected_attempts = Counter(str(code) if code is not None else "transport"
                                 for item in timings.values() for code in item["attempt_statuses"] if code not in (200, 202))
     pooled_workers = sum(
@@ -479,7 +482,11 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
                "separate_client_process": separate_client,
                "client_processes": client_count if separate_client else 0,
                "maximum_schedule_delay_ms": max_launch_delay,
-               "offered_schedule_met": len(timings) == count and max_launch_delay <= interval * 1000,
+               "first_attempt_uploads_observed": len(uploads),
+               "first_attempt_uploads_within_interval": on_time_uploads,
+               "maximum_first_upload_delay_ms": max_upload_delay,
+               "offered_schedule_met": (len(timings) == on_time_uploads == count
+                                        and max_launch_delay <= interval * 1000),
                "intake_db_connections_opened": intake_stats.get("connections_num"),
                "intake_db_pool_requests": intake_stats.get("requests_num"),
                "separate_status_pool": split_status,

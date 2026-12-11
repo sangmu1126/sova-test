@@ -31,11 +31,21 @@ async def observe_intake(entry, *, tls, headers, count, interval, accepted, conf
             key = f"cutover-{number:03d}"
             statuses, refused = [], []
             admitted = None
+            first_sent_at = None
+
+            async def trace_first_upload(event, _details):
+                nonlocal first_sent_at
+                if first_sent_at is None and event in (
+                    "http11.send_request_body.complete", "http2.send_request_body.complete",
+                ):
+                    first_sent_at = loop.time()
+
             for attempt in range(3):
                 try:
                     response = await writer.post(
                         entry + "/order-intake", headers=headers | {"idempotency-key": key},
                         json={"customer": "load-test", "amount": "12.34"},
+                        extensions={"trace": trace_first_upload} if attempt == 0 else None,
                     )
                     statuses.append(response.status_code)
                     if response.status_code in (200, 202):
@@ -58,7 +68,9 @@ async def observe_intake(entry, *, tls, headers, count, interval, accepted, conf
                     await asyncio.sleep(paused + (number % 11) / 50)
             timing = {
                 "accepted": admitted is not None, "attempt_statuses": statuses, "refusals": refused,
-                "launch_delay_ms": round(max(0, (started - offered_at) * 1000), 2),
+                "launch_delay_ms": max(0, (started - offered_at) * 1000),
+                "first_upload_delay_ms": (max(0, (first_sent_at - offered_at) * 1000)
+                                          if first_sent_at is not None else None),
             }
             timings[key] = timing
             if admitted is None:
