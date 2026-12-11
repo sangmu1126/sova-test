@@ -38,6 +38,11 @@ def replication_connection(dsn, role, application_name, password, root_ca):
     from psycopg.conninfo import conninfo_to_dict
 
     values = conninfo_to_dict(dsn)
+    tls = {"sslrootcert": root_ca}
+    if os.environ.get("SOVA_TEST_NATIVE_CONSULTATION_REPLICATION") == "1":
+        # Both run-owned clusters use a separate private CA. The local server
+        # process reads the publisher's client pair and CA from the same host.
+        tls = {name: values[name] for name in ("sslrootcert", "sslcert", "sslkey")}
     return make_conninfo(
         host="localhost",
         hostaddr="127.0.0.1",
@@ -46,8 +51,8 @@ def replication_connection(dsn, role, application_name, password, root_ca):
         user=role,
         password=password,
         sslmode="verify-full",
-        sslrootcert=root_ca,
         application_name=application_name,
+        **tls,
     )
 
 

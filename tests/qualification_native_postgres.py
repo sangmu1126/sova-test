@@ -100,7 +100,10 @@ def start(root, side, stack, *, pg, output, env, stopped, transport_denials):
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
-    label = "sova-persistence-test" if side == "control" else f"sova-intake-{side}"
+    label, database = {
+        "control": ("sova-persistence-test", "sova_test"),
+        "consultation-target": ("sova-persistence-target-test", "sova_target_test"),
+    }.get(side, (f"sova-intake-{side}", None))
     options = {
         "listen_addresses": "127.0.0.1",
         "port": str(port),
@@ -159,9 +162,9 @@ def start(root, side, stack, *, pg, output, env, stopped, transport_denials):
                 assert admin.execute("SELECT current_setting('fsync')").fetchone() == (
                     "on",
                 )
-                if side == "control":
-                    admin.execute("CREATE DATABASE sova_test")
-                    params["dbname"] = "sova_test"
+                if database is not None:
+                    admin.execute(psycopg.sql.SQL("CREATE DATABASE {}").format(psycopg.sql.Identifier(database)))
+                    params["dbname"] = database
                 break
         except psycopg.OperationalError:
             if monotonic() >= deadline:
@@ -217,7 +220,8 @@ def main(argv=None):
     parser.add_argument("--suite",
                         choices=("intake", "intake-status", "authority", "journey", "ai-upgrade", "ai-model",
                                  "core", "scanned-runtime", "platform-sessions", "platform-exit", "recovery",
-                                "alert-delivery", "independence", "attachment-rotation", "ai-transport", "consultation"),
+                                 "alert-delivery", "independence", "attachment-rotation", "ai-transport",
+                                 "consultation", "consultation-transition"),
                         default="intake")
     parser.add_argument("--split-status-pool", action="store_true",
                         help="Reserve four admission and four status connections instead of sharing eight")
@@ -265,7 +269,7 @@ def main(argv=None):
             "tests/unit/test_handoff_readiness.py",
         )
         selector = None
-    elif args.suite == "attachment-rotation":
+    elif args.suite in ("attachment-rotation", "consultation-transition"):
         keys = ("SOVA_TEST_S3_ENDPOINTS", "SOVA_TEST_S3_ROOT", "SOVA_TEST_S3_WRITERS",
                 "SOVA_TEST_OPENBAO_BINARY")
         suite_env = {key: os.environ.get(key, "") for key in keys}
@@ -273,14 +277,17 @@ def main(argv=None):
         if (not all(suite_env.values()) or not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", suite_env[keys[0]])
                 or not openbao.is_absolute() or not openbao.is_file()
                 or not re.fullmatch(r"[a-f0-9]{64}", args.openbao_sha256 or "")):
-            parser.error("Attachment rotation requires a run-owned loopback store and pinned native OpenBao")
+            parser.error("Encrypted attachment tests require a run-owned loopback store and pinned native OpenBao")
         with openbao.open("rb") as executable:
             if file_digest(executable, "sha256").hexdigest() != args.openbao_sha256:
                 parser.error("OpenBao binary differs from the qualification pin")
         suite_env["SOVA_TEST_AGENT_MTLS"] = "1"
-        tests = ("tests/integration/test_onprem_object_encryption.py",)
-        selector, suite_timeout = ("storage_credentials_rotate_without_restarting or "
-                                   "consultation_attachment_api_remains_usable"), 420
+        if args.suite == "attachment-rotation":
+            tests = ("tests/integration/test_onprem_object_encryption.py",)
+            selector, suite_timeout = ("storage_credentials_rotate_without_restarting or "
+                                       "consultation_attachment_api_remains_usable"), 420
+        else:
+            tests, selector, suite_timeout = ("tests/integration/test_consultation_data_transition.py",), None, 420
     elif args.suite == "ai-transport":
         tests = ("tests/integration/test_hosted_ai_text.py", "tests/unit/test_ai_local_route.py")
         selector = ("not local_dispatch_reaches_the_registered_model_once "
@@ -433,6 +440,14 @@ def main(argv=None):
     if args.suite == "consultation":
         sources.extend(sorted((repo / "examples/consultation").glob("*.py")))
         sources.append(repo / "tests/postgres_fixtures.py")
+    if args.suite == "consultation-transition":
+        report["openbao_sha256"] = args.openbao_sha256
+        sources.extend(sorted((repo / "examples/consultation").glob("*.py")))
+        sources.extend(repo / "tests" / name for name in (
+            "postgres_fixtures.py", "replication_support.py", "s3_fixtures.py",
+            "integration/test_onprem_object_encryption.py",
+        ))
+        sources.append(repo / "examples/consultation/schema.sql")
     if args.suite in ("ai-transport", "ai-model"):
         sources.extend(repo / path for path in (
             "src/sova/adapters/ai_text_routes.py", "src/sova/service/ai_text.py",
@@ -472,7 +487,10 @@ def main(argv=None):
             ExitStack() as stack,
         ):
             root = Path(temp)
-            sides = ("control", "source", "target") if args.suite == "intake" else ("control",)
+            sides = {
+                "intake": ("control", "source", "target"),
+                "consultation-transition": ("control", "consultation-target"),
+            }.get(args.suite, ("control",))
             servers = {
                 side: start(
                     root,
@@ -512,9 +530,19 @@ def main(argv=None):
                              SOVA_TEST_BATCH_INTAKE_STATUS="1" if args.batch_intake_status else "0",
                              SOVA_TEST_INTAKE_CLIENT_PROCESSES=str(intake_clients),
                              SOVA_TEST_INTAKE_LOAD_PROFILE=args.profile)
+            target_monitor = None
+            if args.suite == "consultation-transition":
+                target = servers["consultation-target"]
+                local.update(SOVA_TEST_SECOND_POSTGRES_DSN=target,
+                             SOVA_TEST_POSTGRES_TLS_ROOT=str(root / "control"),
+                             SOVA_TEST_NATIVE_CONSULTATION_REPLICATION="1")
             monitor = ClockWatch(servers["control"])
             monitor.start()
             try:
+                if args.suite == "consultation-transition":
+                    observer = ClockWatch(target)
+                    observer.start()
+                    target_monitor = observer
                 with (output / "pytest.log").open("w") as log:
                     test = [
                         sys.executable,
@@ -530,7 +558,11 @@ def main(argv=None):
                     ]
                     report["pytest_exit_code"] = run_test(test, local, log, timeout=suite_timeout)
             finally:
-                report["clock_checks"] = monitor.stop()
+                try:
+                    if target_monitor is not None:
+                        report["target_clock_checks"] = target_monitor.stop()
+                finally:
+                    report["clock_checks"] = monitor.stop()
         report["database_files_removed"] = not root.exists()
         result_file = output / "results.xml"
         test_fields = ("tests", "skipped", "failures", "errors")
@@ -567,6 +599,12 @@ def main(argv=None):
                                     and recorded["profiles"].get("PROVIDER_EXIT_VERIFIED") == "UNKNOWN"
                                     and recorded.get("observation", {}).get("platform_rechecked") is True)
                 report["platform_exit_sha256"] = sha256(evidence.read_bytes()).hexdigest()
+        if args.suite == "consultation-transition":
+            evidence = output / "encrypted-consultation-transition.json"
+            report["passed"] = (report["passed"] and counts == {"tests": 3, "skipped": 0, "failures": 0, "errors": 0}
+                                and report["target_clock_checks"]["passed"] and evidence.is_file())
+            if evidence.is_file():
+                report["encrypted_consultation_transition_sha256"] = sha256(evidence.read_bytes()).hexdigest()
         if args.suite == "alert-delivery":
             receipts = {}
             for key, label in (("database", "application"), ("attachment", "attachment")):
