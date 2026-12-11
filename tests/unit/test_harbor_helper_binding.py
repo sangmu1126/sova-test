@@ -21,12 +21,21 @@ NOW = datetime(2026, 11, 20, tzinfo=UTC)
 def files(tmp_path):
     image = "sha256:" + "a" * 64
     scan = {
+        "SchemaVersion": 2,
+        "Trivy": {"Version": "0.76.2"},
         "ArtifactType": "container_image",
         "Metadata": {"ImageID": image, "DiffIDs": ["sha256:" + "b" * 64]},
-        "Results": [{"Target": "os"}],
+        "Results": [
+            {"Class": "os-pkgs", "Type": "alpine", "Target": "os",
+             "Packages": [{"Name": name, "Version": "1.2-r1"} for name in ("busybox", "libcrypto3", "libssl3")]},
+            {"Class": "lang-pkgs", "Type": "gobinary", "Target": "bin/gost", "Packages": [
+                {"Name": name, "Version": "v1.2.3"}
+                for name in ("stdlib", "golang.org/x/net", "github.com/klauspost/compress")]},
+        ],
         "CreatedAt": NOW.isoformat(),
     }
     db = {
+        "Version": 2,
         "UpdatedAt": (NOW - timedelta(hours=1)).isoformat(),
         "NextUpdate": (NOW + timedelta(hours=23)).isoformat(),
     }
@@ -65,12 +74,33 @@ def test_exact_helper_receipts_and_actual_layers_match(tmp_path):
         "public",
         "future",
         "long_db",
+        "missing_os_packages",
+        "missing_binary",
+        "duplicate_package_source",
+        "modified_finding",
+        "unknown_finding",
+        "scanner_error",
+        "old_db_schema",
     ],
 )
 def test_helper_never_substitutes_unqualified_image(tmp_path, change):
     path, config, scan, db, actual = files(tmp_path)
     if change == "finding":
         scan["Results"][0]["Vulnerabilities"] = [{"Severity": "HIGH"}]
+    if change == "unknown_finding":
+        scan["Results"][1]["Vulnerabilities"] = [{"Severity": "UNKNOWN"}]
+    if change == "modified_finding":
+        scan["Results"][1]["ModifiedFindings"] = [{"Status": "ignored"}]
+    if change == "missing_os_packages":
+        scan["Results"][0]["Packages"] = []
+    if change == "missing_binary":
+        scan["Results"].pop()
+    if change == "duplicate_package_source":
+        scan["Results"][1] = scan["Results"][0].copy()
+    if change == "scanner_error":
+        scan["Errors"] = ["incomplete scan"]
+    if change == "old_db_schema":
+        db["Version"] = 1
     if change == "identity":
         actual["Id"] = "sha256:" + "c" * 64
     if change == "layer":

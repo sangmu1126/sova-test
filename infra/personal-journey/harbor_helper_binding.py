@@ -10,6 +10,38 @@ from sova.domain.contracts import ContractError, utc
 from sova.domain.json_documents import json_document
 
 
+def _require_complete_clean_inventory(scan, image_id):
+    metadata, rows, scanner = scan.get("Metadata"), scan.get("Results"), scan.get("Trivy")
+    if (
+        scan.get("SchemaVersion") != 2
+        or scan.get("ArtifactType") != "container_image"
+        or scan.get("Errors")
+        or type(scanner) is not dict
+        or not re.fullmatch(r"0\.[0-9]+\.[0-9]+", str(scanner.get("Version", "")))
+        or type(metadata) is not dict
+        or metadata.get("ImageID") != image_id
+        or type(rows) is not list
+        or len(rows) != 2
+    ):
+        raise ContractError("Helper scan must include both complete package inventories")
+    required = {
+        ("os-pkgs", "alpine"): {"busybox", "libcrypto3", "libssl3"},
+        ("lang-pkgs", "gobinary"): {"stdlib", "golang.org/x/net", "github.com/klauspost/compress"},
+    }
+    for row in rows:
+        if type(row) is not dict or type(row.get("Packages")) is not list:
+            raise ContractError("Helper scan must include both complete package inventories")
+        group = (row.get("Class"), row.get("Type"))
+        if all(type(value) is str for value in group) and group in required:
+            packages = {item["Name"] for item in row["Packages"] if type(item) is dict
+                        and type(item.get("Name")) is str and type(item.get("Version")) is str and item["Version"]}
+            if required[group] <= packages and (group[1] != "gobinary" or row.get("Target") == "bin/gost"):
+                required.pop(group)
+                if not any(row.get(field) for field in ("Vulnerabilities", "ModifiedFindings", "ExperimentalModifiedFindings")):
+                    continue
+        raise ContractError("Helper scan includes incomplete, modified or vulnerable findings")
+
+
 def qualified_helper(path, image_inspect, *, now=None):
     now = utc(now or datetime.now(UTC))
     config = json_document(private_text(path), 65536)
@@ -44,18 +76,16 @@ def qualified_helper(path, image_inspect, *, now=None):
             raise ContractError("Helper inspection receipt changed")
         records[kind] = json_document(raw, 4 << 20)
     scan, db = records["scan"], records["database"]
-    if (
-        scan.get("ArtifactType") != "container_image"
-        or scan.get("Metadata", {}).get("ImageID") != config["image_id"]
-        or not scan.get("Results")
-        or any(row.get("Vulnerabilities") for row in scan["Results"])
-    ):
-        raise ContractError("Helper image has unqualified or vulnerable scan results")
-    created = utc(datetime.fromisoformat(scan["CreatedAt"]))
-    updated = utc(datetime.fromisoformat(db["UpdatedAt"].replace("Z", "+00:00")))
-    next_update = utc(datetime.fromisoformat(db["NextUpdate"].replace("Z", "+00:00")))
+    _require_complete_clean_inventory(scan, config["image_id"])
+    try:
+        created = utc(datetime.fromisoformat(scan["CreatedAt"]))
+        updated = utc(datetime.fromisoformat(db["UpdatedAt"]))
+        next_update = utc(datetime.fromisoformat(db["NextUpdate"]))
+    except (KeyError, TypeError, ValueError):
+        raise ContractError("Valid helper scan and database timestamps required") from None
     if not (
-        updated <= created <= now < next_update
+        db.get("Version") == 2
+        and updated <= created <= now < next_update
         and next_update - updated <= timedelta(hours=48)
         and now - created <= timedelta(hours=24)
     ):
