@@ -371,7 +371,7 @@ def unavailable_reason(error):
     code = error.args[0] if isinstance(error, ObjectUnavailable) and error.args else None
     if isinstance(code, str) and code in {
         "transit_credential_invalid", "transit_denied", "transit_unavailable", "transit_invalid_reply",
-        "transit_timeout", "transit_transport", "transit_tls", "transit_tls_peer_identity",
+        "transit_timeout", "transit_transport", "transit_tls", "transit_tls_peer_identity", "transit_ca_unavailable",
         "transit_tls_client_rejected", "transit_tls_interrupted", "transit_tls_peer_error",
         "transit_credential_unavailable", "transit_client_identity_unavailable",
         "s3_write_denied", "s3_write_unavailable", "s3_write_transport", "s3_write_unconfirmed", "s3_write_tls",
@@ -869,6 +869,61 @@ def test_real_ciphertext_scope_rotation_and_token_revocation(protected_store, tr
     assert expected not in audit_bytes
     assert base64.b64encode(expected) not in audit_bytes
     assert token.encode() not in audit_bytes
+
+
+def test_transit_server_ca_rotates_for_an_existing_token_authenticated_client(tmp_path):
+    from qualification_postgres import certificates
+
+    first, following = tmp_path / "first", tmp_path / "following"
+    for directory in (first, following):
+        directory.mkdir(mode=0o700)
+        certificates(directory)
+    bundle, next_bundle = tmp_path / "trusted-ca.pem", tmp_path / "next-ca.pem"
+    bundle.write_bytes((first / "ca.pem").read_bytes())
+    token = tmp_path / "fixture.token"
+    token.touch(mode=0o600)
+    token.write_text("not-a-real-transit-token")
+    requests = []
+
+    class TransitTransportFixture(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append(self.path)
+            body = b'{"data":{"ciphertext":"vault:v1:YQ=="}}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), TransitTransportFixture) as server:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(first / "server/server.pem", first / "server/server-key.pem")
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        serving = Thread(target=server.serve_forever, daemon=True)
+        serving.start()
+        try:
+            cipher = TransitCipher(endpoint=f"https://127.0.0.1:{server.server_port}", ca_file=bundle,
+                                  token_file=token, mount=MOUNT, key=KEY, scope=SCOPE)
+            attachment = str(uuid4())
+            assert cipher.encrypt(attachment, b"synthetic") == b"vault:v1:YQ=="
+            tls.load_cert_chain(following / "server/server.pem", following / "server/server-key.pem")
+            with pytest.raises(ObjectUnavailable, match="^transit_tls_peer_identity$"):
+                cipher.encrypt(attachment, b"synthetic")
+            assert len(requests) == 1
+            next_bundle.write_bytes((following / "ca.pem").read_bytes())
+            next_bundle.replace(bundle)
+            assert cipher.encrypt(attachment, b"synthetic") == b"vault:v1:YQ=="
+            bundle.unlink()
+            with pytest.raises(ObjectUnavailable, match="^transit_ca_unavailable$"):
+                cipher.encrypt(attachment, b"synthetic")
+            assert requests == [f"/v1/{MOUNT}/encrypt/{KEY}"] * 2
+        finally:
+            server.shutdown()
+            serving.join(timeout=3)
+            assert not serving.is_alive()
 
 
 def test_unauthorized_storage_principal_and_wrong_cert_hostname(

@@ -73,15 +73,17 @@ class TransitCipher:
         self._ca_file = private_ca(ca_file)
         self._client_pem_file = client_pem_file
         self._host, self._port = origin.hostname, origin.port
-        initial_context = self._context()
-        self._tls = initial_context if client_pem_file is None else None
+        self._context()
         self._token_file = token_file
         self._mount, self._key, self._scope = mount, key, scope
 
     def _context(self):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
-        context.load_verify_locations(cafile=self._ca_file)
+        try:
+            context.load_verify_locations(cafile=self._ca_file)
+        except (OSError, ValueError):
+            raise ObjectUnavailable("transit_ca_unavailable") from None
         if self._client_pem_file is not None:
             # OpenSSL reads the certificate and key separately. Give it two
             # independent offsets. A single atomic replacement can be resolved
@@ -109,7 +111,9 @@ class TransitCipher:
         if not re.fullmatch(r"[A-Za-z0-9._-]{1,4096}", token):
             raise ObjectUnavailable("transit_credential_invalid")
         try:
-            tls = self._tls if self._tls is not None else self._context()
+            # Trust updates apply to the next connection, including guest
+            # deployments that use token authentication without a client cert.
+            tls = self._context()
         except (OSError, ValueError):
             raise ObjectUnavailable("transit_client_identity_unavailable") from None
         connection = http.client.HTTPSConnection(
