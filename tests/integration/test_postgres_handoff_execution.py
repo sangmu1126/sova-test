@@ -153,12 +153,15 @@ def test_independence_is_judged_from_signed_drills_after_completion(execution):
     """AT-35/36: handoff completion alone is not independence; signed drill
     results on the same producer channel decide each level."""
     x = execution
+    drills = x["readiness"].obligations(x["revision"], x["plan"])
+    for o in drills:
+        x["prove"](o.obligation_id, obligation=o)
     for op in x["ops"]:
         run_step(x, op)
     before = x["readiness"].assess(x["revision"], x["plan"])
     assert before["handoff_state"] == "HANDOFF_COMPLETE"
     assert before["levels"]["PROVIDER_EXIT_VERIFIED"]["status"] == "UNKNOWN"
-    drills = x["readiness"].obligations(x["revision"], x["plan"])
+    assert before["levels"]["COMPUTE_INDEPENDENT"]["drills"][0]["reason"] == "predates_handoff_completion"
     for o in drills:
         failed = o.obligation_id == "exit.platform.customer_operates_after_revocation"
         x["prove"](o.obligation_id, VerificationResult.FAIL if failed else

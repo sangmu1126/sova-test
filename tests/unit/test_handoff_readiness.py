@@ -13,14 +13,16 @@ from sova.application.handoff_readiness import HandoffReadiness
 from sova.domain.change_impact import ChangeEvent, ChangeKind
 from sova.domain.contracts import ContractError
 from sova.domain.evidence import EvidenceRecord, VerificationResult
-from sova.domain.handoff_authority import EffectOutcome
+from sova.domain.handoff_authority import EffectOutcome, HandoffState
 from sova.domain.plan_compiler import compile_revision
 from sova.domain.plan_lowering import lower_plan
 
 
 class Store:
-    def __init__(self):
+    def __init__(self, clock):
         self.rows, self.held = {}, False
+        self.clock = clock
+        self.completed_at = None
 
     def current(self, app, unit):
         return self.rows.get((app, unit))
@@ -38,7 +40,13 @@ class Store:
 
     def transition(self, before, after, *, action, actor_id):
         self.rows[(after.application_id, after.unit_digest)] = after
+        if after.state == HandoffState.HANDOFF_COMPLETE:
+            self.completed_at = self.clock()
         return after
+
+    def handoff_completed_at(self, record):
+        assert self.current(record.application_id, record.unit_digest) == record
+        return self.completed_at
 
 
 class Claims:
@@ -72,7 +80,7 @@ def h(now):
                                at + timedelta(minutes=10), VerificationResult.PASS,
                                "observation", "a" * 64),)
 
-    store, claims = Store(), Claims()
+    store, claims = Store(lambda: clock["now"]), Claims()
     claims.rows.append((plan.application_id, plan.fingerprint, ("route", "t", "s"), "write"))
     feed, changes = memory_changes(lambda: clock["now"])
     c = HandoffCoordinator(store=store, evidence=evidence, changes=changes,
@@ -84,7 +92,7 @@ def h(now):
     c.open(revision, plan, actor_id="coordinator")
     return dict(c=c, revision=revision, plan=plan, store=store, claims=claims, feed=feed,
                 readiness=readiness, ops=json.loads(revision.canonical)["operations"],
-                tenant=world["contract"].tenant_id, now=now)
+                tenant=world["contract"].tenant_id, now=now, clock=clock)
 
 
 def view(h):
@@ -140,6 +148,7 @@ def test_after_activation_only_failback_remains(h):
 
 def test_completed_and_independent_handoff_offers_retirement_review_only(h):
     go(h)
+    h["clock"]["now"] += timedelta(seconds=2)
     v = view(h)
     assert v["commands"]["blocked_by"] == ["HANDOFF_HANDOFF_COMPLETE"]
     assert set(v["independence"]["levels"].values()) <= {"PASS", "NOT_REQUIRED"}

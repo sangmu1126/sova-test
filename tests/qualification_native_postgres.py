@@ -396,6 +396,7 @@ def main(argv=None):
         sources.extend(repo / path for path in (
             "src/sova/application/exit_readiness.py", "src/sova/domain/exit_readiness.py",
             "src/sova/service/control_plane.py", "src/sova/service/api.py",
+            "src/sova/adapters/postgres_handoff_authority.py",
             "tests/handoff_support.py", "tests/postgres_fixtures.py",
         ))
     if args.suite == "alert-delivery":

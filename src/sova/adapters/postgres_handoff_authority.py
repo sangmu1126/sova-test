@@ -291,6 +291,23 @@ class PostgresHandoffAuthority:
         return tuple((rev, action, actor, record_from_document(doc))
                      for rev, action, actor, doc in rows)
 
+    def handoff_completed_at(self, record):
+        """Timestamp of the current witnessed completion in the authority ledger."""
+        if record.state != HandoffState.HANDOFF_COMPLETE:
+            raise ContractError("A completed authority record is required")
+        with self.transaction() as conn:
+            if self._current(conn, record.application_id, record.unit_digest, lock=False) != record:
+                raise RepositoryConflict("Stale authority revision")
+            row = conn.execute(
+                """SELECT recorded_at,document FROM sova_control.handoff_authority_events
+                WHERE tenant_id=%s AND application_id=%s AND unit_digest=%s AND plan_digest=%s
+                  AND revision=%s""",
+                (self.tenant_id, record.application_id, record.unit_digest, record.plan_digest, record.revision),
+            ).fetchone()
+        if row is None or record_from_document(row[1]) != record:
+            raise ContractError("Witnessed completion event is missing or inconsistent")
+        return row[0]
+
     def rollback_hold_started(self, record):
         with self.transaction() as conn:
             if self._current(conn, record.application_id, record.unit_digest, lock=False) != record:

@@ -42,8 +42,10 @@ EXIT = {"remove": ["aws-cognito-user-pool", "source-db"],
 
 
 class Store:
-    def __init__(self):
+    def __init__(self, clock):
         self.rows = {}
+        self.clock = clock
+        self.completed_at = None
 
     def current(self, app, unit):
         return self.rows.get((app, unit))
@@ -57,7 +59,13 @@ class Store:
 
     def transition(self, before, after, *, action, actor_id):
         self.rows[(after.application_id, after.unit_digest)] = after
+        if after.state == HandoffState.HANDOFF_COMPLETE:
+            self.completed_at = self.clock()
         return after
+
+    def handoff_completed_at(self, record):
+        assert self.current(record.application_id, record.unit_digest) == record
+        return self.completed_at
 
 
 def handoff(now, identity=IDENTITY, exit=EXIT):
@@ -97,7 +105,7 @@ def handoff(now, identity=IDENTITY, exit=EXIT):
                                *extra),)
 
     feed, changes = memory_changes(lambda: clock["now"])
-    store = Store()
+    store = Store(lambda: clock["now"])
     coordinator = HandoffCoordinator(store=store, evidence=evidence, changes=changes,
                                      clock=lambda: clock["now"])
     readiness = ExitReadiness(store=store, evidence=evidence, changes=changes,
@@ -114,6 +122,7 @@ def complete(h):
             h["revision"], h["plan"], operation_id=op["operation_id"],
             outcome=EffectOutcome.EFFECT_CONFIRMED, actor_id="coordinator")
     assert record.state == HandoffState.HANDOFF_COMPLETE
+    h["clock"]["now"] += timedelta(seconds=40)
 
 
 def assess(h):
@@ -185,6 +194,7 @@ def test_identity_retirement_requires_current_pass_even_after_provider_exit(
 ):
     h = handoff(now)
     complete(h)
+    h["clock"]["now"] += timedelta(minutes=10)
     h["drills"][drill_id] = observation
     value = assess(h)
     assert value["levels"]["PROVIDER_EXIT_VERIFIED"]["status"] == "PASS"
@@ -224,11 +234,26 @@ def test_a_change_after_the_drill_invalidates_it(now):
 def test_read_window_cannot_outlive_a_current_signed_result(now):
     h = handoff(now)
     complete(h)
+    h["clock"]["now"] += timedelta(minutes=10)
     h["drills"]["IAM-10.old_issuer_rejected_after_end"] = (VerificationResult.PASS, -599)
     report = assess(h)
     assert report["valid_until"] == (h["clock"]["now"] + timedelta(seconds=1)).isoformat()
     h["drills"]["IAM-10.old_issuer_rejected_after_end"] = (VerificationResult.PASS, -1)
     assert assess(h)["valid_until"] == (h["clock"]["now"] + timedelta(seconds=15)).isoformat()
+
+
+def test_pre_handoff_signature_cannot_prove_post_handoff_independence(now):
+    h = handoff(now)
+    complete(h)
+    drill = "exit.compute.source_compute_blocked"
+    h["drills"][drill] = (VerificationResult.PASS, -40)
+    proof = assess(h)
+    level = proof["levels"]["COMPUTE_INDEPENDENT"]
+    assert level["status"] == "UNKNOWN"
+    assert level["drills"][0]["reason"] == "predates_handoff_completion"
+    assert proof["source_retirement"]["reviewable"] is False
+    h["drills"][drill] = (VerificationResult.PASS, -39)
+    assert assess(h)["levels"]["COMPUTE_INDEPENDENT"]["status"] == "PASS"
 
 
 def test_waivers_and_feed_gaps_never_prove_independence(now):

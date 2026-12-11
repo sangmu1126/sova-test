@@ -20,6 +20,7 @@ from sova.domain.evidence import (
     evaluate_gate,
 )
 from sova.domain.exit_readiness import EXIT_DRILL_KIND, DrillVerdict, assess_exit, exit_drills
+from sova.domain.handoff_authority import HandoffState
 from sova.domain.plan_compiler import PlanRevision
 from sova.domain.plans import LifecyclePlan
 
@@ -52,6 +53,8 @@ class ExitReadiness:
             plan.fingerprint, revision.digest
         ):
             raise ContractError("No authority record for this admitted plan")
+        completed_at = (utc(self.store.handoff_completed_at(record))
+                        if record.state == HandoffState.HANDOFF_COMPLETE else None)
         impact = self.changes(
             revision, plan, issued=len(doc["operations"]),
             extra_obligations=tuple((o.obligation_id, EXIT_DRILL_KIND, o.verifier_version)
@@ -59,18 +62,22 @@ class ExitReadiness:
         )
         if impact.plan_digest != plan.fingerprint:
             raise ContractError("Change impact for another plan")
-        evidence, invalidated = [], set()
+        evidence, invalidated, too_early = [], set(), set()
         for o in obligations:
             found = tuple(self.evidence(o))
-            counted = tuple(e for e in found
-                            if impact.evidence_counts(o.obligation_id, e.observed_at))
-            if found and not counted:
+            eligible = tuple(e for e in found if completed_at is None or completed_at < e.observed_at)
+            counted = tuple(e for e in eligible if impact.evidence_counts(o.obligation_id, e.observed_at))
+            if found and not eligible:
+                too_early.add(o.obligation_id)
+            elif eligible and not counted:
                 invalidated.add(o.obligation_id)
             evidence.extend(counted)
         by_id = {e.evidence_id: e for e in evidence}
         if len(by_id) != len(evidence):
             raise ContractError("Ambiguous drill evidence")
         observed_at = utc(self.clock())
+        if completed_at is not None and completed_at > observed_at:
+            raise ContractError("Handoff completion time exceeds the observation clock")
         decision = evaluate_gate(Gate.POSTFLIGHT, obligations, tuple(evidence),
                                  plan.revisions, now=observed_at)
         verdicts = {}
@@ -78,6 +85,8 @@ class ExitReadiness:
             oid, reason = d.obligation.obligation_id, d.reason
             if oid in impact.unknown_obligations:
                 reason = "change_feed_incomplete"
+            elif oid in too_early:
+                reason = "predates_handoff_completion"
             elif oid in invalidated:
                 reason = "invalidated_by_change"
             result = d.result
