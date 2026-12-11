@@ -17,7 +17,7 @@ from harbor.models.task.config import NetworkMode
 from harbor_helper_binding import qualified_helper
 
 
-HELPER = "sha256:5c287b197aa671a5c32fcf1f9653afdd38bb448f03ee63946751b005cd25f5ed"
+HELPER = "sha256:b329902e04ac092f1d39dbdf13ff8a985b925912c54d4e4e10f721adef668e12"
 
 
 def inspected():

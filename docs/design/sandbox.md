@@ -102,3 +102,11 @@ TLS PostgreSQL 등록·승인·효과 원장을 통해 전용 kind의 Deployment
 Debian의 epoch·버전·릴리스와 Python 패키지 버전을 각각 대조한다. 등록에서 빠진 패키지, 다른 이미지 레이어, 분류되지 않은 대상 또는 예외로 수정한 결과는 거부한다. 결과에는 알려지지 않은 심각도의 발견을 유지하고, 등록한 인벤토리의 검증 범위를 그대로 반영한다. 이 명령은 로컬 관측 파일을 쓰며 별도 검토·서명과 승인·배포는 기존 절차를 따른다. [Trivy 이미지 검사 옵션](https://trivy.dev/docs/latest/guide/references/configuration/cli/trivy_image/) · [Trivy 오프라인 실행](https://trivy.dev/docs/v0.56/advanced/air-gap/)
 
 로컬 ARM64 Python 이미지의 레이어에서 Debian 87개·Python 1개 패키지를 독립 추출했다. 외부 통신을 차단한 Trivy 0.76.2의 결과와 88개가 모두 일치했다. 결과에는 HIGH 55건, MEDIUM 114건, LOW 92건, UNKNOWN 12건이 포함됐다. 실제 CLI가 소유자 전용 관측 파일을 생성했고, 보고서 지문이 다른 등록은 출력 없이 거부했다. CLI 결과 지문은 `868e9afd19c576456a1d7554f3a0f97335919e2f9177756bffd65245f9c8fdf6`이다. 원문은 `local-dev-records/sova-layered-image-scan-20261208-OcT88g`에 있다.
+
+### 2026-12-12 최신 검사 DB에서 Harbor 재검증
+
+이전에 통과한 격리 헬퍼·에이전트·검증 이미지를 새 DB로 검사하자 세 이미지 각각에 HIGH 1건과 UNKNOWN 8건이 나왔다. 해당 이미지는 현재의 통과 근거로 사용하지 않았다. Go 1.27.5, `golang.org/x/net` v0.64.0, `github.com/klauspost/compress` v1.20.2 및 해석된 `golang.org/x/crypto` v0.60.0으로 GOST를 다시 빌드했다. 각 이미지에서 기존 실행 파일이 포함된 계층을 교체하고 다른 계층은 원본 해시를 유지했다. [Go 릴리스](https://go.dev/doc/devel/release#go1.27.5) · [Go 모듈 기록](https://pkg.go.dev/golang.org/x/net@v0.64.0) · [compress 릴리스](https://github.com/klauspost/compress/releases/tag/v1.20.2)
+
+세 새 이미지를 전면 네트워크 차단 상태에서 Trivy로 검사했다. 취약점 DB 갱신, 버전 조회, 익명 사용량 전송과 예외 파일을 끄고 모든 심각도를 포함했다. 세 이미지 모두 발견 0건이었다. 저장한 OCI 파일에서 사용한 config 해시, 실제 Docker가 실행하는 manifest 해시 및 레이어를 대조했다. 일부 패키지 목록만 있는 검사는 통과하지 않는다. 새 헬퍼 manifest는 `sha256:b329902e04ac092f1d39dbdf13ff8a985b925912c54d4e4e10f721adef668e12`다.
+
+이 헬퍼와 각각 다른 에이전트·검증 이미지로 Harbor 작업을 실행했다. 폐쇄된 게스트는 이전에 기록한 실제 로컬 모델 제안을 사용해 제한된 시험 파일을 바꿨다. 별도 검증기 결과는 1.0, 실행 예외는 0건이었고 시험 컨테이너와 네트워크는 제거했다. 격리된 HOME에 Docker Compose 플러그인이 없어 중단된 첫 실행도 보존했다. 플러그인만 연결한 새 실행이 통과했다. 성공한 실행의 SHA-256은 `c617b8e2b30edb7dead7a9f70e5c8430abcbc8e6fa4592b2c9bc5654cf22b185`다. 검사·이미지·실행 원문은 `local-dev-records/sova-harbor-refresh-dec12-BVRIUL`에 있다. 이번 재검증에는 새 모델 호출과 고객 배포가 포함되지 않았다.
