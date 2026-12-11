@@ -150,6 +150,8 @@ API 등록에는 `format: focus-projection-v1`, 생성한 집계 파일의 절�
 
 2026-12-07에는 세 공급자 형식의 합성 파일을 각각 12만 행으로 생성해 실제 CLI에서 처리했다. 각 파일의 2만 4천 행이 대상 앱에 귀속됐고 등록된 통화별 합계를 정확히 맞췄다. 원본 읽기·컴파일은 약 3.5–5.0초, 약 600바이트의 집계 조회는 0.8–4.6ms였다. 다른 테넌트의 조회 거부와 합성 원본 제거를 확인했다. 원문 계정의 청구 검증은 별도다. 기록은 `local-dev-records/sova-focus-projection-20261207-b`에 있다.
 
+2026-12-12에는 이전 개인 GCP 시험에서 사용한 프로젝트의 활성 상태와 결제 연결을 읽기 전용으로 확인했다. 그 프로젝트에서 조회 가능한 BigQuery 데이터셋은 0개였다. 다른 프로젝트에 위치하거나 현재 신원에 보이지 않는 내보내기는 확인 범위 밖이다. SQL 실행·청구액 조회·데이터셋 생성은 없었다. 이 환경의 귀속 비용은 미확인으로 유지한다. 원문은 `local-dev-records/sova-gcp-billing-metadata-dec12-jHVrMd`이며 보고서 SHA-256은 `a796eeb852fd5cb7919764032a0c72a18ddda6849cda37b4ab8d1a7e3dec3afc`다. [Google Cloud 결제 상태](https://docs.cloud.google.com/billing/docs/how-to/verify-billing-enabled) · [FOCUS 내보내기 위치](https://docs.cloud.google.com/billing/docs/how-to/export-data-bigquery-tables/focus-export)
+
 ### 실제 앱 DB 연결 실패에서 복구 경보까지
 
 전용 TLS PostgreSQL에서 상담 앱 로그인에만 `NOLOGIN`을 적용했다. 앱의 실제 `/health` 처리 결과는 200 → 503 5회 → 로그인 복원 뒤 200이었다. FastAPI 내부 HTTP 시험 클라이언트가 생성한 정상 OpenTelemetry SDK span을 고정 Collector에 인증서와 토큰으로 보냈다. Collector가 같은 앱·환경·배포 지문의 지표를 만들고, Prometheus는 등록된 워크로드의 경보로 평가했다.
