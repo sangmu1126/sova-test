@@ -37,7 +37,12 @@ from sova.adapters.postgres_sequences import (
     compare_sequence_observations,
 )
 from sova.domain.data_manifest import compare_manifests
-from test_onprem_object_encryption import PREFIX, protected_store as protected_store, transit as transit
+from test_onprem_object_encryption import (
+    PREFIX,
+    protected_store as protected_store,
+    transit as transit,
+    transit_client_identity as transit_client_identity,
+)
 
 # Its read-only boundary accepts only verified TLS or a private Unix socket.
 pytestmark = [pytest.mark.postgres, pytest.mark.postgres_tls]
