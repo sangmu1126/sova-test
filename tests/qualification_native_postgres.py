@@ -217,7 +217,7 @@ def main(argv=None):
     parser.add_argument("--suite",
                         choices=("intake", "intake-status", "authority", "journey", "ai-upgrade", "ai-model",
                                  "core", "scanned-runtime", "platform-sessions", "platform-exit", "recovery",
-                                 "alert-delivery", "independence", "attachment-rotation"),
+                                "alert-delivery", "independence", "attachment-rotation", "ai-transport"),
                         default="intake")
     parser.add_argument("--split-status-pool", action="store_true",
                         help="Reserve four admission and four status connections instead of sharing eight")
@@ -278,6 +278,10 @@ def main(argv=None):
         tests = ("tests/integration/test_onprem_object_encryption.py",)
         selector, suite_timeout = ("storage_credentials_rotate_without_restarting or "
                                    "consultation_attachment_api_remains_usable"), 420
+    elif args.suite == "ai-transport":
+        tests = ("tests/integration/test_hosted_ai_text.py", "tests/unit/test_ai_local_route.py")
+        selector = ("not local_dispatch_reaches_the_registered_model_once "
+                    "and not local_model_quality_for_synthetic_ticket_classification")
     elif args.suite == "alert-delivery":
         if (not args.alert_runtime or not args.alert_runtime.is_file()
                 or os.environ.get("DOCKER_CONTEXT") != "desktop-linux"):
@@ -422,6 +426,11 @@ def main(argv=None):
             "tests/integration/test_consultation_workload.py", "tests/postgres_fixtures.py", "tests/s3_fixtures.py",
             "examples/consultation/onprem_objects.py", "examples/consultation/private_files.py",
             "examples/consultation/service.py", "examples/consultation/storage.py",
+        ))
+    if args.suite in ("ai-transport", "ai-model"):
+        sources.extend(repo / path for path in (
+            "src/sova/adapters/ai_text_routes.py", "src/sova/service/ai_text.py",
+            "tests/postgres_fixtures.py", "tests/ai_quality_samples.py",
         ))
     if args.suite == "alert-delivery":
         sources.extend(repo / "tests" / path for path in (
