@@ -1,11 +1,13 @@
+import asyncio
 from copy import deepcopy
 from datetime import UTC, datetime
 from decimal import Decimal
 import json
 
+import httpx
 import pytest
 
-from direct_cloud_pricing import AZURE_PROFILE, azure_price, main
+from direct_cloud_pricing import AZURE_PROFILE, azure_price, capture_azure_price, main
 from sova.service.direct_cloud_reads import _rates
 
 
@@ -51,3 +53,45 @@ def test_public_azure_capture_enters_the_existing_read_model(tmp_path, monkeypat
     assert view["rates"][0]["compute_730h_usd"] == "77.380"
     assert view["complete_tco"] is False
     assert view["missing_providers"] == ["aws", "gcp"]
+
+
+class RetailBody(httpx.AsyncByteStream):
+    def __init__(self, raw):
+        self.raw = raw
+
+    async def __aiter__(self):
+        yield self.raw
+
+
+@pytest.mark.parametrize("bad_response", [None, "redirect", "compressed", "oversize"])
+def test_live_capture_is_scoped_bounded_and_never_follows_another_host(bad_response):
+    requests = []
+    body = b'{"Items":[],"Count":0,"NextPageLink":null}'
+
+    def retail(request):
+        requests.append(request)
+        assert request.method == "GET"
+        assert request.url.host == "prices.azure.com" and request.url.path == "/api/retail/prices"
+        assert request.url.params["currencyCode"] == "USD"
+        assert "armRegionName eq 'koreacentral'" in request.url.params["$filter"]
+        assert "armSkuName eq 'Standard_D2as_v5'" in request.url.params["$filter"]
+        assert "authorization" not in request.headers and "cookie" not in request.headers
+        if bad_response == "redirect":
+            return httpx.Response(302, headers={"Location": "https://different.example/price"})
+        headers = {"Content-Type": "application/json"}
+        if bad_response == "compressed":
+            headers["Content-Encoding"] = "gzip"
+        raw = b"x" * ((1 << 20) + 1) if bad_response == "oversize" else body
+        return httpx.Response(200, headers=headers, stream=RetailBody(raw))
+
+    def retrieve():
+        return asyncio.run(capture_azure_price(transport=httpx.MockTransport(retail)))
+
+    if bad_response:
+        with pytest.raises(ValueError):
+            retrieve()
+    else:
+        before = datetime.now(UTC)
+        raw, observed = retrieve()
+        assert raw == body and before <= observed <= datetime.now(UTC)
+    assert len(requests) == 1

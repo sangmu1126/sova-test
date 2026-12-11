@@ -124,6 +124,8 @@ AWS는 [Price List](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2
 2026년 12월 7일 Microsoft 공개 Retail Prices API에서 Korea Central의 `Standard_D2as_v5` 항목을 조회했다. Linux 계열 기본 시간제 미터를 상품·리전·미터 ID로 고정해, 같은 목록의 Windows·Spot·Low Priority 항목을 사용하지 않는다. 기본 컴퓨팅은 시간당 0.106 USD이며, 730시간 가정은 77.38 USD다. 공개 단가는 견적 입력으로 보존한다. 청구 귀속·데이터 전송·저장·약정·운영 비용은 별도 항목이다. [Azure Retail Prices API](https://learn.microsoft.com/en-us/rest/api/cost-management/retail-prices/azure-retail-prices)
 
 기존 `direct_cloud_pricing.py --azure <수집한 응답>`으로 가격과 응답 파일 지문을 생성한다. 미터가 없거나 응답 일부만 확보한 경우 해당 단가는 미확인으로 남긴다. 콘솔은 이 단가를 기존 공개 컴퓨팅 표에 표시한다. AWS·GCP 운영 HTTP 횡단 관측이나 Azure 실제 청구 범위는 이 등록으로 바뀌지 않는다. 수집 원문과 정규화 결과는 `local-dev-records/sova-azure-retail-{sample,report}-20261207.json`에 있다.
+
+`direct_cloud_pricing.py --capture-azure <새 원문 파일> --out <새 결과 파일>`은 Microsoft 공개 API에서 등록한 서울 SKU를 인증 없이 조회한다. 호스트·통화·상품 범위를 고정하고 리다이렉트와 여러 페이지에 걸친 응답은 거부한다. 최대 8초와 1MiB를 적용하며 응답을 다 받은 시각과 원문 지문을 기록한다. 12월 12일 00:41 KST 조회한 Azure Korea Central `Standard_D2as_v5` 공개 단가는 시간당 USD 0.106, 730시간의 VM 컴퓨팅 비용은 USD 77.380이었다. 원문 SHA-256은 `13fd5baa2da0a18b1178bbe9e62136ceb3de8609a99088f1e37acfefa564244e`이며 `local-dev-records/sova-public-azure-rate-dec12-6a3vh7`에 원문과 콘솔 입력을 남겼다. 이 값에 디스크·송신·할인·세금은 포함되지 않는다. Azure 계정과 리소스를 사용하지 않았다. [Microsoft 공개 단가 API](https://learn.microsoft.com/en-us/rest/api/cost-management/retail-prices/azure-retail-prices)
 ### 등록된 워크로드 지표 조회
 
 콘솔의 운영자 읽기 모델에서 `workload_health`와 `prometheus_backend`를 함께 등록한다. `prometheus_backend`에는 승인된 HTTPS `origin`, CA 파일 및 SHA-256, 조회용 클라이언트 인증서·키의 비공개 경로를 둔다. 감사자 API는 고정 Prometheus 조회 경로에서 등록 앱·환경·리소스·배포 지문으로 결속된 `/health` 표본만 읽는다. 현재 응답에서 같은 상태 코드에 여러 시계열이 들어오거나 다른 자원 표지가 섞이면 해당 자원은 조회 미확인으로 둔다.
