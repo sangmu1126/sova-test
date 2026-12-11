@@ -51,6 +51,8 @@
 
 `e128b99`의 재실행에서는 Keycloak의 관리 준비와 로그인 응답까지 확인했으나 첫 시험 영역을 생성하는 요청이 15초 안에 응답하지 않았다. 생성 요청의 결과는 미확정으로 두고 재전송하지 않았다. 로컬 전용 시험에 한해 단일 요청 상한을 45초로 설정했다. 운영 인증 설정과 기존 게이트 기준은 같은 값을 사용한다. 원문은 `local-dev-records/sova-platform-exit-fixture-proof-dec12-d04Xlj/qualification`, 실행 보고서 SHA-256은 `c1c57a6024ff589bb4a64a442ec331b2aa4a15398d9fcc46ed271b5292cc4c7c`다.
 
+별도 로컬 Keycloak에서 45초 상한으로 인증 서버 관리 준비, 관리자 토큰 1회 발급, 시험 영역 1회 생성과 독립 조회를 확인했다. 준비까지 88초, 첫 쓰기와 조회는 5.596초가 걸렸다. 전용 컨테이너를 제거했다. 이 결과는 인증 시험 설정의 동작 근거다. 원문은 `local-dev-records/sova-keycloak-owned-cold-admin-dec12-wwfKbc`, 보고서 SHA-256은 `c66800fa572b352aaeee5b86a9d9d051b1065800f6336b540959d2e0fc58b480`다.
+
 ## Kubernetes 지정 격리와 복귀
 
 `6843065`의 격리 정책 생성·비교 로직으로 로컬 전용 kind에서 Pod 네 개를 띄워 새 TCP 연결과 고정 HTTP 응답을 확인했다. 각 단계에서 기대한 상태가 두 번 연속 관측돼야 통과로 처리했다.
