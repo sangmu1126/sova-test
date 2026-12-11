@@ -63,3 +63,5 @@ Agent 시험은 토큰 갱신·회수를 서버에서 확인했다. 암호화 �
 고정한 네이티브 TLS PostgreSQL에서 이전 프로그램, 단계 게이트, 패치 승인과 효과 원장, 관측 수집·조회, AI 예약과 읽기 전용 비용 조회를 다시 실행했다. 총 128개 중 123개가 통과했다. 실제 kind를 요구한 두 시험과 실제 모델을 요구한 세 시험은 이 묶음에서 건너뛰었다. DB 시계, 시작·종료, 인증서 없는 연결 거부와 시험 저장소 정리를 확인했다. 실행 원문은 `local-dev-records/sova-core-dec12-LkjdIv/core`, 실행 보고서 SHA-256은 `f07d19df996704c8d0a0047a63ebaa12652557bf44280814e1cd42207cbb621b`다.
 
 기존 개인 GCP 프로젝트의 활성 상태, Compute·IAP 활성화 및 고정 Debian 이미지의 Ready 상태를 읽기 전용으로 확인했다. 원문은 `local-dev-records/sova-personal-gcp-read-only-dec12-4oO6pr`이며 SHA-256은 `140c859da6af4be538ed8b284723891212ae4e719fbe6d7d770d356706553efe`다. 이번 AWS 조회는 사용할 개인 프로필이 확인되지 않아 실행되지 않았다. Azure는 공개 단가만 조회했다. 세 공급자에 새 자원을 만들지 않았다. [공개 단가 증거](../design/observability-cost.md)
+
+복구 작업자·영속 상태·복구 조회 시험 13개가 별도 실제 TLS PostgreSQL에서 통과했다. 실제 원장의 승격 기록, 응답 유실 후 재호출 거부, 검증자 회수 뒤 경로 적용 중단, 열린 보류가 안전 상태로 표시되지 않음을 확인했다. 비교에 쓴 외부 실행·경로는 시험용이다. 전용 DB 시계와 종료·정리도 확인했다. 원문은 `local-dev-records/sova-recovery-authority-dec12-uWZypi`이며 보고서 SHA-256은 `2c15d62abafe112446b086032f4fee1a49a01be1b961c7b63b0fd9f28fe71ac8`다.
