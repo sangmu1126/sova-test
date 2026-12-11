@@ -215,7 +215,7 @@ def main(argv=None):
     parser.add_argument("--profile", choices=("moderate", "high"), default="high")
     parser.add_argument("--suite",
                         choices=("intake", "intake-status", "authority", "journey", "ai-upgrade", "ai-model",
-                                 "core", "scanned-runtime", "platform-sessions", "platform-exit"),
+                                 "core", "scanned-runtime", "platform-sessions", "platform-exit", "recovery"),
                         default="intake")
     parser.add_argument("--split-status-pool", action="store_true",
                         help="Reserve four admission and four status connections instead of sharing eight")
@@ -247,6 +247,10 @@ def main(argv=None):
     elif args.suite == "platform-sessions":
         tests, selector = ("tests/integration/test_postgres_platform_sessions.py",
                            "tests/unit/test_platform_lockout.py"), None
+    elif args.suite == "recovery":
+        tests = ("tests/integration/test_postgres_physical_recovery_worker.py",
+                 "tests/integration/test_physical_recovery_settlement.py", "tests/integration/test_recovery_status.py")
+        selector, suite_timeout = None, 420
     elif args.suite == "platform-exit":
         tests, selector, suite_timeout = ("tests/integration/test_platform_exit.py",), None, 660
         keys = ("SOVA_TEST_KUBECONFIG", "SOVA_TEST_KUBE_CONTEXT", "SOVA_TEST_KEYCLOAK_URLS",
@@ -358,6 +362,11 @@ def main(argv=None):
         sources.extend(repo / "tests" / path for path in (
             "qualification_pg_tools.py", "postgres_fixtures.py", "postgres_business.py", "kind_support.py",
             "keycloak_fixtures.py", "s3_fixtures.py",
+        ))
+    if args.suite == "recovery":
+        sources.extend(repo / "tests" / path for path in (
+            "postgres_fixtures.py", "postgres_business.py", "qualification_fixture_clock.py",
+            "qualification_orders.py", "security_patch_support.py",
         ))
     if args.suite == "scanned-runtime":
         sources.extend(repo / "tests" / path for path in (
