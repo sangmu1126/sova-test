@@ -5,13 +5,13 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import hashlib
-from ipaddress import ip_address, ip_network
 from pathlib import Path
 import re
 import ssl
 from urllib.parse import urlsplit
 
 from sova.adapters.kubernetes.https import private_text
+from sova.adapters.private_https import address_origin, checked_private_address
 from sova.domain.ai_residency import DataPhase
 from sova.domain.contracts import ContractError, digest, utc
 from sova.domain.json_documents import json_document
@@ -24,10 +24,6 @@ _LOCAL_RESPONSE_SECONDS = 15
 _VERTEX_PROJECT = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
 _VERTEX_MODEL = re.compile(r"gemini-3(?:\.[0-9]+)?-(?:flash(?:-lite)?|pro)(?:-[0-9]{3})?")
 _VERTEX_HOSTS = {"us": "aiplatform.us.rep.googleapis.com", "eu": "aiplatform.eu.rep.googleapis.com"}
-_LOCAL_NETWORKS = tuple(map(ip_network, (
-    "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
-    "::1/128", "fc00::/7",
-)))
 
 
 def _tokens(value, limit):
@@ -179,26 +175,7 @@ class VLLMTextRoute:
                 or "%" in parts.hostname or (port is not None and not 1 <= port <= 65535)
                 or not _MODEL.fullmatch(self.model)):
             raise ContractError("Registered local model HTTPS authority and model required")
-        try:
-            literal = ip_address(parts.hostname)
-        except ValueError:
-            literal = None
-        selected = self.network_address
-        if selected is None and literal is not None:
-            selected = str(literal)
-        elif selected is None and parts.hostname == "localhost":
-            selected = "127.0.0.1"
-        if type(selected) is not str or "%" in selected:
-            raise ContractError("A registered private address is required for the model host")
-        try:
-            address = ip_address(selected)
-        except ValueError:
-            raise ContractError("A registered private address is required for the model host") from None
-        if ((literal is not None and literal != address)
-                or (parts.hostname == "localhost" and not address.is_loopback)
-                or not any(address in network for network in _LOCAL_NETWORKS)):
-            raise ContractError("Model address differs from its private network registration")
-        object.__setattr__(self, "network_address", str(address))
+        object.__setattr__(self, "network_address", checked_private_address(parts.hostname, self.network_address))
 
     def invoke(self, endpoint, payload, *, clock):
         import httpx
@@ -213,11 +190,8 @@ class VLLMTextRoute:
             current = _require_current(endpoint, clock)
             budget = min(_LOCAL_RESPONSE_SECONDS, (endpoint.valid_until - current).total_seconds())
             parts = urlsplit(self.origin)
-            address = self.network_address
-            authority = f"[{address}]" if ":" in address else address
-            if parts.port is not None:
-                authority += f":{parts.port}"
-            output = asyncio.run(_bounded_post(f"https://{authority}/v1/chat/completions", {
+            connect = address_origin(parts, self.network_address)
+            output = asyncio.run(_bounded_post(connect + "/v1/chat/completions", {
                 "model": self.model, "stream": False, "n": 1, "max_tokens": self.max_tokens,
                 "messages": [{"role": "user", "content": payload}],
             }, tls=tls, token=token, seconds=budget, host=parts.netloc, tls_name=parts.hostname))
