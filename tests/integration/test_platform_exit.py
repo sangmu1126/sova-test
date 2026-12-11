@@ -18,6 +18,7 @@ from datetime import UTC, datetime, timedelta
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 from uuid import uuid4
 
@@ -25,6 +26,7 @@ from handoff_drive import run_handoff, without_transport_control
 from kind_support import delete_namespace, kind_namespace, kubectl
 import platform_exit_support as platform
 import pytest
+from qualification_fixture_placement import run_local_handoff
 
 from sova.adapters import platform_lockout as lockout
 from sova.adapters.postgres_handoff_probes import artifact_digest
@@ -70,8 +72,14 @@ def environment(postgres_database, business, keycloak_servers, realm_name, s3_st
 def test_the_platform_is_locked_out_and_the_customer_operates_alone(
         postgres_database, business, environment, request):
     env, names = environment, business["names"]
-    x = run_handoff(postgres_database, datetime.now(UTC) - timedelta(seconds=1), business,
-                    adjust=without_transport_control)
+    fixture_placement = os.environ.get("SOVA_TEST_PLATFORM_EXIT_PLACEMENT_FIXTURE") == "1"
+    if fixture_placement:
+        assert re.fullmatch(r"kind-sova-exit-[a-f0-9]{12}", env["context"])
+        assert re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}/realms/[^/]+", env["issuer"])
+        assert re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", env["root"].meta.endpoint_url)
+    handoff = run_local_handoff if fixture_placement else run_handoff
+    x = handoff(postgres_database, datetime.now(UTC) - timedelta(seconds=1), business,
+                adjust=without_transport_control)
     assert x["record"].state == HandoffState.HANDOFF_COMPLETE, (
         x["record"].reason, x["record"].held_from, x["observed"].get("uncertain"),
         x["observed"].get("failed"))
@@ -109,5 +117,7 @@ def test_the_platform_is_locked_out_and_the_customer_operates_alone(
             os.fchmod(result.fileno(), 0o600)
             json.dump({"profiles": levels, "observation": observation,
                        "fixture": "run-owned kind, PostgreSQL, Keycloak and loopback S3",
+                       "placement_evidence_fixture_only": fixture_placement,
+                       "physical_residency_verified": False,
                        "production_qualification_issued": False}, result, indent=2)
             result.write("\n")

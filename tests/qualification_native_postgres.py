@@ -327,6 +327,7 @@ def main(argv=None):
                 or not re.fullmatch(local_url, suite_env["SOVA_TEST_S3_ENDPOINTS"])):
             parser.error("Platform exit requires the run-owned local kind, Keycloak and storage settings")
         suite_env["SOVA_TEST_POSTGRES_EXEC"] = shlex.join((sys.executable, str(repo / "tests/qualification_pg_tools.py")))
+        suite_env["SOVA_TEST_PLATFORM_EXIT_PLACEMENT_FIXTURE"] = "1"
     elif args.suite == "ai-upgrade":
         tests, selector = ("tests/integration/test_ai_dispatch_schema_upgrade.py",), None
     elif args.suite == "ai-model":
@@ -636,6 +637,9 @@ def main(argv=None):
                 recorded = json.loads(evidence.read_bytes())
                 report["passed"] = (report["passed"] and recorded["profiles"].get("PLATFORM_EXIT_VERIFIED") == "PASS"
                                     and recorded["profiles"].get("PROVIDER_EXIT_VERIFIED") == "UNKNOWN"
+                                    and recorded.get("placement_evidence_fixture_only") is True
+                                    and recorded.get("physical_residency_verified") is False
+                                    and recorded.get("production_qualification_issued") is False
                                     and recorded.get("observation", {}).get("platform_rechecked") is True)
                 report["platform_exit_sha256"] = sha256(evidence.read_bytes()).hexdigest()
         if args.suite == "consultation-transition":
