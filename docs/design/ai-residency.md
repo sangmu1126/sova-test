@@ -179,3 +179,5 @@ SKU의 선언은 전역, 공급자가 지정한 데이터 영역, Azure 지리 �
 같은 ARM64 이미지와 모델, 네트워크가 없는 실행, 쓰기 금지 루트와 `noexec` 임시 경로를 그대로 두고 준비 한도를 1,500초로 늘렸다. 모델 가중치는 해당 로그의 로더 단계에서 12.20초에 읽었다. CPU 샘플러의 초기화에서 PyTorch Inductor가 임시 경로에 생성한 공유 객체를 로드하지 못했다. 런타임 로그가 실행 제한에서 매핑이 거부된 이유를 기록했고, 내부 모델 포트와 루프백 TLS 준비를 확인하지 못했다. 컨테이너와 릴레이를 정리했다. 이전 실행의 일반 준비 실패와 이 실행에서 확인된 초기화 원인을 각각 보존한다.
 
 원문은 `local-dev-records/sova-vllm-warmup-budget-dec12-20dov7/vllm`이다. 모델 로그 SHA-256은 `2da31115d1f5b1edcc0ddb730ccefd1764a4abcd740b994f82f9c1a192abcb04`다. 이 실행에서 모델 응답이나 위치 운영 자격을 발급하지 않았다.
+
+같은 격리 환경에서 `TORCH_COMPILE_DISABLE=1`을 주고 재실행했다. CPU 샘플러의 Inductor 매핑 오류는 이번 로그에 없었다. 가중치는 로더 단계에서 23.35초에 읽혔고 API는 엔진 준비를 기다리다 1,500초 상한에 도달했다. 종료 직전 컨테이너는 실행 중이었으며 메모리 초과 종료는 관측되지 않았다. TLS 진입점과 추론 응답은 검증하지 못했다. 네트워크 차단과 `noexec` 제한은 유지했고 시험 컨테이너와 릴레이를 정리했다. 원문은 `local-dev-records/sova-vllm-eager-native-dec12-cZ89u6/vllm`, 로그 SHA-256은 `8098a58712969be48daaf200f635c31e76c77df41a03135c748af796ed269420`이다. [PyTorch의 컴파일 제어 설정](https://github.com/pytorch/pytorch/blob/main/torch/_dynamo/config.py)
