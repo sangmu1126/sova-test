@@ -204,13 +204,17 @@ def main(argv=None):
     parser.add_argument("--suite", choices=("intake", "authority", "journey", "ai-upgrade"), default="intake")
     parser.add_argument("--split-status-pool", action="store_true",
                         help="Reserve four admission and four status connections instead of sharing eight")
-    parser.add_argument("--parallel-intake-clients", action="store_true",
-                        help="Split the same arrival schedule between two process-local event loops")
+    clients = parser.add_mutually_exclusive_group()
+    clients.add_argument("--parallel-intake-clients", action="store_true",
+                         help="Split the same arrival schedule between two process-local event loops")
+    clients.add_argument("--intake-clients", type=int, choices=(1, 2, 4),
+                         help="Split the same arrival schedule without increasing total HTTP connections")
     parser.add_argument("--journey-case", choices=("complete", "unknown", "failback"))
     parser.add_argument("--browser-tools", type=Path)
     parser.add_argument("--browser-executable", type=Path)
     parser.add_argument("--browser-node", type=Path)
     args = parser.parse_args(argv)
+    intake_clients = args.intake_clients or (2 if args.parallel_intake_clients else 1)
     pg, security_source, pool_source = checked_inputs(args)
     suite_env, identity_owner, suite_timeout = {}, None, 270
     if args.suite == "intake":
@@ -261,7 +265,8 @@ def main(argv=None):
         "architecture": platform.machine(),
         "host_os": platform.system(),
         "split_status_pool": args.split_status_pool,
-        "parallel_intake_clients": args.parallel_intake_clients,
+        "parallel_intake_clients": intake_clients > 1,
+        "intake_client_processes": intake_clients if args.suite == "intake" else None,
         "cloud_resources_created": False,
         "qualification_issued": False,
         "started_at": datetime.now(UTC).isoformat(),
@@ -340,7 +345,7 @@ def main(argv=None):
                              SOVA_TEST_INTAKE_CONTROL_POOL="1", SOVA_TEST_CONTROL_POOL_PINNED="1",
                              SOVA_TEST_INTAKE_STORE_POOL="1", SOVA_TEST_INDEPENDENT_INTAKE_CLIENT="1",
                              SOVA_TEST_SPLIT_STATUS_POOL="1" if args.split_status_pool else "0",
-                             SOVA_TEST_PARALLEL_INTAKE_CLIENTS="1" if args.parallel_intake_clients else "0",
+                             SOVA_TEST_INTAKE_CLIENT_PROCESSES=str(intake_clients),
                              SOVA_TEST_INTAKE_LOAD_PROFILE=args.profile)
             monitor = ClockWatch(servers["control"])
             monitor.start()
@@ -388,7 +393,7 @@ def main(argv=None):
                 and report["database_files_removed"]
                 and all(stopped.values())
                 and len(stopped) == 3
-                and proof["client_processes"] == (2 if args.parallel_intake_clients else 1)
+                and proof["client_processes"] == intake_clients
                 and proof["offered_schedule_met"]
                 and proof["first_attempt_accepted"] == proof["confirmed"] == count
                 and proof["matching_receipt_ids"]

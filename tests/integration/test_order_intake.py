@@ -349,7 +349,12 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
     tls = ssl.create_default_context(cafile=ca)
     before_cutover, fenced, accepted_under_fence = Event(), Event(), Event()
     separate_client = separate_dispatchers and os.environ.get("SOVA_TEST_INDEPENDENT_INTAKE_CLIENT") == "1"
-    client_count = 2 if separate_client and os.environ.get("SOVA_TEST_PARALLEL_INTAKE_CLIENTS") == "1" else 1
+    clients = os.environ.get("SOVA_TEST_INTAKE_CLIENT_PROCESSES")
+    if clients is None:
+        clients = "2" if os.environ.get("SOVA_TEST_PARALLEL_INTAKE_CLIENTS") == "1" else "1"
+    if clients not in ("1", "2", "4"):
+        pytest.fail("An exact bound on independent client processes is required")
+    client_count = int(clients) if separate_client else 1
     events_dir = tmp_path / "offered-load"
     if separate_client:
         events_dir.mkdir(mode=0o700)

@@ -122,7 +122,7 @@ def main():
     directory = Path(config.pop("events_directory"))
     tls = ssl.create_default_context(cafile=config.pop("ca_file"))
     shard, client_count = config["shard"], config["client_count"]
-    if type(shard) is not int or type(client_count) is not int or client_count not in (1, 2) or not 0 <= shard < client_count:
+    if type(shard) is not int or type(client_count) is not int or client_count not in (1, 2, 4) or not 0 <= shard < client_count:
         raise ValueError("Invalid independent intake client partition")
     (directory / f"client-{shard}.ready").touch(exist_ok=False)
     scheduled = directory / "start.monotonic"
