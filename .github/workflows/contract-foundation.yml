@@ -71,7 +71,7 @@ jobs:
         run: |
           PYTHON="$PWD/.venv/bin/python"
           "$PYTHON" -m ruff check src tests
-          "$PYTHON" -m pytest -q tests/unit -rs
+          "$PYTHON" -m pytest -q tests/unit tests/security/unit -rs
           "$PYTHON" - <<'PY'
           import hashlib, json, pathlib
           root = pathlib.Path('docs/specifications')
