@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from sova.adapters.azure_arm_inventory import (
-    API_VERSION, ARM_SCOPE, DIAGNOSTIC_API_VERSION, DIAGNOSTIC_KIND, FOUNDRY_ACCOUNT_KIND,
+    API_VERSION, ARM_SCOPE, BLOB_SERVICE_KIND, DIAGNOSTIC_API_VERSION, DIAGNOSTIC_KIND, FOUNDRY_ACCOUNT_KIND,
     AzureArmBinding, AzureArmInventory, AzureResourceKind,
 )
 from sova.domain.contracts import ContractError, ResourceScope, canonical_json
@@ -270,17 +270,87 @@ def test_foundry_rejects_unbound_responses_and_rechecks_before_child(foundry, no
     assert len(calls) == count
 
 
-@pytest.mark.parametrize("kind", [AzureResourceKind.STORAGE_ACCOUNT, AzureResourceKind.KEY_VAULT, AzureResourceKind.KUBERNETES_CLUSTER])
-def test_azure_cli_reads_only_the_pinned_private_registration(azure_scope, tmp_path, monkeypatch, capsys, kind):
+@pytest.mark.parametrize("mode", ["configured", "unknown", "inconsistent", "wrong-child", "wrong-region", "revoked"])
+def test_blob_recovery_settings_are_read_only_and_resource_bound(azure_scope, now, mode):
+    binding = replace(azure_scope(AzureResourceKind.STORAGE_ACCOUNT), inspect_blob_service=True)
+    requests, decisions = [], []
+
+    def authorize(*_):
+        decisions.append(True)
+        return mode != "revoked" or len(decisions) < 3
+
+    async def get(request):
+        assert request.method == "GET" and request.url.host == "management.azure.com"
+        assert tuple(request.url.params.multi_items()) == (("api-version", API_VERSION[binding.kind]),)
+        assert request.headers["authorization"] == "Bearer " + "s" * 32
+        requests.append(request.url.path)
+        if request.url.path == binding.resource_id:
+            document = {"id": binding.resource_id, "type": str(binding.kind),
+                        "location": "westus" if mode == "wrong-region" else "East US",
+                        "properties": {"supportsHttpsTrafficOnly": True}}
+        else:
+            assert request.url.path == binding.blob_service_id
+            properties = {
+                "isVersioningEnabled": True, "deleteRetentionPolicy": {"enabled": True, "days": 30},
+                "containerDeleteRetentionPolicy": {"enabled": False, "days": 15},
+                "changeFeed": {"enabled": True, "retentionInDays": None},
+                "restorePolicy": {"enabled": True, "days": 21},
+            }
+            if mode == "unknown":
+                properties = {"isVersioningEnabled": "true", "changeFeed": {"enabled": True}}
+            elif mode == "inconsistent":
+                properties["restorePolicy"]["days"] = 30
+                properties["containerDeleteRetentionPolicy"] = {"enabled": True, "days": True}
+                properties["changeFeed"]["retentionInDays"] = 31
+            properties["cors"] = {"corsRules": [{"allowedOrigins": ["https://private-origin.example"]}]}
+            document = {"id": binding.blob_service_id.replace(binding.name, "otheraccount") if mode == "wrong-child"
+                        else binding.blob_service_id, "type": BLOB_SERVICE_KIND, "properties": properties}
+        return httpx.Response(200, stream=Body(json.dumps(document).encode()))
+
+    credential = SimpleNamespace(get_token=lambda _: SimpleNamespace(token="s" * 32, expires_on=int(now.timestamp()) + 600))
+    reader = AzureArmInventory(credential=credential, authorize=authorize, clock=lambda: now,
+                               transport=httpx.MockTransport(get))
+    if mode in {"wrong-child", "wrong-region", "revoked"}:
+        with pytest.raises(ContractError):
+            reader.collect("auditor", binding)
+        assert requests == [binding.resource_id, binding.blob_service_id][:2 if mode == "wrong-child" else 1]
+        return
+    report = reader.collect("auditor", binding)
+    assert requests == [binding.resource_id, binding.blob_service_id]
+    assert len(decisions) == 4
+    assert report["authorizes_execution"] is False
+    assert "private-origin" not in repr(report)
+    assert report["declarations"]["https_only"] is True
+    facts = report["declarations"]["blob_service"]
+    assert facts["restore_test_verified"] is False
+    if mode == "configured":
+        assert facts["versioning_enabled"] is True
+        assert facts["blob_soft_delete_days"] == 30
+        assert facts["container_soft_delete_enabled"] is False and facts["container_soft_delete_days"] is None
+        assert facts["change_feed_retention_indefinite"] is True and facts["change_feed_retention_days"] is None
+        assert facts["point_in_time_restore_days"] == 21
+    else:
+        assert facts["point_in_time_restore_days"] is None and facts["container_soft_delete_days"] is None
+        assert facts["versioning_enabled"] is (True if mode == "inconsistent" else None)
+        assert facts["change_feed_retention_indefinite"] is (False if mode == "inconsistent" else None)
+
+
+@pytest.mark.parametrize(("kind", "inspect_blob"), [
+    (AzureResourceKind.STORAGE_ACCOUNT, False), (AzureResourceKind.STORAGE_ACCOUNT, True),
+    (AzureResourceKind.KEY_VAULT, False), (AzureResourceKind.KUBERNETES_CLUSTER, False),
+])
+def test_azure_cli_reads_only_the_pinned_private_registration(azure_scope, tmp_path, monkeypatch, capsys, kind, inspect_blob):
     from sova.interfaces.cli import main
 
     now = datetime.now(UTC)
-    binding = replace(azure_scope(kind), valid_until=now + timedelta(minutes=2))
+    binding = replace(azure_scope(kind), valid_until=now + timedelta(minutes=2), inspect_blob_service=inspect_blob)
     if kind in {AzureResourceKind.KEY_VAULT, AzureResourceKind.KUBERNETES_CLUSTER}:
         workspace = f"/subscriptions/{SUBSCRIPTION}/resourceGroups/{GROUP}/providers/Microsoft.OperationalInsights/workspaces/target-logs"
         binding = replace(binding, diagnostic_name="audit-export", diagnostic_workspace_id=workspace)
     doc = {"version": 1, **asdict(binding), "kind": str(binding.kind), "valid_until": binding.valid_until.isoformat()}
     del doc["account"]
+    if not inspect_blob:
+        del doc["inspect_blob_service"]
     diagnostic_name, diagnostic_workspace_id = doc.pop("diagnostic_name"), doc.pop("diagnostic_workspace_id")
     if diagnostic_name:
         doc["diagnostics"] = {"name": diagnostic_name, "workspace_resource_id": diagnostic_workspace_id}
@@ -305,3 +375,10 @@ def test_azure_cli_reads_only_the_pinned_private_registration(azure_scope, tmp_p
     assert main([*command, "--registration-sha256", "0" * 64]) != 0
     captured = capsys.readouterr()
     assert "invalid, expired or unreadable" in captured.err and called == [binding] and "s" * 32 not in captured.err
+
+
+def test_optional_blob_inspection_is_a_typed_storage_account_setting(azure_scope):
+    with pytest.raises(ContractError, match="Blob service inspection"):
+        replace(azure_scope(AzureResourceKind.KEY_VAULT), inspect_blob_service=True)
+    with pytest.raises(ContractError, match="Blob service inspection"):
+        replace(azure_scope(AzureResourceKind.STORAGE_ACCOUNT), inspect_blob_service=1)

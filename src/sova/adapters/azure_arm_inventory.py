@@ -40,6 +40,7 @@ _NAMES = {
     AzureResourceKind.FOUNDRY_DEPLOYMENT: r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]|[A-Za-z0-9]",
 }
 FOUNDRY_ACCOUNT_KIND = "Microsoft.CognitiveServices/accounts"
+BLOB_SERVICE_KIND = "Microsoft.Storage/storageAccounts/blobServices"
 DIAGNOSTIC_KIND = "Microsoft.Insights/diagnosticSettings"
 DIAGNOSTIC_API_VERSION = "2021-05-01-preview"
 DIAGNOSTIC_RESOURCES = {AzureResourceKind.KEY_VAULT, AzureResourceKind.KUBERNETES_CLUSTER}
@@ -86,6 +87,7 @@ class AzureArmBinding:
     account: str | None = None
     diagnostic_name: str | None = None
     diagnostic_workspace_id: str | None = None
+    inspect_blob_service: bool = False
 
     def __post_init__(self):
         if (not isinstance(self.scope, ResourceScope) or not isinstance(self.kind, AzureResourceKind)
@@ -108,6 +110,9 @@ class AzureArmBinding:
                     or type(self.diagnostic_workspace_id) is not str or not re.fullmatch(_WORKSPACE_ID, self.diagnostic_workspace_id, re.I)
                     or self.diagnostic_workspace_id.split("/")[2].lower() != self.subscription):
                 raise ContractError("Azure diagnostics require an explicit name and same-subscription workspace")
+        if (type(self.inspect_blob_service) is not bool
+                or (self.inspect_blob_service and self.kind is not AzureResourceKind.STORAGE_ACCOUNT)):
+            raise ContractError("Blob service inspection is available only for a registered Storage Account")
         if self.scope.resource_id != self.resource_id:
             raise ContractError("Azure scope resource ID must match its registered ARM path")
         object.__setattr__(self, "valid_until", utc(self.valid_until))
@@ -125,6 +130,10 @@ class AzureArmBinding:
     @property
     def diagnostic_id(self):
         return f"{self.resource_id}/providers/{DIAGNOSTIC_KIND}/{self.diagnostic_name}"
+
+    @property
+    def blob_service_id(self):
+        return f"{self.resource_id}/blobServices/default"
 
 
 def _mapping(value):
@@ -287,6 +296,36 @@ def _diagnostic_facts(properties, binding):
     }
 
 
+def _blob_service_facts(properties):
+    def policy(key, field="days", maximum=365):
+        value = _mapping(properties.get(key))
+        enabled = _explicit_bool(value.get("enabled"))
+        days = value.get(field)
+        return enabled, days if enabled and type(days) is int and 1 <= days <= maximum else None
+
+    blob, blob_days = policy("deleteRetentionPolicy")
+    container, container_days = policy("containerDeleteRetentionPolicy")
+    feed, feed_days = policy("changeFeed", "retentionInDays", 146000)
+    retention = _mapping(properties.get("changeFeed"))
+    indefinite = feed is True and "retentionInDays" in retention and retention["retentionInDays"] is None
+    restore, restore_days = policy("restorePolicy")
+    return {
+        "api_version": API_VERSION[AzureResourceKind.STORAGE_ACCOUNT],
+        "versioning_enabled": _explicit_bool(properties.get("isVersioningEnabled")),
+        "blob_soft_delete_enabled": blob,
+        "blob_soft_delete_days": blob_days,
+        "container_soft_delete_enabled": container,
+        "container_soft_delete_days": container_days,
+        "change_feed_enabled": feed,
+        "change_feed_retention_days": feed_days,
+        "change_feed_retention_indefinite": True if indefinite else False if feed_days is not None else None,
+        "point_in_time_restore_enabled": restore,
+        "point_in_time_restore_days": (restore_days if restore_days is not None and blob_days is not None
+                                       and restore_days < blob_days else None),
+        "restore_test_verified": False,
+    }
+
+
 class AzureArmInventory:
     def __init__(self, *, credential, authorize, clock=lambda: datetime.now(UTC), transport=None):
         if not callable(getattr(credential, "get_token", None)) or not callable(authorize) or not callable(clock):
@@ -322,13 +361,18 @@ class AzureArmInventory:
                         raise ContractError("Registered parent is not a Foundry model account")
                     reauthorize()
                 response = await get(client, binding.resource_id)
-                diagnostics = None
-                if binding.diagnostic_name is not None:
+                child_properties = None
+                if binding.diagnostic_name is not None or binding.inspect_blob_service:
                     _resource_properties(response, identity=binding.resource_id, kind=binding.kind, region=binding.region)
                     reauthorize()
-                    settings = await get(client, binding.diagnostic_id, DIAGNOSTIC_API_VERSION)
-                    diagnostics = _resource_properties(settings, identity=binding.diagnostic_id, kind=DIAGNOSTIC_KIND)
-                return response, account, diagnostics
+                    identity, kind, version = (
+                        (binding.blob_service_id, BLOB_SERVICE_KIND, API_VERSION[binding.kind])
+                        if binding.inspect_blob_service else
+                        (binding.diagnostic_id, DIAGNOSTIC_KIND, DIAGNOSTIC_API_VERSION)
+                    )
+                    settings = await get(client, identity, version)
+                    child_properties = _resource_properties(settings, identity=identity, kind=kind)
+                return response, account, child_properties
 
     def collect(self, actor, binding):
         import httpx
@@ -360,7 +404,7 @@ class AzureArmInventory:
 
         try:
             budget = min(12, expires - start.timestamp(), (binding.valid_until - start).total_seconds())
-            response, account, diagnostics = asyncio.run(self._get(binding, credential, budget, reauthorize))
+            response, account, child = asyncio.run(self._get(binding, credential, budget, reauthorize))
         except (httpx.HTTPError, OSError, UnicodeError):
             raise ContractError("Azure inventory could not be read within the authorized connection") from None
         finish = reauthorize()
@@ -374,6 +418,9 @@ class AzureArmInventory:
                   "assurance": "provider_configuration", "authorizes_execution": False,
                   "declarations": _foundry_facts(response, properties, account) if account is not None
                   else _facts(binding.kind, properties)}
-        if diagnostics is not None:
-            result["declarations"]["diagnostics"] = _diagnostic_facts(diagnostics, binding)
+        if child is not None:
+            if binding.inspect_blob_service:
+                result["declarations"]["blob_service"] = _blob_service_facts(child)
+            else:
+                result["declarations"]["diagnostics"] = _diagnostic_facts(child, binding)
         return result | {"observation_sha256": hashlib.sha256(canonical_json(result).encode()).hexdigest()}

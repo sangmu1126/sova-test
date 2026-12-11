@@ -18,13 +18,17 @@ def collect_registered_azure(path, sha256, token_file):
         return data
 
     value = registration()
+    if type(value) is not dict:
+        raise ContractError("Exact Azure registration version 1 required")
     fields = {"version", "scope", "subscription", "resource_group", "kind", "name", "region", "valid_until"}
     required = fields
     if value.get("kind") == AzureResourceKind.FOUNDRY_DEPLOYMENT:
         required |= {"account"}
     elif isinstance(value.get("kind"), str) and value["kind"] in DIAGNOSTIC_RESOURCES and "diagnostics" in value:
         required |= {"diagnostics"}
-    if (type(value) is not dict or set(value) != required
+    elif value.get("kind") == AzureResourceKind.STORAGE_ACCOUNT and "inspect_blob_service" in value:
+        required |= {"inspect_blob_service"}
+    if (set(value) != required
             or type(value["version"]) is not int or value["version"] != 1 or type(value["scope"]) is not dict
             or set(value["scope"]) != {"tenant_id", "application_id", "environment_id", "resource_id"}
             or type(value["valid_until"]) is not str):
@@ -36,7 +40,8 @@ def collect_registered_azure(path, sha256, token_file):
     bound = AzureArmBinding(ResourceScope(**value["scope"]), value["subscription"], value["resource_group"],
                             AzureResourceKind(value["kind"]), value["name"], value["region"],
                             datetime.fromisoformat(value["valid_until"]), account=value.get("account"),
-                            diagnostic_name=diagnostics.get("name"), diagnostic_workspace_id=diagnostics.get("workspace_resource_id"))
+                            diagnostic_name=diagnostics.get("name"), diagnostic_workspace_id=diagnostics.get("workspace_resource_id"),
+                            inspect_blob_service=value.get("inspect_blob_service", False))
     reader = AzureArmInventory(credential=AzureFileCredential(token_file, ARM_SCOPE),
                               authorize=lambda actor, binding: actor == "local-operator" and binding == bound and registration() == value)
     return reader.collect("local-operator", bound)
