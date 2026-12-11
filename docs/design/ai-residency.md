@@ -173,3 +173,9 @@ SKU의 선언은 전역, 공급자가 지정한 데이터 영역, Azure 지리 �
 `17b027c`의 실제 TLS PostgreSQL과 로컬 HTTPS 프로토콜 시험기를 사용해 DNS 조회로 해석할 수 없는 시험 이름의 연결, 정확한 Host와 서버 인증서 검증, 다른 인증서 이름 거부를 확인했다. 이름 검증이 실패한 요청의 입력은 상대 HTTP 애플리케이션에 도달하지 않았다. 선택한 28개 시험과 DB 시계·자원 정리가 통과했다. 모델 추론 자체는 이 시험 범위에 포함하지 않았다. 원문은 `local-dev-records/sova-pinned-ai-network-dec12-GQ9vWS/qualification`, 보고서 SHA-256은 `35ad72f3ffefb78dd9bfc77f4d3629dc1fa8005626bb13500afaeadb4b64c65d`다.
 
 `33846e8`에서도 같은 고정 모델을 실제 로컬 `llama.cpp`와 TLS PostgreSQL에 연결했다. 사설 주소 고정 이후 합성 요청 한 건을 검증 원장에 남겼고, 중복은 HTTP 409, 정책 불일치는 호출 전에 거부됐다. 모델 컨테이너에 외부 네트워크와 공개 포트가 없었으며 시험 주소에 IPv4·IPv6 경로가 없었다. DB 시계와 전용 모델·릴레이·DB 제거를 확인했다. 원문은 `local-dev-records/sova-pinned-llama-dec12-pvXL4a`, 실행 보고서 SHA-256은 `7b735347715a759cffc697fcc95fb6404cecac99db6009693ac6530e277db2d9`다.
+
+### ARM64 vLLM 샘플러 기동 실패 원인
+
+같은 ARM64 이미지와 모델, 네트워크가 없는 실행, 쓰기 금지 루트와 `noexec` 임시 경로를 그대로 두고 준비 한도를 1,500초로 늘렸다. 모델 가중치는 해당 로그의 로더 단계에서 12.20초에 읽었다. CPU 샘플러의 초기화에서 PyTorch Inductor가 임시 경로에 생성한 공유 객체를 로드하지 못했다. 런타임 로그가 실행 제한에서 매핑이 거부된 이유를 기록했고, 내부 모델 포트와 루프백 TLS 준비를 확인하지 못했다. 컨테이너와 릴레이를 정리했다. 이전 실행의 일반 준비 실패와 이 실행에서 확인된 초기화 원인을 각각 보존한다.
+
+원문은 `local-dev-records/sova-vllm-warmup-budget-dec12-20dov7/vllm`이다. 모델 로그 SHA-256은 `2da31115d1f5b1edcc0ddb730ccefd1764a4abcd740b994f82f9c1a192abcb04`다. 이 실행에서 모델 응답이나 위치 운영 자격을 발급하지 않았다.
