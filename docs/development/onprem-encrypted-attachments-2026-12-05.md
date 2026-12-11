@@ -25,13 +25,18 @@
 | --- | --- |
 | `CONSULTATION_ONPREM_S3_ENDPOINT`, `CONSULTATION_ONPREM_S3_CA_FILE` | 고객 S3 주소와 서버 인증서를 검증할 CA |
 | `CONSULTATION_ONPREM_S3_ACCESS_FILE`, `CONSULTATION_ONPREM_S3_SECRET_FILE` | 지정 버킷과 접두 경로만 허용하는 키 파일 |
+| `CONSULTATION_ONPREM_S3_CREDENTIAL_FILE` | 재시작 없이 갱신할 두 키를 함께 담은 버전 1 JSON 파일. 기존 두 파일 변수 대신 사용 |
 | `CONSULTATION_S3_REGION`, `CONSULTATION_S3_BUCKET`, `CONSULTATION_S3_PREFIX` | 해당 게이트웨이의 서명 리전, 실제 버킷과 경로 |
 | `CONSULTATION_TRANSIT_ENDPOINT`, `CONSULTATION_TRANSIT_CA_FILE` | 고객 OpenBao 주소와 CA |
 | `CONSULTATION_TRANSIT_MOUNT`, `CONSULTATION_TRANSIT_KEY`, `CONSULTATION_TRANSIT_SCOPE` | Transit 마운트, 앱별 AES-GCM 키, `tenant/application` |
 | `CONSULTATION_TRANSIT_CLIENT_PEM_FILE` | mTLS를 사용하는 경로의 앱 전용 인증서 체인과 키. 운영자가 관리하는 절대경로의 UID 일치·0600 일반 파일 |
 | `CONSULTATION_TRANSIT_TOKEN_FILE` | 앱 키의 암복호화만 허용하는 단기 토큰 파일 |
 
-앱과 동일 UID의 전용 볼륨에 권한 0600인 일반 파일을 제공한다. 토큰 갱신 시 파일을 원자적으로 교체한다. S3 자격 회전은 교체한 파일로 새 앱 프로세스를 시작하는 방식이다. 운영 적용 전에는 고객의 워크로드 인증 발급, 볼륨 권한, egress 및 저장소 정책을 실제 환경에서 검증한다.
+앱과 동일 UID의 전용 볼륨에 권한 0600인 일반 파일을 제공한다. 토큰 갱신 시 파일을 원자적으로 교체한다. S3의 기존 두 파일 방식은 새 앱 프로세스에서 교체한 값을 읽는다. 운영 적용 전에는 고객의 워크로드 인증 발급, 볼륨 권한, egress 및 저장소 정책을 실제 환경에서 검증한다.
+
+S3 무재시작 회전을 사용할 경우 운영자는 동일 버킷과 접두 경로에만 허용한 새 저장소 신원을 먼저 발급한다. 절대 경로에 `version` 정수 `1`, `access_key`, `secret_key`를 담은 파일을 원자적으로 교체한다. 다음 읽기·쓰기는 새 SDK 클라이언트를 쓰고, 진행 중인 응답을 끝낸 뒤 이전 클라이언트를 닫는다. 새 자격으로 기존 첨부 읽기와 새 첨부 쓰기를 확인한 뒤 저장소에서 이전 자격을 회수하고 거부를 확인한다. 파일을 읽을 수 없거나 형식이 틀리면 요청을 보류하며 이전 자격으로 대신 보내지 않는다.
+
+2026년 12월 12일 `17d5a05`의 실제 Versity·HTTPS·mTLS OpenBao에서 3개 시험이 통과했다. 같은 앱의 저장소 객체로 새 자격에 전환했고, 기존 첨부와 교체 뒤에 쓴 새 첨부를 모두 읽었다. 저장소의 이전 자격은 직접 조회에서 403을 받았다. 잘못된 자격 파일은 요청을 보류했고, 올바른 파일을 복원하면 다시 읽혔다. 단위 시험에서는 전환 중인 이전 응답이 끝난 뒤에 클라이언트가 닫히고, 누락·잘못된 권한·심볼릭 링크·중복 필드에서 저장소나 Transit을 호출하지 않음을 확인했다. 전용 저장소 컨테이너와 볼륨을 제거했다. 원문은 `local-dev-records/sova-attachment-credential-rotation-dec12-2Nqtm0`이며 결과 XML의 SHA-256은 `1418b6208206465f5ce90801154a8d9e56797f9d9346741aa0820cbd18021ead`이다.
 
 ## 첨부 인계
 
