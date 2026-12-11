@@ -1,3 +1,4 @@
+import asyncio
 from unittest.mock import Mock
 
 import pytest
@@ -5,6 +6,7 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("opentelemetry.sdk")
 import boto3
+import httpx
 from examples.consultation.service import configured_objects
 from examples.consultation.objects import LocalObjects, S3Objects
 
@@ -18,6 +20,40 @@ def test_local_backend_is_explicit_and_never_falls_back_from_a_cloud_failure(
     monkeypatch.setenv("CONSULTATION_OBJECT_BACKEND", "unknown")
     with pytest.raises(ValueError):
         configured_objects()
+
+
+def test_consultation_never_accepts_a_stalled_or_inconsistent_request_body(monkeypatch):
+    from examples.consultation import service
+
+    origin = "http://127.0.0.1:8794"
+    monkeypatch.setattr(service, "BODY_READ_SECONDS", 0.1)
+    store = Mock(environment="source")
+    application = service.create_app(store, origin=origin, objects=Mock())
+    headers = {"Origin": origin, "Content-Type": "application/json"}
+
+    async def slow_body():
+        yield b"{"
+        await asyncio.sleep(1)
+        yield b"}"
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=application), base_url=origin) as client:
+            stalled = await client.post("/api/session", content=slow_body(),
+                                        headers=headers | {"Content-Length": "2"})
+            assert stalled.status_code == 408
+            assert stalled.json() == {"error": "body_timeout"}
+            divergent = await client.post("/api/session", content=b'{"invite":"test"}',
+                                          headers=headers | {"Content-Length": "1"})
+            assert divergent.status_code == 400
+            wide = await client.post("/api/session", content=b"{}",
+                                    headers=headers | {"Content-Length": "0000000000002"})
+            assert wide.status_code == 413
+
+    try:
+        asyncio.run(run())
+        assert store.mock_calls == []
+    finally:
+        application.state.telemetry.close()
 
 
 def test_s3_configuration_uses_fixed_owner_key_region_and_bounded_transport(

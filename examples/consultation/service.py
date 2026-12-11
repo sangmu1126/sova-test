@@ -29,17 +29,31 @@ from .storage import AccessDenied, AppError, ConsultationStore
 from .telemetry import configured_telemetry
 
 
+BODY_READ_SECONDS = 10
+
+
 class TooLarge(AppError):
     status = 413
     code = "body_too_large"
 
 
+class BodyTimeout(AppError):
+    status = 408
+    code = "body_timeout"
+
+
 async def body_bytes(request, maximum):
     result = bytearray()
-    async for chunk in request.stream():
-        if len(result) + len(chunk) > maximum:
-            raise TooLarge()
-        result.extend(chunk)
+    try:
+        async with asyncio.timeout(BODY_READ_SECONDS):
+            async for chunk in request.stream():
+                if len(result) + len(chunk) > maximum:
+                    raise TooLarge()
+                result.extend(chunk)
+    except TimeoutError:
+        raise BodyTimeout() from None
+    if len(result) != request.state.body_size:
+        raise AppError()
     return bytes(result)
 
 
@@ -216,10 +230,11 @@ def create_app(
             lengths = request.headers.getlist("content-length")
             if (
                 len(lengths) != 1
-                or not lengths[0].isdigit()
+                or not re.fullmatch(r"[0-9]{1,12}", lengths[0])
                 or int(lengths[0]) > 1048576
             ):
                 return JSONResponse({"error": "bounded_body_required"}, status_code=413)
+            request.state.body_size = int(lengths[0])
         with telemetry.tracer.start_as_current_span(
             "HTTP",
             kind=SpanKind.SERVER,
