@@ -38,6 +38,7 @@ from sova.adapters.postgres_verifier_registry import PostgresVerifierRegistry
 from sova.adapters.registration import registry_codec as codecs
 from sova.adapters.signed_evidence_codec import decode_envelope
 from sova.application.change_monitor import ChangeImpactSource
+from sova.application.exit_readiness import ExitReadiness
 from sova.application.handoff_admission import HandoffAdmission
 from sova.application.handoff_coordinator import AUTHORITY_RECOVERY_VERIFIER, HandoffCoordinator, SignedObligationEvidence
 from sova.application.migration_protection import MigrationProtection
@@ -374,6 +375,34 @@ class ControlPlane:
         return result | {"state": "held" if held else ("satisfied" if report["accepted"] else "blocked"),
                          "evaluated_at": report["assessed_at"], "valid_until": deadline.isoformat(),
                          "checks": checks}
+
+    def plan_independence(self, principal, application_id, plan_id):
+        tenant = self._require(principal, Role.AUDITOR)
+        plan = self._lifecycle(tenant).get_plan(application_id, plan_id)
+        compiled = PostgresCompiledPlans(self.connect, tenant_id=tenant).for_plan(plan)
+        result = {"plan_id": plan_id, "plan_digest": plan.fingerprint,
+                  "state": "unavailable", "authorizes_execution": False}
+        if self.settings is None:
+            return result
+        try:
+            coordinator, store = self._coordinator(tenant, application_id)
+            assessor = ExitReadiness(
+                store=store, evidence=coordinator.evidence, changes=coordinator.changes,
+                clock=self.clock, verifier_version=self.settings.evidence_verifier,
+            )
+            report = assessor.assess(compiled, plan)
+            held = store.active_hold(application_id)
+        except ContractError:
+            return result
+        if utc(self.clock()) >= datetime.fromisoformat(report["valid_until"]):
+            return result
+        return result | {
+            "state": "held" if held else "observed",
+            "observed_at": report["observed_at"], "valid_until": report["valid_until"],
+            "levels": {name: level["status"] for name, level in report["levels"].items()},
+            "identity": report["identity"], "residual_dependencies": report["residual_dependencies"],
+            "source_retirement_reviewable": report["source_retirement"]["reviewable"] and not held,
+        }
 
     def register(self, principal, kind, subject_id, document, *, expected_revision):
         tenant = self._require(principal, Role.REGISTRAR)

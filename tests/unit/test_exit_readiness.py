@@ -221,6 +221,16 @@ def test_a_change_after_the_drill_invalidates_it(now):
     assert "POLICY_CHANGED:target" in value["change_impact"]["reasons"]
 
 
+def test_read_window_cannot_outlive_a_current_signed_result(now):
+    h = handoff(now)
+    complete(h)
+    h["drills"]["IAM-10.old_issuer_rejected_after_end"] = (VerificationResult.PASS, -599)
+    report = assess(h)
+    assert report["valid_until"] == (h["clock"]["now"] + timedelta(seconds=1)).isoformat()
+    h["drills"]["IAM-10.old_issuer_rejected_after_end"] = (VerificationResult.PASS, -1)
+    assert assess(h)["valid_until"] == (h["clock"]["now"] + timedelta(seconds=15)).isoformat()
+
+
 def test_waivers_and_feed_gaps_never_prove_independence(now):
     h = handoff(now)
     complete(h)

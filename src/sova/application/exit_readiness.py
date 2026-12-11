@@ -9,6 +9,7 @@ source dependency, revoking platform access - is itself a scoped, approved
 operation outside this service; this service only judges its results.
 """
 
+from datetime import timedelta
 import json
 
 from sova.domain.contracts import ContractError, identifier, utc
@@ -66,11 +67,12 @@ class ExitReadiness:
             if found and not counted:
                 invalidated.add(o.obligation_id)
             evidence.extend(counted)
-        ids = [e.evidence_id for e in evidence]
-        if len(ids) != len(set(ids)):
+        by_id = {e.evidence_id: e for e in evidence}
+        if len(by_id) != len(evidence):
             raise ContractError("Ambiguous drill evidence")
+        observed_at = utc(self.clock())
         decision = evaluate_gate(Gate.POSTFLIGHT, obligations, tuple(evidence),
-                                 plan.revisions, now=utc(self.clock()))
+                                 plan.revisions, now=observed_at)
         verdicts = {}
         for d in decision.decisions:
             oid, reason = d.obligation.obligation_id, d.reason
@@ -84,6 +86,14 @@ class ExitReadiness:
                 result, reason = VerificationResult.UNKNOWN, "waiver_not_accepted"
             verdicts[oid] = DrillVerdict(result, d.evidence_id, reason)
         assessment = assess_exit(revision, record, verdicts)
+        # Limit the lifetime of the read-only display, including a negative
+        # conclusion based on a signed failure that could expire soon.
+        valid_until = min([observed_at + timedelta(seconds=15), *(
+            by_id[v.evidence_id].valid_until for v in verdicts.values()
+            if v.result in (VerificationResult.PASS, VerificationResult.FAIL) and v.evidence_id in by_id
+        )])
+        assessment["observed_at"] = observed_at.isoformat()
+        assessment["valid_until"] = valid_until.isoformat()
         assessment["change_impact"] = {"as_of": impact.as_of.isoformat(),
                                        "reasons": list(impact.reasons)}
         return assessment

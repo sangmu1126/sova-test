@@ -13,6 +13,7 @@ from support import permit_for
 
 from sova.adapters.postgres_effects import PostgresEffectJournal
 from sova.adapters.postgres_execution import PostgresExecutionOwnership
+from sova.adapters.postgres_governance import PostgresSecurityHolds
 from sova.adapters.postgres_operations import PostgresOperationRepository
 from sova.application.effects import EffectExecutor, UncertainEffect
 from sova.domain.change_impact import ChangeEvent, ChangeKind, PlanReevaluationRequired
@@ -25,6 +26,7 @@ from sova.domain.contracts import (
 from sova.domain.evidence import VerificationResult
 from sova.domain.handoff_authority import HandoffState
 from sova.domain.operations import OperationRequest
+from sova.security.domain.governance import SecurityHold
 
 pytestmark = pytest.mark.postgres
 OPERATION = "handoff-operation"
@@ -167,6 +169,54 @@ def test_independence_is_judged_from_signed_drills_after_completion(execution):
     assert after["source_retirement"] == {"approval": "SEPARATE_APPROVAL_REQUIRED",
                                           "reviewable": True}
     assert after["residual_dependencies"] == ["customer-owned-idp"]
+
+
+def test_independence_api_distinguishes_provider_exit_and_security_holds(execution):
+    TestClient = pytest.importorskip("fastapi.testclient").TestClient
+    from sova.service.api import create_app
+    from sova.service.control_plane import ControlPlane, Principal, Role, Settings
+
+    x = execution
+    for op in x["ops"]:
+        run_step(x, op)
+    drills = x["readiness"].obligations(x["revision"], x["plan"])
+    settings = Settings(
+        registry_verifier_version="registry-attestor", evidence_verifier=x["verifier"],
+        evidence_issuer=x["signer"].issuer_id, witness_for=lambda _: x["witness"],
+    )
+    plane = ControlPlane(x["connect"], clock=lambda: datetime.now(UTC), settings=settings)
+    roles = {"auditor": Role.AUDITOR, "operator": Role.OPERATOR}
+    app = create_app(plane, lambda header: Principal(header, x["tenant"], frozenset({roles[header]})))
+    path = f"/v1/tenants/{x['tenant']}/applications/{x['app']}/plans/{x['plan'].plan_id}/independence"
+    with TestClient(app) as client:
+        before = client.get(path, headers={"Authorization": "auditor"}).json()
+        assert before["levels"]["PROVIDER_EXIT_VERIFIED"] == "UNKNOWN"
+        assert before["source_retirement_reviewable"] is False
+        for drill in drills:
+            result = VerificationResult.FAIL if drill.obligation_id.startswith("exit.platform.") else VerificationResult.PASS
+            x["prove"](drill.obligation_id, result, obligation=drill)
+
+        read = client.get(path, headers={"Authorization": "auditor"})
+        assert read.status_code == 200
+        observed = read.json()
+        assert observed["plan_digest"] == x["plan"].fingerprint
+        assert observed["levels"]["PROVIDER_EXIT_VERIFIED"] == "PASS"
+        assert observed["levels"]["PLATFORM_EXIT_VERIFIED"] == "FAIL"
+        assert observed["source_retirement_reviewable"] is True
+        assert observed["authorizes_execution"] is False
+        assert client.get(path, headers={"Authorization": "operator"}).status_code == 403
+        other = path.replace(f"/tenants/{x['tenant']}/", "/tenants/other-tenant/")
+        assert client.get(other, headers={"Authorization": "auditor"}).status_code == 403
+        assert client.get(path.replace(x["plan"].plan_id, "another-plan"),
+                          headers={"Authorization": "auditor"}).status_code == 404
+
+        PostgresSecurityHolds(x["connect"], tenant_id=x["tenant"]).open_hold(
+            SecurityHold("review-hold", drills[0].scope, "security", "Private operator note",
+                         datetime.now(UTC) - timedelta(seconds=1)))
+        held = client.get(path, headers={"Authorization": "auditor"}).json()
+        assert held["state"] == "held" and held["source_retirement_reviewable"] is False
+        assert held["levels"] == observed["levels"]
+        assert "Private operator note" not in canonical_json(held)
 
 
 def test_execution_continues_after_a_restart_from_the_stored_plan(execution):

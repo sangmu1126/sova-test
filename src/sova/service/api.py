@@ -177,6 +177,10 @@ def create_app(plane, authenticate, *, ready=lambda: True, operational_reads=Non
     def plan_protection(application: str, plan: str, who=Depends(principal)):
         return plane.plan_protection(who, application, plan)
 
+    @app.get("/v1/tenants/{tenant}/applications/{application}/plans/{plan}/independence")
+    def plan_independence(application: str, plan: str, who=Depends(principal)):
+        return plane.plan_independence(who, application, plan)
+
     @app.get("/v1/tenants/{tenant}/registrations/{kind}/{subject}")
     def registration(kind: str, subject: str, who=Depends(principal)):
         found = plane.registration(who, kind, subject)
