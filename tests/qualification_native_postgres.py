@@ -215,7 +215,8 @@ def main(argv=None):
     parser.add_argument("--profile", choices=("moderate", "high"), default="high")
     parser.add_argument("--suite",
                         choices=("intake", "intake-status", "authority", "journey", "ai-upgrade", "ai-model",
-                                 "core", "scanned-runtime", "platform-sessions", "platform-exit", "recovery"),
+                                 "core", "scanned-runtime", "platform-sessions", "platform-exit", "recovery",
+                                 "alert-delivery"),
                         default="intake")
     parser.add_argument("--split-status-pool", action="store_true",
                         help="Reserve four admission and four status connections instead of sharing eight")
@@ -232,6 +233,7 @@ def main(argv=None):
     parser.add_argument("--browser-node", type=Path)
     parser.add_argument("--scanner-runtime", type=Path)
     parser.add_argument("--scanner-tool", type=Path)
+    parser.add_argument("--alert-runtime", type=Path)
     parser.add_argument("--local-model-config", type=Path)
     args = parser.parse_args(argv)
     intake_clients = args.intake_clients or (2 if args.parallel_intake_clients else 1)
@@ -251,6 +253,20 @@ def main(argv=None):
         tests = ("tests/integration/test_postgres_physical_recovery_worker.py",
                  "tests/integration/test_physical_recovery_settlement.py", "tests/integration/test_recovery_status.py")
         selector, suite_timeout = None, 420
+    elif args.suite == "alert-delivery":
+        if (not args.alert_runtime or not args.alert_runtime.is_file()
+                or os.environ.get("DOCKER_CONTEXT") != "desktop-linux"):
+            parser.error("Alert delivery requires a local Docker context and exact runtime image registrations")
+        bindings = json.loads(args.alert_runtime.read_text())
+        if (type(bindings) is not dict or set(bindings) != {"prometheus", "alertmanager", "haproxy", "python", "collector"}
+                or any(type(value) is not str or not re.fullmatch(r"(?:[a-z0-9./_-]+@)?sha256:[0-9a-f]{64}", value)
+                       for value in bindings.values())):
+            parser.error("Alert delivery requires all five pinned local images")
+        tests, selector, suite_timeout = (("tests/integration/test_otel_collector_runtime.py",),
+                                          "test_actual_database_login_failure_alerts or test_actual_attachment_unavailability_alerts",
+                                          720)
+        suite_env = {"DOCKER_CONTEXT": "desktop-linux", "SOVA_TEST_COLLECTOR": "1",
+                     "SOVA_TEST_LOCAL_ALERT_RUNTIME": str(args.alert_runtime.resolve())}
     elif args.suite == "platform-exit":
         tests, selector, suite_timeout = ("tests/integration/test_platform_exit.py",), None, 660
         keys = ("SOVA_TEST_KUBECONFIG", "SOVA_TEST_KUBE_CONTEXT", "SOVA_TEST_KEYCLOAK_URLS",
@@ -368,6 +384,14 @@ def main(argv=None):
             "postgres_fixtures.py", "postgres_business.py", "qualification_fixture_clock.py",
             "qualification_orders.py", "security_patch_support.py",
         ))
+    if args.suite == "alert-delivery":
+        sources.extend(repo / "tests" / path for path in (
+            "postgres_fixtures.py", "qualification_alert_delivery.py", "qualification_alert_receiver.py",
+            "integration/otel_metrics_backend.py",
+        ))
+        sources.extend(sorted((repo / "examples/consultation").glob("*.py")))
+        sources.extend(sorted((repo / "deploy/observability/metrics").glob("*")))
+        report["alert_runtime_sha256"] = sha256(args.alert_runtime.read_bytes()).hexdigest()
     if args.suite == "scanned-runtime":
         sources.extend(repo / "tests" / path for path in (
             "qualification_kind_scanner.py", "qualification_kind_harbor.py", "qualification_pool.py",
@@ -489,6 +513,20 @@ def main(argv=None):
                                     and recorded["profiles"].get("PROVIDER_EXIT_VERIFIED") == "UNKNOWN"
                                     and recorded.get("observation", {}).get("platform_rechecked") is True)
                 report["platform_exit_sha256"] = sha256(evidence.read_bytes()).hexdigest()
+        if args.suite == "alert-delivery":
+            receipts = {}
+            for key, label in (("database", "application"), ("attachment", "attachment")):
+                evidence = output / (label + "-alert-delivery") / "qualification.json"
+                if evidence.is_file():
+                    raw = evidence.read_bytes()
+                    recorded = json.loads(raw)
+                    if (recorded.get("network_removed") is True and recorded.get("containers_removed") is True
+                            and recorded.get("delivery") == [["firing", 503], ["firing", 204], ["resolved", 204]]):
+                        receipts[key] = sha256(raw).hexdigest()
+            report["alert_receipts_sha256"] = receipts
+            report["passed"] = report["passed"] and set(receipts) == {"database", "attachment"}
+            if sha256(args.alert_runtime.read_bytes()).hexdigest() != report["alert_runtime_sha256"]:
+                report["passed"] = False
         if args.suite == "ai-model":
             evidence = output / "local-model-dispatch.json"
             report["passed"] = report["passed"] and evidence.is_file()
