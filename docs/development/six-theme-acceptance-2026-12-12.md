@@ -25,6 +25,7 @@
 | --- | ---: | ---: | ---: | ---: | --- |
 | `17dbd56` OpenBao Agent·Versity | 6시간 10분 | 6,334 | 2 | 7.861초 | 미통과 |
 | `eca310e` OpenBao Agent·Versity, 앱의 mTLS | 3시간 | 3,031 | 0 | 8.252초 | 업무 관측 통과, 종료 검사 실패 |
+| `bed6a5e` OpenBao Agent·Versity, 1초 간격의 앱 mTLS | 45분 | 1,602 | 19 | 11.883초 | 미통과 |
 
 6시간 10분 시험의 응답 불가는 S3 읽기 전송 오류와 Transit TLS 오류 각 1건이었다. 두 표본에서 같은 회차 중 토큰 파일 변경은 관측되지 않았다. 이 결과만으로 원인을 확정할 수 없다. 3시간 시험에서 확인한 토큰 값 변경은 254회, 재시작 없이 교체한 앱 클라이언트 인증서는 50회다. 두 시험 모두 시험용 버킷의 종료 검사가 객체 목록의 첫 페이지에서 멈춰 `BucketNotEmpty`를 반환했다. 바깥 실행기는 각 전용 저장소 컨테이너와 두 시험 볼륨을 정리했다. 두 pytest의 종료 코드는 실패다.
 
@@ -32,6 +33,12 @@
 
 `bed6a5e`에서 전용 시험 버킷의 모든 목록 페이지를 읽은 뒤 정리하도록 수정했다. 실제 Versity에서 객체 1,001개를 만들고 첫 응답이 잘렸음을 확인한 뒤, 삭제된 버킷에 대한 HEAD의 HTTP 404까지 확인했다. 같은 묶음에서 실제 OpenBao Agent·Versity의 mTLS 첨부 경로 75초 동안 21회 성공·응답 불가 0건, 잘못된 저장 신원·서버 인증서 거부를 포함해 3개 시험이 통과했다. 시험 컨테이너와 볼륨은 모두 제거했다. 기존 두 장시간 실행의 판정은 그대로 기록한다. 원문은 `local-dev-records/sova-agent-cleanup-dec12-f39hSv/qualification`이며 JUnit SHA-256은 `9b615b5cfe6facd8626b2485819cc36e99430000c331e7968ff50749a013dcdf`다.
 
+45분 시험은 표본 간격을 1초로 좁혔다. 약 39분 이후 S3 읽기 타임아웃 1건과 쓰기 결과 미확정 18건이 관측됐다. 해당 시험이 사용한 버전에서는 미확정 쓰기의 확인 읽기 원인을 구분할 수 없다. 회전된 자격 관측은 63회였다. 버킷 정리 오류는 발생하지 않았고 시험 컨테이너와 볼륨도 제거했다. 원문은 `local-dev-records/sova-agent-dense-rerun-dec12-cbVDqt/qualification`, 상태 SHA-256은 `976486e3792d448d54ebce838db6c558299d9ad85e1aeb2f08def1707ecd4d5e`다.
+
+`a0e8aad`에서 쓰기 결과를 확인할 때 실패 원인을 안전한 코드로 남긴다. 전용 OpenBao·Versity에 같은 첨부를 다시 제출하고, 이어진 확인 읽기 하나에 HTTP 503을 반환하는 통제 시험을 실행했다. 미확정 쓰기와 `s3_read_unavailable` 원인을 함께 확인했다. 응답 복구 후 기존 암호문 바이트와 복호화 결과가 동일했다. 연결 시간 초과의 단위 시험도 정상 처리에 쓰기 재전송이 추가되지 않았음을 확인했다. 45분 시험의 18건은 실제 원인이 확인되지 않은 상태로 유지한다. 원문은 `local-dev-records/sova-attachment-unconfirmed-dec12-BY8pqi/qualification`, JUnit SHA-256은 `efb4a0a08593dcfbd4c63be0e19ff003a42b7ff2e4fa8e1823d60876ca9bce97`다.
+
 ## 공통 검증
 
 개인 저장소 Linux CI의 `71f517c`에서 Python 3.11·3.14 각각 2,151개, 콘솔 128개와 빌드·서식이 통과했다. 출발지와 목적지의 고객 자격은 같은 운영 계획·배포·기간으로 결속한 별도 기록을 요구한다. [Linux CI](https://github.com/sangmu1126/sova-test/actions/runs/48881268895) · [이전 종합 기록](six-theme-qualification-2026-12-07.md)
+
+`5849d8e` 고정 소스로 별도 실제 TLS PostgreSQL에서 주요 계약 152개, 복구 13개, 플랫폼 세션 24개를 통과했다. 주요 계약의 환경 의존 시험 5개는 제외했다. 세 실행에서 체크아웃 일치와 DB 시계·종료·파일 정리를 확인했다. 원문은 `local-dev-records/sova-final-native-regression-dec12-Rfrsqf`에 있다.
