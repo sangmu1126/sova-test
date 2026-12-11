@@ -104,9 +104,14 @@ def open_intake(config, *, tenant, run):
     return store
 
 
+_LOCK_INTAKE_REGISTRATION = "SELECT pg_advisory_xact_lock(hashtextextended('sova_order_intake.schema_roles',0))"
+
+
 def install_order_intake(conn):
     with conn.transaction():
+        conn.execute(_LOCK_INTAKE_REGISTRATION)
         conn.execute(migration_sql("postgres_order_intake_v1.sql"))
+        conn.execute(migration_sql("postgres_order_intake_v2.sql"))
 
 
 def bind_order_intake_role(conn, role, *, tenant, run, dispatch):
@@ -116,6 +121,7 @@ def bind_order_intake_role(conn, role, *, tenant, run, dispatch):
     if len(role.encode()) > 63 or type(dispatch) is not bool:
         raise ContractError("Dedicated intake login and explicit permission required")
     with conn.transaction():
+        conn.execute(_LOCK_INTAKE_REGISTRATION)
         valid = conn.execute("""SELECT oid, rolcanlogin AND NOT rolsuper AND NOT rolbypassrls
             AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolreplication
             AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member=pg_roles.oid)
@@ -133,6 +139,7 @@ def bind_order_intake_role(conn, role, *, tenant, run, dispatch):
             raise ContractError("Intake login already belongs to another scope or duty")
         conn.execute(sql.SQL("GRANT USAGE ON SCHEMA sova_order_intake TO {}").format(who))
         conn.execute(sql.SQL("GRANT EXECUTE ON FUNCTION sova_order_intake.run_allowed(text,text,boolean) TO {}").format(who))
+        conn.execute(sql.SQL("GRANT EXECUTE ON FUNCTION sova_order_intake.admitted_scope(boolean) TO {}").format(who))
         conn.execute(sql.SQL("GRANT SELECT ON sova_order_intake.orders TO {}").format(who))
         if dispatch:
             conn.execute(sql.SQL("GRANT UPDATE (state,attempts,lease_token,lease_until,ready_at,receipt,served_by) "

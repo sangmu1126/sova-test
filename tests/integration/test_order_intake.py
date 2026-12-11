@@ -33,6 +33,7 @@ from qualification_postgres import INTAKE_LOAD_PROFILES, certificates
 from test_order_http_handoff import http_business as http_business, migrate, prepare
 
 from sova.adapters.postgres_connections import ReusedConnections
+from sova.adapters.sql_resources import migration_sql
 from sova.application.service_contracts import example_service_contract
 from sova.domain.contracts import ContractError
 from sova.qualification.order_gateway import order_gateway
@@ -128,6 +129,48 @@ def test_status_pool_saturation_does_not_consume_an_admission_connection(intake_
     with psycopg.connect(postgres_database[0]) as admin:
         admin.execute("DELETE FROM sova_order_intake.run_roles WHERE role_name=%s", (role,))
     assert store.status(accepted, "customer-a") is None
+
+
+def test_scope_policy_upgrade_preserves_existing_registrations_and_enforces_role_boundaries(
+        intake_roles, postgres_database):
+    tenant, run = "intake-upgrade", uuid4().hex
+    intake, writer = intake_roles(tenant, run, pool_connections=1)
+    dispatch, worker = intake_roles(tenant, run, dispatch=True, pool_connections=1)
+    foreign, other = intake_roles(tenant, uuid4().hex)
+    dsn, _ = postgres_database
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        with admin.transaction():
+            for policy in ("registered_read", "registered_intake", "registered_dispatch"):
+                admin.execute(sql.SQL("DROP POLICY {} ON sova_order_intake.orders").format(sql.Identifier(policy)))
+            admin.execute(migration_sql("postgres_order_intake_v1.sql"))
+            for login in (writer, worker, other):
+                admin.execute(sql.SQL("REVOKE EXECUTE ON FUNCTION sova_order_intake.admitted_scope(boolean) FROM {}")
+                              .format(sql.Identifier(login)))
+        earlier = OrderIntent("upgrade", "buyer", "before", "12.00")
+        accepted = intake.accept(earlier)
+        with intake.connect() as conn:
+            old_backend, table_oid = conn.execute(
+                "SELECT pg_backend_pid(), 'sova_order_intake.orders'::regclass::oid").fetchone()
+        with dispatch.connect() as conn:
+            old_dispatch_backend = conn.execute("SELECT pg_backend_pid()").fetchone()[0]
+
+        install_order_intake(admin)
+        assert intake.accept(earlier) == accepted
+        assert foreign.status(UUID(hex=accepted["acceptance_id"]), "buyer") is None
+        assert intake.accept(OrderIntent("upgrade", "buyer", "after", "13.00"))["state"] == "accepted"
+        assert dispatch.claim().acceptance_id == UUID(hex=accepted["acceptance_id"])
+
+        with intake.connect() as conn:
+            assert conn.execute("SELECT pg_backend_pid(), 'sova_order_intake.orders'::regclass::oid").fetchone() == (
+                old_backend, table_oid)
+            assert conn.execute("SELECT * FROM sova_order_intake.admitted_scope(true)").fetchall() == []
+        with dispatch.connect() as conn:
+            assert conn.execute("SELECT pg_backend_pid()").fetchone()[0] == old_dispatch_backend
+        assert admin.execute("SELECT relforcerowsecurity FROM pg_class "
+                             "WHERE oid='sova_order_intake.orders'::regclass").fetchone() == (True,)
+        admin.execute("DELETE FROM sova_order_intake.run_roles WHERE role_name=%s", (worker,))
+        assert dispatch.claim() is None
+        assert intake.status(UUID(hex=accepted["acceptance_id"]), "buyer") is not None
 
 
 def test_role_bound_durable_intake_is_idempotent_and_capacity_limited(intake_roles, postgres_database):
