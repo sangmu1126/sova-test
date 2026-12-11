@@ -1,5 +1,5 @@
 from dataclasses import asdict, replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -169,6 +169,33 @@ def test_client_or_internal_span_cannot_inflate_server_request_counts(producer, 
                 authenticate_collector=lambda: None,
                 now=now,
             )
+
+
+def test_spans_and_health_share_an_exclusive_producer_expiry(producer):
+    expiry = datetime(2026, 12, 12, 5, 25, 0, 1, tzinfo=UTC)
+    expiry_ns = 1797053100000001000
+    now = expiry - timedelta(seconds=1)
+    producer = replace(producer, operational_signals=True, valid_until=expiry)
+    trace = frame(producer, now)
+    span = trace.resource_spans[0].scope_spans[0].spans[0]
+
+    module = pytest.importorskip("opentelemetry.proto.collector.logs.v1.logs_service_pb2")
+    log = module.ExportLogsServiceRequest()
+    resource = log.resource_logs.add()
+    for key, value in producer.labels.items():
+        resource.resource.attributes.add(key=key).value.string_value = value
+    event = resource.scope_logs.add().log_records.add(event_name="sova.workload.ready",
+                                                      trace_id=span.trace_id, span_id=span.span_id)
+
+    args = {"producers": (producer,), "authenticate_collector": lambda: True, "now": now}
+    span.end_time_unix_nano = event.time_unix_nano = expiry_ns - 1
+    assert project_otlp(trace.SerializeToString(), **args)[0].end_ns == expiry_ns - 1
+    assert project_otlp_health_events(log.SerializeToString(), **args)[0].timestamp_ns == expiry_ns - 1
+    span.end_time_unix_nano = event.time_unix_nano = expiry_ns
+    with pytest.raises(ContractError, match="exceeds producer registration"):
+        project_otlp(trace.SerializeToString(), **args)
+    with pytest.raises(ContractError, match="outside the ingestion window"):
+        project_otlp_health_events(log.SerializeToString(), **args)
 
 
 @pytest.mark.parametrize("fault", [None, "body", "attributes", "event", "future", "old", "scope", "opt-out", "conflict", "trace", "authorization"])

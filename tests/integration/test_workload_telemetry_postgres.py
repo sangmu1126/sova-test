@@ -13,7 +13,7 @@ from test_service_control_plane import register_everything, request_of, service 
 from sova.adapters.postgres_workload_telemetry import PostgresWorkloadTelemetry
 from sova.adapters.registration import registry_codec
 from sova.domain.contracts import ContractError, ResourceScope
-from sova.domain.telemetry import SpanObservation, WorkloadHealthEvent
+from sova.domain.telemetry import SpanObservation, WorkloadHealthEvent, utc_nanoseconds
 from sova.service.api import create_app
 from sova.service.auth import BearerAuthenticator
 from sova.service.control_plane import Role
@@ -52,6 +52,21 @@ def test_correlates_after_out_of_order_delivery_and_refuses_conflicting_retries(
     assert {item["correlation"] for item in reader.recent_health(scope, "a" * 64, now=now)["events"]} == {
         "trace_mismatch", "matched",
     }
+
+
+def test_persisted_health_uses_exact_as_of_and_window_start(telemetry_database):
+    now = datetime(2026, 12, 12, 5, 25, 0, 1, tzinfo=UTC)
+    now_ns = 1797053100000001000
+    window_start = now_ns - 300 * 10**9
+    scope = ResourceScope("tenant-" + uuid4().hex, "consultation", "vm", "app")
+    dsn, ingest, view = telemetry_database(scope.tenant_id)
+    writer = PostgresWorkloadTelemetry(lambda: psycopg.connect(dsn, user=ingest), tenant_id=scope.tenant_id)
+    reader = PostgresWorkloadTelemetry(lambda: psycopg.connect(dsn, user=view), tenant_id=scope.tenant_id)
+    writer.record(tuple(WorkloadHealthEvent(scope, "a" * 64, str(index) * 32, "f" * 16, at, "sova.workload.ready")
+                        for index, at in enumerate((window_start - 1, window_start, now_ns, now_ns + 1), start=1)))
+    assert [event["timestamp_ns"] for event in reader.recent_health(scope, "a" * 64, now=now)["events"]] == [
+        str(now_ns), str(window_start),
+    ]
 
 
 def test_dedicated_writer_and_reader_cannot_change_other_control_plane_state(telemetry_database, now):
@@ -105,7 +120,7 @@ def test_only_registered_app_auditor_can_query_persisted_health(service, telemet
     tenant, app, plane = service["tenant"], service["app"], service["plane"]
     dsn, ingest, read = telemetry_database(tenant)
     scope = ResourceScope(tenant, app, "aws-source", "consultation")
-    event = WorkloadHealthEvent(scope, "a" * 64, "1" * 32, "2" * 16, int(now.timestamp() * 10**9), "sova.workload.ready")
+    event = WorkloadHealthEvent(scope, "a" * 64, "1" * 32, "2" * 16, utc_nanoseconds(now), "sova.workload.ready")
     writer = PostgresWorkloadTelemetry(lambda: psycopg.connect(dsn, user=ingest), tenant_id=tenant)
     writer.record((event,))
     entry = {"tenant_id": tenant, "application_id": app, "health": None, "cost": None,

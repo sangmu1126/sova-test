@@ -5,8 +5,8 @@ from contextlib import contextmanager
 from psycopg.types.json import Jsonb
 
 from sova.adapters.postgres_plans import PostgresLifecycleRepository
-from sova.domain.contracts import ContractError, ResourceScope, digest, utc
-from sova.domain.telemetry import SpanObservation, WorkloadHealthEvent
+from sova.domain.contracts import ContractError, ResourceScope, digest
+from sova.domain.telemetry import SpanObservation, WorkloadHealthEvent, utc_nanoseconds
 
 
 _INPUT = """jsonb_to_recordset(%s) AS input (
@@ -113,7 +113,7 @@ class PostgresWorkloadTelemetry:
                 raise ContractError("Typed telemetry scope required")
             self.repository.require_scope(scope)
             digest(revision)
-        now_ns = int(utc(now).timestamp() * 10**9)
+        now_ns = utc_nanoseconds(now)
         boundary = now_ns - window_seconds * 10**9
         with self._transaction() as conn:
             conn.execute("SET LOCAL statement_timeout='750ms'")

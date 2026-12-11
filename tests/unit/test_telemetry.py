@@ -1,5 +1,5 @@
 from dataclasses import asdict, replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -113,3 +113,21 @@ def test_missing_collector_loss_evidence_is_not_a_zero_loss_assertion(
     assert not missing["no_reported_loss"] and not missing["sample_usable"]
     known = window((sample(),), scope, now, dropped_count=0)
     assert known["loss_observation_available"] and known["sample_usable"]
+
+
+def test_sample_window_has_exact_nanosecond_boundaries(sample, scope):
+    end = datetime(2026, 12, 12, 5, 25, 0, 1, tzinfo=UTC)
+    end_ns = 1797053100000001000
+    lower_ns = end_ns - 60 * 10**9
+
+    def observe(at):
+        return window((sample(start_ns=at - 10, end_ns=at),), scope, end)
+
+    assert observe(lower_ns)["observed_requests"] == 1
+    assert observe(end_ns - 1)["observed_requests"] == 1
+    for at in (lower_ns - 1, end_ns):
+        with pytest.raises(ContractError, match="outside declared observation window"):
+            observe(at)
+
+    with pytest.raises(ContractError, match="span duration"):
+        sample(start_ns=2**63 - 1, end_ns=2**63)

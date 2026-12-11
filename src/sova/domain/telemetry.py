@@ -7,12 +7,19 @@ labels. A sampled observation window is never treated as total traffic or billin
 """
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 import math
 import re
 
 from sova.domain.contracts import ContractError, ResourceScope, digest, identifier, utc
 
 OPERATIONAL_EVENTS = ("sova.workload.ready", "sova.workload.degraded", "sova.workload.recovered")
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def utc_nanoseconds(value):
+    elapsed = utc(value) - _EPOCH
+    return (elapsed.days * 86400 + elapsed.seconds) * 10**9 + elapsed.microseconds * 1000
 
 
 def _verify_trace_context(trace_id, span_id):
@@ -61,7 +68,7 @@ class SpanObservation:
         if (
             type(self.start_ns) is not int
             or type(self.end_ns) is not int
-            or not 0 < self.start_ns <= self.end_ns
+            or not 0 < self.start_ns <= self.end_ns < 2**63
             or self.end_ns - self.start_ns > 3600 * 10**9
         ):
             raise ContractError("Bounded nonnegative span duration required")
@@ -132,7 +139,7 @@ def observation_window(
     ):
         raise ContractError("Bounded observation window and loss count required")
     unique = {}
-    start_ns, end_ns = int(start.timestamp() * 10**9), int(end.timestamp() * 10**9)
+    start_ns, end_ns = utc_nanoseconds(start), utc_nanoseconds(end)
     for span in spans:
         if (
             not isinstance(span, SpanObservation)

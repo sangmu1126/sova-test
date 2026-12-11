@@ -8,7 +8,7 @@ events, links, names and raw attributes are not retained in the projection.
 from sova_security.contracts.authority import require_accept
 
 from sova.domain.contracts import ContractError, utc
-from sova.domain.telemetry import WorkloadHealthEvent, normalize_http_span
+from sova.domain.telemetry import WorkloadHealthEvent, normalize_http_span, utc_nanoseconds
 from sova.adapters.otel_collector import TelemetryProducer
 
 
@@ -76,10 +76,11 @@ def project_otlp(raw, producers, *, authenticate_collector, now):
     if total > 4096:
         raise ContractError("OTLP span capacity exceeded")
     now = utc(now)
-    future_limit = int(now.timestamp() * 10**9) + 5 * 10**9
+    future_limit = utc_nanoseconds(now) + 5 * 10**9
     output = []
     for resource in message.resource_spans:
         p = _producer(resource.resource, producers, now)
+        expiry = utc_nanoseconds(p.valid_until)
         for group in resource.scope_spans:
             for span in group.spans:
                 if span.kind != 2:
@@ -101,6 +102,8 @@ def project_otlp(raw, producers, *, authenticate_collector, now):
                 )
                 if projected.end_ns > future_limit:
                     raise ContractError("Future telemetry observation rejected")
+                if projected.end_ns >= expiry:
+                    raise ContractError("Telemetry observation exceeds producer registration")
                 output.append(projected)
     return tuple(output)
 
@@ -116,11 +119,11 @@ def project_otlp_health_events(raw, producers, *, authenticate_collector, now):
     if sum(len(group.log_records) for resource in message.resource_logs for group in resource.scope_logs) > 512:
         raise ContractError("OTLP event capacity exceeded")
     now = utc(now)
-    now_ns = int(now.timestamp() * 10**9)
+    now_ns = utc_nanoseconds(now)
     output = {}
     for resource in message.resource_logs:
         producer = _producer(resource.resource, producers, now)
-        upper = min(now_ns + 5 * 10**9, int(producer.valid_until.timestamp() * 10**9) - 1)
+        upper = min(now_ns + 5 * 10**9, utc_nanoseconds(producer.valid_until) - 1)
         if not producer.operational_signals:
             raise ContractError("Operational telemetry is disabled for this producer")
         for group in resource.scope_logs:
