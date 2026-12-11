@@ -1,6 +1,7 @@
 """An isolated OpenBao Transit process and the loopback S3 integration fixture."""
 
 import base64
+from contextlib import contextmanager
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -100,8 +101,9 @@ def transit(tmp_path, request):
     ca_file, key_file = certificate(tmp_path)
     context = ssl.create_default_context(cafile=str(ca_file))
     client_tls = ""
-    if getattr(request, "param", None) == "require-client":
-        client_ca, admin_pair, *_ = request.getfixturevalue("transit_client_identity")
+    if (getattr(request, "param", None) == "require-client"
+            or os.environ.get("SOVA_TEST_AGENT_MTLS") == "1"):
+        (client_ca, _), admin_pair, *_ = request.getfixturevalue("transit_client_identity")
         context.load_cert_chain(*admin_pair)
         client_tls = f'  tls_client_ca_file = "{client_ca}"\n  tls_require_and_verify_client_cert = true\n'
     with socket.socket() as listener, socket.socket() as peer:
@@ -265,12 +267,12 @@ def transit_client_identity(tmp_path):
         for name in ("initial", "replacement")
     )
     untrusted = client_credential(other / "outside", common_name="consultation", ca=outside_ca, ca_key=outside_key)
-    return ca, admin, first, replacement, untrusted
+    return (ca, key), admin, first, replacement, untrusted
 
 
 @pytest.mark.parametrize("transit", ["require-client"], indirect=True)
 def test_transit_client_certificate_is_required_and_rotates_without_app_restart(
-    transit, transit_client_identity, tmp_path,
+    transit, transit_client_identity, tmp_path, monkeypatch,
 ):
     endpoint, _, ca_file, _, token_file, _, admin, issue_token = transit
     _, _, first, replacement, untrusted = transit_client_identity
@@ -295,6 +297,25 @@ def test_transit_client_certificate_is_required_and_rotates_without_app_restart(
     with pytest.raises(ObjectUnavailable, match="^transit_tls$"):
         client.decrypt(attachment, ciphertext)
     rotate(replacement)
+    assert client.decrypt(attachment, ciphertext) == content
+
+    from examples.consultation import onprem_objects
+
+    @contextmanager
+    def swap_before_second_open(path):
+        first_open = not swapped
+        with open_original(path) as source:
+            if first_open:
+                swapped.append(True)
+                rotate(first)
+            yield source
+
+    open_original, swapped = onprem_objects.private_file, []
+    with monkeypatch.context() as fault:
+        fault.setattr(onprem_objects, "private_file", swap_before_second_open)
+        with pytest.raises(ObjectUnavailable, match="^transit_client_identity_unavailable$"):
+            client.decrypt(attachment, ciphertext)
+    assert swapped == [True]
     assert client.decrypt(attachment, ciphertext) == content
 
     pem_file.chmod(0o644)
@@ -430,8 +451,10 @@ def test_native_agent_renews_and_reauthenticates_with_the_registered_leaf(transi
     endpoint, _, ca, ca_key, manual_token, audit, admin, _ = transit
     attached = request.getfixturevalue("protected_store") if serve_attachments else None
     profile = Path(__file__).resolve().parents[2] / "examples/consultation/openbao-agent.hcl"
-    original = client_credential(tmp_path / "first", common_name="consultation", ca=ca, ca_key=ca_key)
-    rotated = client_credential(tmp_path / "second", common_name="consultation", ca=ca, ca_key=ca_key)
+    strict_transport = os.environ.get("SOVA_TEST_AGENT_MTLS") == "1"
+    signer_ca, signer_key = request.getfixturevalue("transit_client_identity")[0] if strict_transport else (ca, ca_key)
+    original = client_credential(tmp_path / "first", common_name="consultation", ca=signer_ca, ca_key=signer_key)
+    rotated = client_credential(tmp_path / "second", common_name="consultation", ca=signer_ca, ca_key=signer_key)
     cp, kp = (tmp_path / name for name in ("agent-client.pem", "agent-client.key"))
     cp.write_bytes(original[0].read_bytes())
     kp.touch(mode=0o600)
@@ -472,21 +495,33 @@ def test_native_agent_renews_and_reauthenticates_with_the_registered_leaf(transi
         context.load_cert_chain(*map(str, pair))
         return gateway_call(endpoint, context, login, {"name": "consultation-transit"})[0]
 
+    app_client_pem = None
+    if strict_transport:
+        app_client_pem = tmp_path / "workload-identity.pem"
+        if not attached:
+            app_pair = request.getfixturevalue("transit_client_identity")[2]
+            replace_token(app_client_pem, "".join(path.read_text() for path in app_pair))
+
     trust(original[0])
     assert for_leaf(rotated) in (400, 403)
     cipher = TransitCipher(endpoint=endpoint, ca_file=ca, token_file=token,
-                           mount=MOUNT, key=KEY, scope=SCOPE)
+                           mount=MOUNT, key=KEY, scope=SCOPE, client_pem_file=app_client_pem)
     content = b"registered native agent credential rotation"
     identity = str(uuid4())
     key_version = 1
+    app_rotations = 0
 
     def check_objects(round_number):
-        nonlocal key_version
+        nonlocal key_version, app_rotations
         objects, root, bucket = attached
         attachment = str(uuid4())
         if round_number // 15 + 1 > key_version:
             assert admin(f"{MOUNT}/keys/{KEY}/rotate", {})[0] in {200, 204}
             key_version += 1
+        if strict_transport and round_number // 60 > app_rotations:
+            app_rotations += 1
+            app_pair = request.getfixturevalue("transit_client_identity")[2 + app_rotations % 2]
+            replace_token(app_client_pem, "".join(path.read_text() for path in app_pair))
         objects.put(attachment, content)
         assert objects.get(identity) == objects.get(attachment) == content
         if round_number in (0, 15):
@@ -518,7 +553,10 @@ def test_native_agent_renews_and_reauthenticates_with_the_registered_leaf(transi
                 assert attached[0].get(identity) == content
             info_status, info = admin("auth/token/lookup", {"token": first})
             assert info_status == 200 and set(info["data"]["policies"]) == {"attachment-app", "transit-renewal"}
-            assert gateway_call(endpoint, ssl.create_default_context(cafile=str(ca)), f"{MOUNT}/keys/{KEY}", token=first)[0] == 403
+            initial_context = ssl.create_default_context(cafile=str(ca))
+            if strict_transport:
+                initial_context.load_cert_chain(*original)
+            assert gateway_call(endpoint, initial_context, f"{MOUNT}/keys/{KEY}", token=first)[0] == 403
             until(renewal_seen, seconds=20, message="Native Agent token renewal was not audited")
 
             assert admin(role, method="DELETE")[0] == 204
@@ -538,7 +576,10 @@ def test_native_agent_renews_and_reauthenticates_with_the_registered_leaf(transi
             replacement = until(lambda: (value := token_value()) and value != first and value, seconds=30,
                                 message="Replacement certificate did not produce a new credential")
             assert cipher.decrypt(identity, ciphertext) == content
-            assert gateway_call(endpoint, ssl.create_default_context(cafile=str(ca)), f"{MOUNT}/keys/{KEY}", token=replacement)[0] == 403
+            replacement_context = ssl.create_default_context(cafile=str(ca))
+            if strict_transport:
+                replacement_context.load_cert_chain(*rotated)
+            assert gateway_call(endpoint, replacement_context, f"{MOUNT}/keys/{KEY}", token=replacement)[0] == 403
             if attached is not None:
                 assert attached[0].get(identity) == content
             verify_agent_during_expiry(cipher, token, identity, content, ciphertext,
@@ -546,6 +587,11 @@ def test_native_agent_renews_and_reauthenticates_with_the_registered_leaf(transi
             output.flush()
             log = (tmp_path / "native-agent.log").read_text()
             assert first not in log and replacement not in log
+            if strict_transport and (report := os.environ.get("SOVA_TEST_AGENT_SOAK_REPORT")):
+                Path(report).with_suffix(".app-tls-rotations.json").write_text(json.dumps({
+                    "client_certificate_required": True, "rotations": app_rotations,
+                    "application_restart": False, "identity_keys_recorded": False,
+                }) + "\n")
         finally:
             proc.terminate()
             try:
@@ -676,7 +722,7 @@ class Relay(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def protected_store(s3_stores, transit, monkeypatch, tmp_path):
+def protected_store(s3_stores, transit, monkeypatch, tmp_path, request):
     from examples.consultation.service import configured_objects
 
     _, _, ca_file, key_file, token_file, _, _, _ = transit
@@ -733,6 +779,11 @@ def protected_store(s3_stores, transit, monkeypatch, tmp_path):
                 "CONSULTATION_TRANSIT_KEY": KEY,
                 "CONSULTATION_TRANSIT_SCOPE": SCOPE,
             }
+            if os.environ.get("SOVA_TEST_AGENT_MTLS") == "1":
+                identity_file = tmp_path / "workload-identity.pem"
+                pair = request.getfixturevalue("transit_client_identity")[2]
+                replace_token(identity_file, "".join(path.read_text() for path in pair))
+                values["CONSULTATION_TRANSIT_CLIENT_PEM_FILE"] = str(identity_file)
             for field, value in values.items():
                 monkeypatch.setenv(field, value)
             objects = configured_objects()
