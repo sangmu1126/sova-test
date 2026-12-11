@@ -20,6 +20,10 @@ from sova.domain.contracts import ContractError
 
 _PG_REFUSALS = ("password authentication failed", "is not permitted to log in",
                 "permission denied", "no pg_hba.conf entry")
+_REQUIRED_LOCKOUTS = frozenset(("kubernetes", "postgresql", "postgresql-sessions",
+                                "identity-provider", "object-storage"))
+_REQUIRED_OPERATIONS = frozenset(("deploy_with_rotated_secret", "new_connection_stores_data",
+                                  "backup_and_restore", "reset_a_users_password"))
 
 
 def kubernetes_token(request):
@@ -50,6 +54,25 @@ def postgres_role(connect):
         return None, {"surface": "postgresql", "outcome": "undecided"}
 
 
+def postgres_sessions(audit_connect, *, role, database):
+    """Use the customer's independent connection to check old sessions in the target database."""
+    surface = "postgresql-sessions"
+    try:
+        with audit_connect() as conn:
+            observed, remaining = conn.execute(
+                """SELECT current_database()::text, count(*) FROM pg_catalog.pg_stat_activity
+                   WHERE datname=current_database() AND usename=%s AND backend_type='client backend'""",
+                (role,),
+            ).fetchone()
+    except (psycopg.Error, OSError, TypeError, ValueError):
+        return None, {"surface": surface, "outcome": "undecided"}
+    if observed != database:
+        return None, {"surface": surface, "outcome": "undecided"}
+    return remaining == 0, {"surface": surface,
+                            "outcome": "closed" if remaining == 0 else "still_connected",
+                            "remaining_sessions": remaining}
+
+
 def oidc_admin(http, token_url, *, username, password, client_id="admin-cli"):
     """The platform's identity-provider administrator, by a token request."""
     try:
@@ -61,8 +84,12 @@ def oidc_admin(http, token_url, *, username, password, client_id="admin-cli"):
     if response.status_code == 200:
         return False, {"surface": "identity-provider", "outcome": "accepted"}
     if response.status_code in (400, 401, 403):
-        return True, {"surface": "identity-provider",
-                      "outcome": f"refused {response.status_code}"}
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if type(body) is dict and body.get("error") in ("invalid_grant", "access_denied"):
+            return True, {"surface": "identity-provider", "outcome": f"refused {response.status_code}"}
     return None, {"surface": "identity-provider", "outcome": f"status {response.status_code}"}
 
 
@@ -75,8 +102,7 @@ def s3_account(client, bucket):
         return False, {"surface": "object-storage", "outcome": "accepted"}
     except ClientError as error:
         code = error.response.get("Error", {}).get("Code", "")
-        if code in ("AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch",
-                    "AllAccessDisabled"):
+        if code in ("AccessDenied", "InvalidAccessKeyId", "AllAccessDisabled"):
             return True, {"surface": "object-storage", "outcome": f"refused {code}"}
         return None, {"surface": "object-storage", "outcome": "undecided"}
     except BotoCoreError:
@@ -91,9 +117,10 @@ def platform_exit(lockouts, operations):
     ``(succeeded, observation)`` for what the customer did with its own
     credentials only. The drill passes only if every platform credential was
     refused and every customer operation succeeded; one undecided lockout is
-    enough to withhold the pass."""
-    if not lockouts or not operations:
-        raise ContractError("Platform credentials and customer operations required")
+    enough to withhold the pass. This drill qualifies the Kubernetes, PostgreSQL,
+    OIDC and S3 profile. Other profiles need their own set of obligations."""
+    if not _REQUIRED_LOCKOUTS <= lockouts.keys() or not _REQUIRED_OPERATIONS <= operations.keys():
+        raise ContractError("The platform exit profile requires every credential and customer operation")
     locked = {name: probe() for name, probe in sorted(lockouts.items())}
     done = {name: run() for name, run in sorted(operations.items())}
     passed = all(r is True for r, _ in locked.values()) and all(

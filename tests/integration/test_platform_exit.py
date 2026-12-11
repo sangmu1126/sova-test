@@ -65,13 +65,14 @@ def environment(postgres_database, business, keycloak_servers, realm_name, s3_st
 
 
 def test_the_platform_is_locked_out_and_the_customer_operates_alone(
-        postgres_database, business, environment):
+        postgres_database, business, environment, request):
     env, names = environment, business["names"]
     x = run_handoff(postgres_database, datetime.now(UTC) - timedelta(seconds=1), business,
                     adjust=without_transport_control)
     assert x["record"].state == HandoffState.HANDOFF_COMPLETE, (
         x["record"].reason, x["record"].held_from, x["observed"].get("uncertain"),
         x["observed"].get("failed"))
+    platform.retain_postgres_session(request, business["dsn"], names["tgt"], env["granted"]["role"])
     held = platform.lockouts(
         env["granted"], kubernetes_request=lambda: env["controls"]().service("orders"),
         admin_dsn=business["dsn"], target_db=names["tgt"], keycloak=env["kc"],
@@ -79,7 +80,7 @@ def test_the_platform_is_locked_out_and_the_customer_operates_alone(
     assert {name: probe()[0] for name, probe in held.items()} == dict.fromkeys(held, False)
 
     platform.revoke(env["granted"], context=env["context"], namespace=env["namespace"],
-                    admin_dsn=business["dsn"], keycloak=env["kc"], s3_root=env["root"],
+                    admin_dsn=business["dsn"], target_db=names["tgt"], keycloak=env["kc"], s3_root=env["root"],
                     bucket=env["bucket"],
                     platform_principal=env["stores"]["platform_principal"])
     operations = platform.customer_operations(

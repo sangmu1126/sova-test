@@ -31,6 +31,7 @@ CORE_TESTS = (
     "tests/integration/test_migration_phase_runner.py",
     "tests/integration/test_postgres_security_patch.py",
     "tests/integration/test_workload_telemetry_postgres.py",
+    "tests/integration/test_postgres_platform_sessions.py",
     "tests/integration/test_hosted_ai_text.py",
     "tests/unit/test_operational_reads.py",
     "tests/unit/test_prometheus_samples.py",
@@ -213,7 +214,7 @@ def main(argv=None):
     parser.add_argument("--profile", choices=("moderate", "high"), default="high")
     parser.add_argument("--suite",
                         choices=("intake", "intake-status", "authority", "journey", "ai-upgrade", "ai-model",
-                                 "core", "scanned-runtime"),
+                                 "core", "scanned-runtime", "platform-sessions"),
                         default="intake")
     parser.add_argument("--split-status-pool", action="store_true",
                         help="Reserve four admission and four status connections instead of sharing eight")
@@ -242,6 +243,9 @@ def main(argv=None):
                     "or http_accepts_while or restart_recovers")
     elif args.suite == "intake-status":
         tests, selector = ("tests/integration/test_order_intake.py",), "status_batch"
+    elif args.suite == "platform-sessions":
+        tests, selector = ("tests/integration/test_postgres_platform_sessions.py",
+                           "tests/unit/test_platform_lockout.py"), None
     elif args.suite == "ai-upgrade":
         tests, selector = ("tests/integration/test_ai_dispatch_schema_upgrade.py",), None
     elif args.suite == "ai-model":
@@ -330,6 +334,8 @@ def main(argv=None):
         sources.extend(repo / "tests" / path for path in (
             "postgres_fixtures.py", "security_patch_support.py", "oidc_fixture.py", "ai_quality_samples.py",
         ))
+    if args.suite in ("core", "platform-sessions"):
+        sources.append(repo / "tests" / "platform_exit_support.py")
     if args.suite == "scanned-runtime":
         sources.extend(repo / "tests" / path for path in (
             "qualification_kind_scanner.py", "qualification_kind_harbor.py", "qualification_pool.py",

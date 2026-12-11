@@ -94,7 +94,7 @@ def run(adapter, action):
 
 def test_leaving_gcp_completely_is_measured_dependency_by_dependency(
         postgres_database, cloudsql_business, gcs_stores, s3_stores, gcp_secrets, idp_tenant,
-        keycloak_target, keycloak_servers, kind_secrets, cloud_run_app, dns_zone, gcp_rest):
+        keycloak_target, keycloak_servers, kind_secrets, cloud_run_app, dns_zone, gcp_rest, request):
     db_exec = platform.postgres_exec()
     if not db_exec or s3_stores["platform"] is None:
         pytest.skip("SOVA_TEST_POSTGRES_EXEC (or _CONTAINER) and SOVA_TEST_S3_PLATFORM are required")
@@ -147,14 +147,14 @@ def test_leaving_gcp_completely_is_measured_dependency_by_dependency(
         _leave(b, kc, target_probes, idp_tenant, users, onprem_password, migrated_at,
                identity, source_tokens, route, record, compute, old, cloud_run_app,
                objects, gcp_secrets, gcp_rest, kind_secrets, keycloak_servers, s3_stores,
-               postgres_database, db_exec)
+               postgres_database, db_exec, request)
     finally:
         objects.cleanup()
 
 
 def _leave(b, kc, target_probes, idp_tenant, users, onprem_password, migrated_at, identity,
            source_tokens, route, record, compute, old, app, objects, gcp_secrets, gcp_rest,
-           kind_secrets, keycloak_servers, s3_stores, postgres_database, db_exec):
+           kind_secrets, keycloak_servers, s3_stores, postgres_database, db_exec, request):
     # -- the data, through the protocol, with the identity obligations ---------
     def readback_of(adapter, action):
         observation = adapter.readback(command(adapter.adapter_id, action), datetime.now(UTC))
@@ -232,6 +232,7 @@ def _leave(b, kc, target_probes, idp_tenant, users, onprem_password, migrated_at
                              keycloak=keycloak_servers["target"], s3_root=s3_root,
                              bucket=objects.buckets["target"],
                              platform_principal=s3_stores["platform_principal"])
+    platform.retain_postgres_session(request, local, tgt, granted["role"])
     held = platform.lockouts(
         granted, kubernetes_request=lambda: kind_secrets["controls"]().secret("orders-db"),
         admin_dsn=local, target_db=tgt, keycloak=keycloak_servers["target"],
@@ -349,7 +350,7 @@ def _leave(b, kc, target_probes, idp_tenant, users, onprem_password, migrated_at
 
     # -- last, the platform leaves: the customer revokes it and runs alone -----
     platform.revoke(granted, context=kind_secrets["context"],
-                    namespace=kind_secrets["namespace"], admin_dsn=local,
+                    namespace=kind_secrets["namespace"], admin_dsn=local, target_db=tgt,
                     keycloak=keycloak_servers["target"], s3_root=s3_root,
                     bucket=objects.buckets["target"],
                     platform_principal=s3_stores["platform_principal"])

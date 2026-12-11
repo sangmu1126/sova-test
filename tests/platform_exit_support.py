@@ -81,6 +81,7 @@ def lockouts(granted, *, kubernetes_request, admin_dsn, target_db, keycloak, pla
         "kubernetes": lambda: lockout.kubernetes_token(kubernetes_request),
         "postgresql": lambda: lockout.postgres_role(lambda: psycopg.connect(
             admin_dsn, dbname=target_db, user=granted["role"], connect_timeout=5)),
+        "postgresql-sessions": lambda: _platform_session_refusal(admin_dsn, target_db, granted["role"]),
         "identity-provider": lambda: lockout.oidc_admin(
             httpx.Client(timeout=10), f"{keycloak.url}/realms/master/protocol/openid-connect"
             "/token", username=granted["admin_user"][0], password=granted["admin_user"][1]),
@@ -88,12 +89,34 @@ def lockouts(granted, *, kubernetes_request, admin_dsn, target_db, keycloak, pla
     }
 
 
-def revoke(granted, *, context, namespace, admin_dsn, keycloak, s3_root, bucket,
+def _platform_session_refusal(admin_dsn, target_db, role):
+    return lockout.postgres_sessions(lambda: psycopg.connect(admin_dsn, dbname=target_db, connect_timeout=5),
+                                     role=role, database=target_db)
+
+
+def retain_postgres_session(request, admin_dsn, target_db, role):
+    session = psycopg.connect(admin_dsn, dbname=target_db, user=role, connect_timeout=5, autocommit=True)
+    request.addfinalizer(session.close)
+    assert session.execute("SELECT 1").fetchone() == (1,)
+    return session
+
+
+def revoke_postgres(admin_dsn, target_db, role):
+    with psycopg.connect(admin_dsn, dbname=target_db, autocommit=True) as admin:
+        admin.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(sql.Identifier(role)))
+        admin.execute(
+            """SELECT pg_catalog.pg_terminate_backend(pid,2500) FROM pg_catalog.pg_stat_activity
+               WHERE usename=%s AND datname=current_database() AND backend_type='client backend'
+                 AND pid<>pg_catalog.pg_backend_pid()""",
+            (role,),
+        ).fetchall()
+
+
+def revoke(granted, *, context, namespace, admin_dsn, target_db, keycloak, s3_root, bucket,
            platform_principal):
     """The customer revokes everything the platform held, with its own tools."""
     kubectl(context, "-n", namespace, "delete", "rolebinding,serviceaccount", "sova-handoff")
-    with psycopg.connect(admin_dsn, autocommit=True) as admin:
-        admin.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(sql.Identifier(granted["role"])))
+    revoke_postgres(admin_dsn, target_db, granted["role"])
     keycloak.call("DELETE", f"/master/users/{granted['admin_id']}")
     S3BucketPolicyAccess(s3_root, bucket).deny("CustomerRevokedPlatform", (platform_principal,))
 
