@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from hashlib import file_digest, sha256
 import json
+import os
 from pathlib import Path
 import subprocess
 import time
@@ -100,8 +101,11 @@ class LiveScannedDeployment(LiveHarborDeployment):
         report = self.scan_root / (name + ".json")
         invocation = subprocess.run(
             [str(self.scanner), "image", "--cache-dir", str(self.scan_root / "cache"), "--offline-scan",
-             "--skip-db-update", "--skip-java-db-update", "--scanners", "vuln", "--list-all-pkgs",
+             "--skip-db-update", "--skip-java-db-update", "--skip-version-check", "--disable-telemetry",
+             "--scanners", "vuln", "--list-all-pkgs", "--ignorefile", "/dev/null",
+             "--ignore-unfixed=false", "--severity", "UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL",
              "--format", "json", "--input", str(self.assets / (side + "-layout")), "--output", str(report)],
+            cwd=self.scan_root, env={key: value for key, value in os.environ.items() if not key.startswith("TRIVY_")},
             capture_output=True, timeout=45, check=False,
         )
         if invocation.returncode or _sha(self.database) != self.pins["database_content"]:

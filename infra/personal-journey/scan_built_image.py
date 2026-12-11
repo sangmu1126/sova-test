@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import subprocess
 import tarfile
+from tempfile import TemporaryDirectory
 
 
 def bind_config(image, scan, archive):
@@ -53,6 +54,9 @@ def main():
         help="New receipt directory for binding an existing raw scan; preserve every old byte",
     )
     a = p.parse_args()
+    a.image = a.image.resolve(strict=True)
+    a.trivy = a.trivy.resolve(strict=True)
+    a.cache = a.cache.resolve(strict=True)
     os.umask(0o077)
     metadata_path = a.cache / "db/metadata.json"
     metadata = json.loads(metadata_path.read_text())
@@ -141,30 +145,38 @@ def main():
         raise ValueError(
             "Loaded architecture/user differs from the declared native artifact"
         )
-    result = subprocess.run(
-        [
-            str(a.trivy),
-            "image",
-            "--image-src",
-            "docker",
-            "--cache-dir",
-            str(a.cache),
-            "--skip-db-update",
-            "--offline-scan",
-            "--scanners",
-            "vuln",
-            "--parallel",
-            "1",
-            "--format",
-            "json",
-            "--output",
-            str(a.image / "scan.json"),
-            image["manifest_digest"],
-        ],
-        env={**os.environ, "GOMAXPROCS": "1"},
-        capture_output=True,
-        timeout=180,
-    )
+    scan_command = [
+        str(a.trivy),
+        "image",
+        "--image-src",
+        "docker",
+        "--cache-dir",
+        str(a.cache),
+        "--skip-db-update",
+        "--skip-java-db-update",
+        "--offline-scan",
+        "--skip-version-check",
+        "--disable-telemetry",
+        "--scanners",
+        "vuln",
+        "--severity",
+        "UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL",
+        "--ignore-unfixed=false",
+        "--ignorefile",
+        "/dev/null",
+        "--list-all-pkgs",
+        "--parallel",
+        "1",
+        "--format",
+        "json",
+        "--output",
+        str(a.image / "scan.json"),
+        image["manifest_digest"],
+    ]
+    env = {key: value for key, value in os.environ.items() if not key.startswith("TRIVY_")}
+    env["GOMAXPROCS"] = "1"
+    with TemporaryDirectory(prefix="sova-offline-scan-") as scratch:
+        result = subprocess.run(scan_command, env=env, cwd=scratch, capture_output=True, timeout=180)
     (a.image / "scan.log").write_bytes(result.stderr)
     result.check_returncode()
     scan = json.loads((a.image / "scan.json").read_text())
