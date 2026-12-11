@@ -74,11 +74,15 @@ S3 선택은 명시적 환경 설정이며 bucket owner·동일 계정/리전의
 | 등록 자원 | 반환하는 설정 |
 | --- | --- |
 | Container Apps | 준비됐다고 보고된 배포 revision의 일치, revision 방식, 외부·평문 인입 허용, 이미지 digest 고정 여부 |
-| PostgreSQL Flexible Server | 공개 네트워크, Microsoft Entra·비밀번호 인증, 백업 보관·지역 이중화, HA 방식 |
+| PostgreSQL Flexible Server | 공개 네트워크, Microsoft Entra·비밀번호 인증, 백업 보관·지역 이중화, HA 방식·대기 서버 상태, 기본·지역 백업의 고객 관리 키 상태 |
 | Storage Account | 공개 네트워크·Blob·공유 키 허용, HTTPS 강제, 최소 TLS, 네트워크 기본 동작 |
 | Azure Kubernetes Service | 사설 API 설정·공개 접근·로컬 계정·Run Command 제한, Kubernetes 및 Azure RBAC, OIDC·워크로드 신원, 네트워크 정책·Key Vault 키 설정 |
 
 누락된 설정은 미확인으로 남긴다. 응답에서 시크릿·태그·실제 인증값·서비스 URL을 반환하지 않는다. 합성 응답으로 다른 경로·범위, 리디렉션, 초과 크기, 권한 회수를 거부하고 비밀 값이 결과에 포함되지 않는 것을 시험했다. Azure 리소스에 실제로 접속한 검증은 별도다. 운영 자격에는 테넌트 전용 읽기 역할, 실제 정상·거부 요청, 앱의 기능·데이터·복구 검증이 필요하다. 이 출력은 설정 관측이며 이전 실행 권한을 만들지 않는다. [Container Apps API](https://learn.microsoft.com/en-us/rest/api/resource-manager/containerapps/container-apps/get?view=rest-resource-manager-containerapps-2025-07-01) · [PostgreSQL API](https://learn.microsoft.com/en-us/rest/api/postgresql/servers?view=rest-postgresql-2024-08-01) · [Storage API](https://learn.microsoft.com/en-us/rest/api/storagerp/storage-accounts/get-properties?view=rest-storagerp-2025-08-01)
+
+### Azure PostgreSQL의 키와 대기 서버 상태
+
+ARM 응답의 키 방식이 `AzureKeyVault`일 때 주 저장소 키의 유효 상태를 표시한다. 지역 이중화 백업이 활성화된 경우에만 그 백업 키의 유효 상태를 별도로 표시한다. 대기 서버의 관측 상태와 설정된 HA 방식을 함께 표시하며, 둘의 조합이 상충하면 상태는 미확인으로 남긴다. 키 주소·신원 ID·영역 이름을 내보내지 않는다. 응답의 키 상태와 HA 상태를 실제 복호화·복원·장애 복구 증거로 사용하지 않는다. 합성 ARM·공개 단가·FOCUS 입력 단위 시험 63개가 통과했다. [Azure PostgreSQL Flexible Servers Get](https://learn.microsoft.com/en-us/rest/api/postgresql/servers/get?view=rest-postgresql-2024-08-01)
 
 ### Key Vault의 시크릿·감사 기능 조사
 
