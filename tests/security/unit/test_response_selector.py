@@ -100,10 +100,14 @@ def test_readiness_has_finite_deadline_and_does_not_accept_old_generation(monkey
     assert adapter.kube.call_count == 3
 
 
-@pytest.mark.parametrize("change", [None, "source-uid", "policy-recreated", "rule-drift", "no-live-probe"])
+@pytest.mark.parametrize("change", [
+    None, "source-uid", "policy-recreated", "rule-drift", "no-live-probe",
+    "source-not-ready", "source-unobserved", "source-lost-after-probe",
+])
 def test_isolation_readback_requires_the_same_bound_policy_and_live_probe(change):
     adapter = subject()
     adapter.source_ns = "blue"
+    adapter.source_name = "api"
     adapter.source_uid = "own-deployment"
     adapter.selector = adapter.workload_selector("api")
     adapter.binding = SimpleNamespace(source=SimpleNamespace(graph=SimpleNamespace(application_id="orders")))
@@ -120,10 +124,23 @@ def test_isolation_readback_requires_the_same_bound_policy_and_live_probe(change
         listed["metadata"]["uid"] = "different-policy-instance"
     elif change == "rule-drift":
         listed["spec"]["egress"].append({})
-    adapter.get = Mock(return_value=observed)
+    source = workload(adapter)
+    source["metadata"]["uid"] = adapter.source_uid
+    if change == "source-not-ready":
+        source["status"]["readyReplicas"] = 0
+    elif change == "source-unobserved":
+        source["status"]["observedGeneration"] = 1
+    final_source = deepcopy(source)
+    if change == "source-lost-after-probe":
+        final_source["status"]["readyReplicas"] = 0
+    adapter.get = Mock(side_effect=[observed, source, final_source])
     adapter.kube = Mock(return_value=json.dumps({"items": [listed]}))
     adapter.check_identities = Mock()
     adapter.probe_alive = Mock(side_effect=[True, True, change != "no-live-probe"])
     adapter.probe = Mock(return_value={"new_connection_blocked": True})
     result = adapter.readback(command, datetime.now(UTC))
     assert result.status == (EffectStatus.APPLIED if change is None else EffectStatus.UNKNOWN)
+    if change in ("source-uid", "source-not-ready", "source-unobserved"):
+        adapter.probe.assert_not_called()
+    if change == "source-lost-after-probe":
+        assert adapter.probe.call_count == 2

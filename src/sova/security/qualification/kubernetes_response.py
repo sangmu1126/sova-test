@@ -350,6 +350,20 @@ class OwnedKubernetesResponse(IndependentPodProbe):
             and not spec.get("egress", [])
         )
 
+    def source_ready_for_isolation_probe(self):
+        deployment = self.get("deployment", self.source_ns, self.source_name)
+        self.check_workload_selector(deployment, self.source_name)
+        metadata = deployment["metadata"]
+        status = deployment.get("status", {})
+        replicas = deployment["spec"].get("replicas", 0)
+        return (
+            metadata["uid"] == self.source_uid
+            and not metadata.get("deletionTimestamp")
+            and replicas > 0
+            and status.get("readyReplicas", 0) == replicas
+            and status.get("observedGeneration", 0) >= metadata["generation"]
+        )
+
     def validate(self, command):
         if (
             command.adapter_id != self.adapter_id
@@ -424,16 +438,18 @@ class OwnedKubernetesResponse(IndependentPodProbe):
                 "networkpolicy", self.source_ns, expected["metadata"]["name"]
             )
             exact = self.policy_matches(observed, expected)
+            source_ready = exact and self.source_ready_for_isolation_probe()
             denied = []
-            for _ in range(3):
-                if not self.probe_alive():
-                    raise ContractError(
-                        "Probe path is unavailable, not isolation proof"
-                    )
-                denied.append(self.probe("blue")["new_connection_blocked"])
-                if all(denied) and len(denied) >= 2:
-                    break
-                time.sleep(0.2)
+            if source_ready:
+                for _ in range(3):
+                    if not self.probe_alive():
+                        raise ContractError(
+                            "Probe path is unavailable, not isolation proof"
+                        )
+                    denied.append(self.probe("blue")["new_connection_blocked"])
+                    if all(denied) and len(denied) >= 2:
+                        break
+                    time.sleep(0.2)
             policies = json.loads(
                 self.kube("-n", self.source_ns, "get", "networkpolicy", "-o", "json")
             )["items"]
@@ -442,12 +458,14 @@ class OwnedKubernetesResponse(IndependentPodProbe):
                 and self.policy_matches(policies[0], expected)
                 and policies[0]["metadata"]["uid"] == observed["metadata"]["uid"]
             )
+            source_ready = source_ready and self.source_ready_for_isolation_probe()
             alive = self.probe_alive()
-            applied = exact and current and alive and len(denied) >= 2 and all(denied)
+            applied = current and source_ready and alive and len(denied) >= 2 and all(denied)
             facts.update(
                 policy_uid=observed["metadata"]["uid"],
                 new_connection_denied=applied,
                 probe_path_alive=alive,
+                source_readiness_confirmed=source_ready,
             )
         elif command.action == "activate_replacement":
             target = self.get("deployment", self.target_ns, self.target_name)
