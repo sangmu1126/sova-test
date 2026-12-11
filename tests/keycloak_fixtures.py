@@ -17,15 +17,18 @@ CLIENT = "orders-web"
 
 
 class Server:
-    def __init__(self, url, admin):
+    def __init__(self, url, admin, *, request_timeout=15):
         import httpx
 
+        if type(request_timeout) is not int or not 1 <= request_timeout <= 45:
+            raise ValueError("Bounded identity fixture request timeout required")
         self.url, self.admin, self.httpx = url.rstrip("/"), admin, httpx
+        self.request_timeout = request_timeout
         self._admin_token, self._admin_token_until = None, 0
         self.admin_token_issues = 0
 
     def _client(self):
-        http = self.httpx.Client(timeout=15, trust_env=False, follow_redirects=False)
+        http = self.httpx.Client(timeout=self.request_timeout, trust_env=False, follow_redirects=False)
         try:
             if self._admin_token is None or time.monotonic() >= self._admin_token_until:
                 token = http.post(f"{self.url}/realms/master/protocol/openid-connect/token", data={

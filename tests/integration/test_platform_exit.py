@@ -23,6 +23,7 @@ import secrets
 from uuid import uuid4
 
 from handoff_drive import run_handoff, without_transport_control
+from keycloak_fixtures import Server
 from kind_support import delete_namespace, kind_namespace, kubectl
 import platform_exit_support as platform
 import pytest
@@ -54,6 +55,10 @@ def environment(postgres_database, business, keycloak_servers, realm_name, s3_st
     kubectl(context, "-n", namespace, "rollout", "status", "deployment/orders-app",
             "--timeout=120s")
     kc = keycloak_servers["target"]
+    if os.environ.get("SOVA_TEST_PLATFORM_EXIT_PLACEMENT_FIXTURE") == "1":
+        # A cold local IdP can take longer to create its first realm.
+        # Bound the single request explicitly and never replay its mutation.
+        kc = Server(kc.url, kc.admin, request_timeout=45)
     issuer = kc.realm(realm_name)
     kc.user(realm_name, "alice", "Alice-before-1!")
     root = s3_stores["root"]("target")
