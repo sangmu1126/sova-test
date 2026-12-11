@@ -375,7 +375,8 @@ def unavailable_reason(error):
         "transit_credential_unavailable", "transit_client_identity_unavailable",
         "s3_write_denied", "s3_write_unavailable", "s3_write_transport", "s3_write_unconfirmed", "s3_write_tls",
         "s3_read_metadata_invalid", "s3_read_integrity_failed", "s3_read_denied", "s3_read_not_found",
-        "s3_read_unavailable", "s3_read_transport", "attachment_ciphertext_invalid",
+        "s3_read_unavailable", "s3_read_transport", "s3_read_tls", "s3_read_connection",
+        "s3_read_timeout", "s3_read_interrupted", "attachment_ciphertext_invalid",
     }:
         return code
     return "other_io"

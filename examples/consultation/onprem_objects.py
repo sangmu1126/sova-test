@@ -245,7 +245,19 @@ class OnPremS3Objects:
             raise Conflict() from None
 
     def get(self, key):
-        from botocore.exceptions import BotoCoreError, ClientError
+        from botocore.exceptions import (
+            BotoCoreError,
+            ChecksumError,
+            ClientError,
+            ConnectionClosedError,
+            ConnectTimeoutError,
+            EndpointConnectionError,
+            FlexibleChecksumError,
+            IncompleteReadError,
+            ReadTimeoutError,
+            ResponseStreamingError,
+            SSLError,
+        )
 
         location = self._location(key)
         try:
@@ -272,6 +284,16 @@ class OnPremS3Objects:
             if status == 404 or error in {"404", "NoSuchKey"}:
                 raise ObjectUnavailable("s3_read_not_found") from None
             raise ObjectUnavailable("s3_read_unavailable") from None
+        except SSLError:
+            raise ObjectUnavailable("s3_read_tls") from None
+        except (ConnectTimeoutError, EndpointConnectionError):
+            raise ObjectUnavailable("s3_read_connection") from None
+        except ReadTimeoutError:
+            raise ObjectUnavailable("s3_read_timeout") from None
+        except (ConnectionClosedError, IncompleteReadError, ResponseStreamingError):
+            raise ObjectUnavailable("s3_read_interrupted") from None
+        except (ChecksumError, FlexibleChecksumError):
+            raise ObjectUnavailable("s3_read_integrity_failed") from None
         except (BotoCoreError, OSError):
             raise ObjectUnavailable("s3_read_transport") from None
         except (ValueError, TypeError, KeyError):

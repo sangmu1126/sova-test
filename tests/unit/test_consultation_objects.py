@@ -3,14 +3,17 @@
 import base64
 import hashlib
 from io import BytesIO
+from unittest.mock import Mock
 from uuid import uuid4
 
 import boto3
+from botocore import exceptions
 from botocore.response import StreamingBody
 from botocore.stub import Stubber
 import pytest
 
 from examples.consultation.objects import S3Objects, ObjectUnavailable
+from examples.consultation.onprem_objects import OnPremS3Objects
 
 ACCOUNT = "111122223333"
 KMS = (
@@ -18,6 +21,27 @@ KMS = (
     + ACCOUNT
     + ":key/12345678-1234-1234-1234-123456789abc"
 )
+
+@pytest.mark.parametrize("failure,reason", [
+    (exceptions.SSLError(endpoint_url="https://storage.fixture", error="bad certificate"), "s3_read_tls"),
+    (exceptions.EndpointConnectionError(endpoint_url="https://storage.fixture"), "s3_read_connection"),
+    (exceptions.ReadTimeoutError(endpoint_url="https://storage.fixture"), "s3_read_timeout"),
+    (exceptions.ConnectionClosedError(endpoint_url="https://storage.fixture"), "s3_read_interrupted"),
+    (exceptions.IncompleteReadError(actual_bytes=3, expected_bytes=7), "s3_read_interrupted"),
+    (exceptions.FlexibleChecksumError(error_msg="wrong digest"), "s3_read_integrity_failed"),
+    (OSError("unexpected I/O"), "s3_read_transport"),
+])
+def test_onprem_read_failure_preserves_safe_diagnosis_and_does_not_decrypt(failure, reason):
+    client, cipher = Mock(), Mock()
+    client.get_object.side_effect = failure
+    store = OnPremS3Objects(client, bucket="sova-private-fixture", prefix="apps/app-a", cipher=cipher)
+    key = str(uuid4())
+    with pytest.raises(ObjectUnavailable, match="^" + reason + "$"):
+        store.get(key)
+    client.get_object.assert_called_once_with(
+        Bucket="sova-private-fixture", Key="apps/app-a/" + key, ChecksumMode="ENABLED",
+    )
+    cipher.decrypt.assert_not_called()
 
 
 @pytest.fixture
