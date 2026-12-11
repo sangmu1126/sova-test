@@ -28,6 +28,8 @@
 
 파일 원문은 `local-dev-records/sova-encrypted-soak-20261207/strict-attachment-dec12-vvuyO6`과 `local-dev-records/sova-s3-dense-dec12-WLKGcI/qualification`에 있다. 관측 상태 SHA-256은 각각 `72694df804b89fb95dd2883bcbe71c2256b5755cc392467e469a033145a59378`와 `19ac2ab3e3daa9214892350b52e83742e54e8b7b6b11a88379472ec60bf24d92`다. S3 객체 목록의 응답은 페이지당 최대 1,000개다. [S3 ListObjectsV2](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html)
 
+`bed6a5e`에서 전용 시험 버킷의 모든 목록 페이지를 읽은 뒤 정리하도록 수정했다. 실제 Versity에서 객체 1,001개를 만들고 첫 응답이 잘렸음을 확인한 뒤, 삭제된 버킷에 대한 HEAD의 HTTP 404까지 확인했다. 같은 묶음에서 실제 OpenBao Agent·Versity의 mTLS 첨부 경로 75초 동안 21회 성공·응답 불가 0건, 잘못된 저장 신원·서버 인증서 거부를 포함해 3개 시험이 통과했다. 시험 컨테이너와 볼륨은 모두 제거했다. 기존 두 장시간 실행의 판정은 그대로 기록한다. 원문은 `local-dev-records/sova-agent-cleanup-dec12-f39hSv/qualification`이며 JUnit SHA-256은 `9b615b5cfe6facd8626b2485819cc36e99430000c331e7968ff50749a013dcdf`다.
+
 ## 공통 검증
 
 개인 저장소 Linux CI의 `9ed52d6`에서 Python 3.11·3.14 각각 2,147개, 콘솔 128개와 빌드·서식이 통과했다. 출발지와 목적지의 고객 자격은 같은 운영 계획·배포·기간으로 결속한 별도 기록을 요구한다. [Linux CI](https://github.com/sangmu1126/sova-test/actions/runs/48878247747) · [이전 종합 기록](six-theme-qualification-2026-12-07.md)
