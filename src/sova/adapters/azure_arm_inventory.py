@@ -234,6 +234,45 @@ def _vm_facts(properties, identity):
     }
 
 
+def _postgresql_facts(properties):
+    backup = _mapping(properties.get("backup"))
+    days = backup.get("backupRetentionDays")
+    geo_backup = _enum(backup.get("geoRedundantBackup"), "Enabled", "Disabled")
+    auth = _mapping(properties.get("authConfig"))
+    network = _mapping(properties.get("network"))
+    availability = _mapping(properties.get("highAvailability"))
+    ha_mode = _enum(availability.get("mode"), "Disabled", "SameZone", "ZoneRedundant")
+    availability_state = availability.get("state")
+    ha_state = None
+    if ha_mode in ("SameZone", "ZoneRedundant"):
+        ha_state = _enum(availability_state, "CreatingStandby", "ReplicatingData", "FailingOver",
+                         "Healthy", "RemovingStandby")
+    elif ha_mode == "Disabled":
+        ha_state = _enum(availability_state, "NotEnabled")
+
+    encryption = _mapping(properties.get("dataEncryption"))
+    key_type = _enum(encryption.get("type"), "SystemManaged", "AzureKeyVault")
+    primary_key_state = geo_backup_key_state = None
+    if key_type == "AzureKeyVault":
+        primary_key_state = _enum(encryption.get("primaryEncryptionKeyStatus"), "Valid", "Invalid")
+        if geo_backup == "Enabled":
+            geo_backup_key_state = _enum(encryption.get("geoBackupEncryptionKeyStatus"), "Valid", "Invalid")
+    return {
+        "public_network_access": _enum(network.get("publicNetworkAccess"), "Enabled", "Disabled"),
+        "entra_authentication": _enum(auth.get("activeDirectoryAuth"), "Enabled", "Disabled"),
+        "password_authentication": _enum(auth.get("passwordAuth"), "Enabled", "Disabled"),
+        "backup_retention_days": days if type(days) is int and 7 <= days <= 35 else None,
+        "geo_redundant_backup": geo_backup,
+        "ha_mode": ha_mode,
+        "ha_state": ha_state,
+        "encryption_key_type": key_type,
+        "primary_customer_key_state": primary_key_state,
+        "geo_backup_customer_key_state": geo_backup_key_state,
+        "backup_restore_verified": False,
+        "encryption_controls_verified": False,
+    }
+
+
 def _facts(kind, properties, *, identity=None):
     if kind is AzureResourceKind.KUBERNETES_CLUSTER:
         return _aks_facts(properties)
@@ -257,18 +296,7 @@ def _facts(kind, properties, *, identity=None):
             "all_images_digest_pinned": pinned,
         }
     if kind is AzureResourceKind.POSTGRESQL:
-        backup = _mapping(properties.get("backup"))
-        days = backup.get("backupRetentionDays")
-        auth = _mapping(properties.get("authConfig"))
-        network = _mapping(properties.get("network"))
-        return {
-            "public_network_access": _enum(network.get("publicNetworkAccess"), "Enabled", "Disabled"),
-            "entra_authentication": _enum(auth.get("activeDirectoryAuth"), "Enabled", "Disabled"),
-            "password_authentication": _enum(auth.get("passwordAuth"), "Enabled", "Disabled"),
-            "backup_retention_days": days if type(days) is int and 7 <= days <= 35 else None,
-            "geo_redundant_backup": _enum(backup.get("geoRedundantBackup"), "Enabled", "Disabled"),
-            "ha_mode": _enum(_mapping(properties.get("highAvailability")).get("mode"), "Disabled", "SameZone", "ZoneRedundant"),
-        }
+        return _postgresql_facts(properties)
     if kind is AzureResourceKind.KEY_VAULT:
         days = properties.get("softDeleteRetentionInDays")
         network = _mapping(properties.get("networkAcls"))

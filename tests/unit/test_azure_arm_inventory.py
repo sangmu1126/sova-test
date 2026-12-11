@@ -96,6 +96,8 @@ def test_projects_only_registered_azure_declarations(azure_scope, now, kind):
     elif kind is AzureResourceKind.POSTGRESQL:
         assert report["declarations"]["password_authentication"] == "Disabled"
         assert report["declarations"]["geo_redundant_backup"] is None
+        assert report["declarations"]["encryption_key_type"] is None
+        assert report["declarations"]["ha_state"] is None
     elif kind is AzureResourceKind.KEY_VAULT:
         assert report["declarations"]["data_plane_rbac"] is True
         assert report["declarations"]["purge_protection"] is False
@@ -111,6 +113,44 @@ def test_projects_only_registered_azure_declarations(azure_scope, now, kind):
     else:
         assert report["declarations"]["public_blob_access"] is False
         assert report["declarations"]["network_default_action"] is None
+
+
+@pytest.mark.parametrize(
+    ("key_type", "geo_backup", "mode", "state", "primary", "secondary", "reported_ha"),
+    [
+        ("AzureKeyVault", "Enabled", "ZoneRedundant", "FailingOver", "Valid", "Invalid", "FailingOver"),
+        ("AzureKeyVault", "Disabled", "SameZone", "Healthy", "Valid", None, "Healthy"),
+        ("SystemManaged", "Enabled", "Disabled", "Healthy", None, None, None),
+        ("unknown", "Enabled", "Disabled", "NotEnabled", None, None, "NotEnabled"),
+    ],
+)
+def test_postgresql_observes_key_and_standby_states_without_proving_restore(
+    azure_scope, now, key_type, geo_backup, mode, state, primary, secondary, reported_ha
+):
+    binding = azure_scope(AzureResourceKind.POSTGRESQL)
+    properties = {
+        "backup": {"backupRetentionDays": 10, "geoRedundantBackup": geo_backup, "private-data": "private-restore"},
+        "highAvailability": {"mode": mode, "state": state, "standbyAvailabilityZone": "private-zone"},
+        "dataEncryption": {
+            "type": key_type,
+            "primaryEncryptionKeyStatus": "Valid",
+            "geoBackupEncryptionKeyStatus": "Invalid",
+            "primaryKeyURI": "https://private-vault.vault.azure.net/keys/private-primary-key",
+            "geoBackupKeyURI": "https://private-vault.vault.azure.net/keys/private-backup-key",
+            "primaryUserAssignedIdentityId": "private-identity",
+        },
+    }
+    port, _, requests = reader(binding, now, properties=properties)
+    report = port.collect("auditor", binding)
+    assert len(requests) == 1 and "private-" not in repr(report)
+    declarations = report["declarations"]
+    assert declarations["encryption_key_type"] == (None if key_type == "unknown" else key_type)
+    assert declarations["primary_customer_key_state"] == primary
+    assert declarations["geo_backup_customer_key_state"] == secondary
+    assert declarations["ha_state"] == reported_ha
+    assert declarations["backup_restore_verified"] is False
+    assert declarations["encryption_controls_verified"] is False
+    assert report["authorizes_execution"] is False
 
 
 @pytest.mark.parametrize("explicit", (True, False))
