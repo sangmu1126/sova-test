@@ -87,3 +87,7 @@ Agent 시험은 토큰 갱신·회수를 서버에서 확인했다. 암호화 �
 `6843065`의 Linux 계약·보안 시험은 Python 3.11과 3.14에서 각각 2,140개, 콘솔 128개와 운영 빌드를 통과했다. 같은 시기의 통제 시험에서는 성공 형식의 시험 종료 결과 뒤 필수 증거를 누락하거나 손상시켰다. 두 경우 모두 `run.json`을 실패로 기록하고 전용 TLS PostgreSQL을 종료했다. 감독기 원문은 `local-dev-records/sova-qualifier-failure-dec12-u10R25`다. [Linux CI](https://github.com/sangmu1126/sova-test/actions/runs/48862039680)
 
 `77731ea`의 Linux 계약·보안 단위는 Python 3.11·3.14에서 각각 2,146개를 통과했고 컨테이너 배포 전 콘솔 계약·빌드·서식 검사도 통과했다. 같은 커밋을 별도 작업 트리에 고정해 실행한 실제 TLS PostgreSQL 종합 회귀는 152개 통과, 환경 의존 시험 5개 제외였다. 시계·DB 정리와 시험 전후 소스 지문이 일치했다. 앞선 실행은 병렬 개발 중 Azure 파일이 바뀌어 개별 시험 결과와 관계없이 전체 증거를 폐기했다. 재실행 원문은 `local-dev-records/sova-native-clean-core-dec12-K82u61/qualification`, 보고서 SHA-256은 `8a7c3b830027818fa2ca84e84b3a4c1864a017e9137878251e62a6a3f1ce8953`다. [Linux CI](https://github.com/sangmu1126/sova-test/actions/runs/48870443762)
+
+`c1111ee`부터 로컬 검증 보고서는 현재 체크아웃 이름과 실제 파일 내용이 일치하는 커밋을 구분한다. 실행한 프로그램과 SQL이 해당 Git 트리의 파일과 같은지 확인한다. 기존 SQL 링크는 저장된 링크와 실제 대상 내용을 둘 다 대조한다. 생성된 콘솔 파일은 별도 SHA-256을 기록한다. 시험이 성공해도 커밋에 없는 소스가 들어 있거나 실행 중 입력이 바뀌면 전체 검증은 실패다.
+
+격리 PostgreSQL에서 같은 시험을 두 번 진행했다. 고정한 커밋의 두 시험은 통과했고 SQL 링크 두 개가 결속됐다. 주석을 추가한 별도 작업 트리에서도 두 시험은 성공했으나 파일 내용과 커밋이 달라 전체 검증은 거부됐다. 두 실행 모두 DB를 정리했다. 최초 구현은 기존 SQL 링크를 판별하지 못해 깨끗한 작업 트리도 실패했고, 링크 검증을 추가한 뒤 실시한 결과로 이 판정을 기록한다. 원문은 `local-dev-records/sova-native-provenance-links-dec12-ybPEor`에 있다.
