@@ -3,6 +3,7 @@
 import argparse
 import csv
 from collections import defaultdict
+from contextlib import closing
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, localcontext
 from gzip import GzipFile
@@ -29,8 +30,10 @@ _TOTAL = re.compile(r"-?(?:0|[1-9][0-9]{0,23})(?:\.[0-9]{1,18})?")
 _LIMIT = 1048576
 _EXPORT_BYTES = 64 * 1048576
 _EXPORT_ROWS = 250_000
+_CSV_FORMAT = "focus-csv-v1"
 _PROJECTION_FORMAT = "focus-projection-v1"
 _GZIP_FORMAT = "focus-csv-gzip-v1"
+_BUNDLE_FORMAT = "focus-csv-bundle-v1"
 
 
 def _day(value):
@@ -75,7 +78,7 @@ def check_focus_billing_registration(rows):
             "tenant_tag", "application_tag",
         }:
             raise ContractError("Exact operator-selected FOCUS binding required")
-        if row.get("format", "focus-csv-v1") not in ("focus-csv-v1", _PROJECTION_FORMAT):
+        if row.get("format", _CSV_FORMAT) not in (_CSV_FORMAT, _PROJECTION_FORMAT):
             raise ContractError("Registered FOCUS file format required")
         for key in ("provider_name", "environment_id", "billing_account_id", "sub_account_id", "tenant_tag", "application_tag"):
             identifier(row[key], key)
@@ -110,10 +113,12 @@ def check_focus_billing_registration(rows):
         billing_scopes[account].append((first, last, tag))
 
 
-def _sum_rows(reader, spec, scope, *, max_rows):
+def _sum_rows(reader, spec, scope, *, max_rows, require_charge_ids=False):
     header = next(reader, ())
     window = _charge_window(spec)
     required = _COLUMNS | {"ChargePeriodStart", "ChargePeriodEnd"} if window else _COLUMNS
+    if require_charge_ids:
+        required = required | {"x_ChargeId"}
     if not required.issubset(header) or len(set(header)) != len(header) or len(header) > 128:
         raise ContractError("Required FOCUS columns missing or ambiguous")
     account = spec["billing_account_id"], spec["sub_account_id"], spec["provider_name"]
@@ -148,6 +153,8 @@ def _sum_rows(reader, spec, scope, *, max_rows):
                 if first < start or end < last:
                     raise ContractError("A scoped charge overlaps the window boundary")
             charge_id = row.get("x_ChargeId")
+            if require_charge_ids and not charge_id:
+                raise ContractError("Scoped multipart FOCUS row lacks a charge ID")
             if charge_id:
                 if identifier(charge_id, "charge row ID", limit=512) in charge_ids:
                     raise ContractError("Scoped export repeats a provider charge row")
@@ -173,62 +180,107 @@ def _binding(spec):
     return {key: item for key, item in spec.items() if key not in {"file", "file_sha256", "format"}}
 
 
-def _checked_lines(source, expected):
-    checksum, total = sha256(), 0
-    while line := source.readline(65537):
-        first = total == 0
-        total += len(line)
-        if len(line) > 65536 or total > _EXPORT_BYTES:
-            raise ContractError("FOCUS source exceeds the offline byte limits")
+class _ByteBudget:
+    def __init__(self):
+        self.remaining = _EXPORT_BYTES
+
+    def take(self, size):
+        self.remaining -= size
+        if self.remaining < 0:
+            raise ContractError("FOCUS source exceeds the offline byte limit")
+
+
+def _checked_lines(source, expected, budget):
+    checksum, first = sha256(), True
+    while line := source.readline(min(65536, budget.remaining) + 1):
+        if len(line) > 65536:
+            raise ContractError("FOCUS source exceeds the line byte limit")
+        budget.take(len(line))
         if expected is not None:
             checksum.update(line)
         text = line.decode("utf-8")
         yield text.removeprefix("\ufeff") if first else text
+        first = False
     if expected is not None and checksum.hexdigest() != expected:
         raise ContractError("FOCUS source checksum changed during projection")
 
 
 class _BoundedArchive:
-    def __init__(self, source):
+    def __init__(self, source, budget):
         self.source = source
-        self.remaining = _EXPORT_BYTES
+        self.budget = budget
         self.checksum = sha256()
 
     def read(self, size=-1):
         if size < 0:
-            size = self.remaining + 1
-        block = self.source.read(min(size, self.remaining + 1))
-        self.remaining -= len(block)
-        if self.remaining < 0:
-            raise ContractError("Compressed FOCUS source exceeds the offline byte limit")
+            size = self.budget.remaining + 1
+        block = self.source.read(min(size, self.budget.remaining + 1))
+        self.budget.take(len(block))
         self.checksum.update(block)
         return block
 
 
+def _csv_rows(spec, compressed_budget, decoded_budget):
+    expected = spec["file_sha256"]
+    with private_file(spec["file"]) as source:
+        if spec.get("format", _CSV_FORMAT) == _GZIP_FORMAT:
+            archive = _BoundedArchive(source, compressed_budget)
+            with GzipFile(fileobj=archive, mode="rb") as decompressed:
+                yield from csv.reader(_checked_lines(decompressed, None, decoded_budget), strict=True)
+            if archive.checksum.hexdigest() != expected:
+                raise ContractError("Compressed FOCUS source checksum changed during projection")
+        else:
+            yield from csv.reader(_checked_lines(source, expected, decoded_budget), strict=True)
+
+
+def _bundle_rows(spec, compressed_budget, decoded_budget):
+    raw = private_text(spec["file"], limit=32768)
+    if sha256(raw.encode()).hexdigest() != spec["file_sha256"]:
+        raise ContractError("FOCUS bundle checksum changed during projection")
+    manifest = json_document(raw, 32768)
+    if (type(manifest) is not dict or set(manifest) != {"version", "parts"}
+            or type(manifest["version"]) is not int or manifest["version"] != 1
+            or type(manifest["parts"]) is not list or not 2 <= len(manifest["parts"]) <= 32):
+        raise ContractError("Expected a versioned bounded FOCUS bundle")
+    parts = manifest["parts"]
+    files, pins = set(), set()
+    for part in parts:
+        if (type(part) is not dict or set(part) != {"file", "file_sha256", "format"}
+                or part["format"] not in (_CSV_FORMAT, _GZIP_FORMAT)
+                or type(part["file"]) is not str or not Path(part["file"]).is_absolute()):
+            raise ContractError("Expected one registered FOCUS CSV part")
+        pin = digest(part["file_sha256"])
+        if pin in pins or part["file"] in files:
+            raise ContractError("FOCUS bundle repeats a registered part")
+        pins.add(pin)
+        files.add(part["file"])
+    header = None
+    for part in parts:
+        with closing(_csv_rows(part, compressed_budget, decoded_budget)) as rows:
+            columns = next(rows, None)
+            if not columns or (header is not None and columns != header):
+                raise ContractError("FOCUS bundle requires identical CSV headers")
+            if header is None:
+                header = columns
+                yield header
+            yield from rows
+
+
 def compile_focus_projection(spec, scope):
-    compressed = type(spec) is dict and spec.get("format") == _GZIP_FORMAT
-    check_focus_billing_registration([spec | {"format": "focus-csv-v1"} if compressed else spec])
-    if not compressed and spec.get("format", "focus-csv-v1") != "focus-csv-v1":
-        raise ContractError("FOCUS projection requires an original CSV")
+    archive = type(spec) is dict and spec.get("format") in (_GZIP_FORMAT, _BUNDLE_FORMAT)
+    check_focus_billing_registration([spec | {"format": _CSV_FORMAT} if archive else spec])
+    if spec.get("format", _CSV_FORMAT) == _PROJECTION_FORMAT:
+        raise ContractError("FOCUS projection requires an original CSV source")
     if type(scope) is not tuple or len(scope) != 2:
         raise ContractError("Exact tenant and application required")
     tenant, application = (identifier(part) for part in scope)
-    expected = spec["file_sha256"]
-
-    def totals(source, pin):
-        rows = csv.reader(_checked_lines(source, pin), strict=True)
-        return _sum_rows(rows, spec, scope, max_rows=_EXPORT_ROWS)
-
+    multipart = spec.get("format") == _BUNDLE_FORMAT
+    read = _bundle_rows if multipart else _csv_rows
     try:
-        with private_file(spec["file"]) as source:
-            if compressed:
-                archive = _BoundedArchive(source)
-                with GzipFile(fileobj=archive, mode="rb") as decompressed:
-                    count, billed, effective = totals(decompressed, None)
-                if archive.checksum.hexdigest() != expected:
-                    raise ContractError("Compressed FOCUS source checksum changed during projection")
-            else:
-                count, billed, effective = totals(source, expected)
+        with closing(read(spec, _ByteBudget(), _ByteBudget())) as rows:
+            count, billed, effective = _sum_rows(
+                rows, spec, scope, max_rows=_EXPORT_ROWS, require_charge_ids=multipart,
+            )
     except (UnicodeError, csv.Error, EOFError, CompressionError) as error:
         raise ContractError("Invalid FOCUS source rows") from error
     return {

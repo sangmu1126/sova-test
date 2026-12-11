@@ -305,6 +305,61 @@ def test_gzip_focus_never_projects_an_incomplete_or_unbounded_source(focus_billi
         billing.compile_focus_projection(spec, ("tenant", "orders"))
 
 
+@pytest.mark.parametrize("fault", [None, "repeated-part", "repeated-charge", "missing-charge",
+                                 "header-drift", "wrong-last-pin", "decoded-total", "row-total"])
+def test_focus_bundle_validates_every_partition_before_issuing_totals(focus_billing, tmp_path, monkeypatch, fault):
+    from gzip import compress
+    from io import StringIO
+
+    from sova.service import focus_billing as billing
+
+    _, source = focus_billing
+    spec = source("aws", "Amazon", "USD")
+    with Path(spec["file"]).open(newline="") as stream:
+        reader = csv.DictReader(stream)
+        row = next(reader)
+        header = reader.fieldnames
+
+    def part(index, charge_id, columns, compressed=False):
+        buffer = StringIO(newline="")
+        writer = csv.DictWriter(buffer, columns)
+        writer.writeheader()
+        writer.writerow(row | {"x_ChargeId": charge_id})
+        decoded = buffer.getvalue().encode()
+        data = compress(decoded, mtime=0) if compressed else decoded
+        file = tmp_path / f"part-{index}"
+        file.write_bytes(data)
+        file.chmod(0o600)
+        return ({"file": str(file), "format": "focus-csv-gzip-v1" if compressed else "focus-csv-v1",
+                 "file_sha256": hashlib.sha256(data).hexdigest()}, len(decoded))
+
+    first, first_size = part(1, "charge-first", header)
+    second, second_size = part(
+        2, {"repeated-charge": "charge-first", "missing-charge": ""}.get(fault, "charge-second"),
+        list(reversed(header)) if fault == "header-drift" else header, compressed=True,
+    )
+    if fault == "repeated-part":
+        second = first
+    elif fault == "wrong-last-pin":
+        second["file_sha256"] = "f" * 64
+    elif fault == "decoded-total":
+        monkeypatch.setattr(billing, "_EXPORT_BYTES", first_size + second_size - 1)
+    elif fault == "row-total":
+        monkeypatch.setattr(billing, "_EXPORT_ROWS", 1)
+    index = tmp_path / "delivery.json"
+    index.write_text(json.dumps({"version": 1, "parts": [first, second]}))
+    index.chmod(0o600)
+    pin = hashlib.sha256(index.read_bytes()).hexdigest()
+    spec |= {"file": str(index), "file_sha256": pin, "format": "focus-csv-bundle-v1"}
+    if fault:
+        with pytest.raises(ContractError):
+            billing.compile_focus_projection(spec, ("tenant", "orders"))
+    else:
+        result = billing.compile_focus_projection(spec, ("tenant", "orders"))
+        assert (result["export_sha256"], result["matched_rows"]) == (pin, 2)
+        assert (result["billed_cost"], result["effective_cost"]) == ("24.40002", "10.00")
+
+
 @pytest.mark.parametrize("problem", [None, "overlaps", "missing-interval", "changed-interval"])
 def test_focus_charges_use_environment_and_complete_utc_intervals(focus_billing, tmp_path, problem):
     from sova.service.focus_billing import compile_focus_projection
