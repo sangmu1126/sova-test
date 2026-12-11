@@ -47,8 +47,9 @@ def test_onprem_read_failure_preserves_safe_diagnosis_and_does_not_decrypt(failu
 
 def replace_credentials(path, raw, mode=0o600):
     ready = path.with_suffix(".new")
-    ready.touch(mode=mode, exist_ok=False)
+    ready.touch(mode=0o600, exist_ok=False)
     ready.write_text(raw)
+    ready.chmod(mode)
     ready.replace(path)
 
 
