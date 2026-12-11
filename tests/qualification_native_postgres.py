@@ -217,7 +217,7 @@ def main(argv=None):
     parser.add_argument("--suite",
                         choices=("intake", "intake-status", "authority", "journey", "ai-upgrade", "ai-model",
                                  "core", "scanned-runtime", "platform-sessions", "platform-exit", "recovery",
-                                 "alert-delivery", "independence"),
+                                 "alert-delivery", "independence", "attachment-rotation"),
                         default="intake")
     parser.add_argument("--split-status-pool", action="store_true",
                         help="Reserve four admission and four status connections instead of sharing eight")
@@ -236,6 +236,7 @@ def main(argv=None):
     parser.add_argument("--scanner-tool", type=Path)
     parser.add_argument("--alert-runtime", type=Path)
     parser.add_argument("--local-model-config", type=Path)
+    parser.add_argument("--openbao-sha256")
     args = parser.parse_args(argv)
     intake_clients = args.intake_clients or (2 if args.parallel_intake_clients else 1)
     pg, security_source, pool_source = checked_inputs(args)
@@ -261,6 +262,22 @@ def main(argv=None):
             "tests/unit/test_handoff_readiness.py",
         )
         selector = None
+    elif args.suite == "attachment-rotation":
+        keys = ("SOVA_TEST_S3_ENDPOINTS", "SOVA_TEST_S3_ROOT", "SOVA_TEST_S3_WRITERS",
+                "SOVA_TEST_OPENBAO_BINARY")
+        suite_env = {key: os.environ.get(key, "") for key in keys}
+        openbao = Path(suite_env["SOVA_TEST_OPENBAO_BINARY"])
+        if (not all(suite_env.values()) or not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", suite_env[keys[0]])
+                or not openbao.is_absolute() or not openbao.is_file()
+                or not re.fullmatch(r"[a-f0-9]{64}", args.openbao_sha256 or "")):
+            parser.error("Attachment rotation requires a run-owned loopback store and pinned native OpenBao")
+        with openbao.open("rb") as executable:
+            if file_digest(executable, "sha256").hexdigest() != args.openbao_sha256:
+                parser.error("OpenBao binary differs from the qualification pin")
+        suite_env["SOVA_TEST_AGENT_MTLS"] = "1"
+        tests = ("tests/integration/test_onprem_object_encryption.py",)
+        selector, suite_timeout = ("storage_credentials_rotate_without_restarting or "
+                                   "consultation_attachment_api_remains_usable"), 420
     elif args.suite == "alert-delivery":
         if (not args.alert_runtime or not args.alert_runtime.is_file()
                 or os.environ.get("DOCKER_CONTEXT") != "desktop-linux"):
@@ -398,6 +415,13 @@ def main(argv=None):
             "src/sova/service/control_plane.py", "src/sova/service/api.py",
             "src/sova/adapters/postgres_handoff_authority.py",
             "tests/handoff_support.py", "tests/postgres_fixtures.py",
+        ))
+    if args.suite == "attachment-rotation":
+        report["openbao_sha256"] = args.openbao_sha256
+        sources.extend(repo / path for path in (
+            "tests/integration/test_consultation_workload.py", "tests/postgres_fixtures.py", "tests/s3_fixtures.py",
+            "examples/consultation/onprem_objects.py", "examples/consultation/private_files.py",
+            "examples/consultation/service.py", "examples/consultation/storage.py",
         ))
     if args.suite == "alert-delivery":
         sources.extend(repo / "tests" / path for path in (
