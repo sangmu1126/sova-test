@@ -221,7 +221,7 @@ def main(argv=None):
                         choices=("intake", "intake-status", "authority", "journey", "history", "ai-upgrade", "ai-model",
                                  "core", "scanned-runtime", "platform-sessions", "platform-exit", "recovery",
                                  "alert-delivery", "independence", "attachment-rotation", "ai-transport",
-                                 "consultation", "consultation-transition"),
+                                 "consultation", "consultation-transition", "program"),
                         default="intake")
     parser.add_argument("--split-status-pool", action="store_true",
                         help="Reserve four admission and four status connections instead of sharing eight")
@@ -332,6 +332,10 @@ def main(argv=None):
         suite_env = {"SOVA_TEST_LOCAL_MODEL_CONFIG": str(args.local_model_config.resolve())}
     elif args.suite == "core":
         tests, selector, suite_timeout = CORE_TESTS, None, 480
+    elif args.suite == "program":
+        tests = ("tests/integration/test_native_program_observation.py", "tests/integration/test_service_worker.py")
+        selector = "test_native_readiness or test_opted_in_worker_requires_current_and_causal_program_evidence"
+        suite_timeout = 420
     elif args.suite == "scanned-runtime":
         if (not args.scanner_runtime or not args.scanner_runtime.is_dir() or not args.scanner_tool
                 or not args.scanner_tool.is_file() or os.environ.get("DOCKER_CONTEXT") != "desktop-linux"):
@@ -383,7 +387,7 @@ def main(argv=None):
     report = {
         "suite": args.suite,
         "case": args.journey_case,
-        "runtime": "three independent PostgreSQL processes sharing one host" if args.suite == "intake"
+        "runtime": "three independent PostgreSQL processes sharing one host" if args.suite in ("intake", "program")
         else "one PostgreSQL server with isolated fixture databases on the host",
         "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip(),
         "architecture": platform.machine(),
@@ -435,6 +439,13 @@ def main(argv=None):
             "src/sova/service/control_plane.py", "src/sova/service/api.py",
             "src/sova/adapters/postgres_handoff_authority.py",
             "tests/handoff_support.py", "tests/postgres_fixtures.py",
+        ))
+    if args.suite == "program":
+        sources.extend(repo / path for path in (
+            "src/sova/qualification/client_completion.py", "src/sova/qualification/http_orders.py",
+            "src/sova/service/program_observation.py", "src/sova/service/worker.py",
+            "src/sova/adapters/postgres_migration_programs.py", "tests/qualification_orders.py",
+            "tests/integration/test_order_intake.py", "tests/postgres_business.py",
         ))
     if args.suite == "attachment-rotation":
         report["openbao_sha256"] = args.openbao_sha256
@@ -495,6 +506,7 @@ def main(argv=None):
             root = Path(temp)
             sides = {
                 "intake": ("control", "source", "target"),
+                "program": ("control", "source", "target"),
                 "consultation-transition": ("control", "consultation-target"),
             }.get(args.suite, ("control",))
             servers = {
@@ -525,6 +537,11 @@ def main(argv=None):
                 "SOVA_TEST_POSTGRES_DSN": servers["control"],
                 "SOVA_TEST_QUALIFICATION_ARTIFACTS": str(output),
             } | suite_env
+            if args.suite == "program":
+                local.update(SOVA_TEST_PROGRAM_INDEPENDENT="1",
+                             SOVA_TEST_ORDER_INDEPENDENT_SOURCE_DSN=servers["source"],
+                             SOVA_TEST_ORDER_INDEPENDENT_TARGET_DSN=servers["target"],
+                             SOVA_TEST_POSTGRES_REPLICATION_CONNINFO=servers["source"])
             if args.suite == "intake":
                 local.update(SOVA_TEST_ORDER_INDEPENDENT_SOURCE_DSN=servers["source"],
                              SOVA_TEST_ORDER_INDEPENDENT_TARGET_DSN=servers["target"],
@@ -597,6 +614,14 @@ def main(argv=None):
             report["passed"] = (browser_verified and identity["run_id"].startswith("sova-journey-oidc-")
                                 and identity.get("authorization_form_ready") is True
                                 and identity["container_removed"] and identity["network_removed"])
+        if args.suite == "program" and report["passed"]:
+            client_report = output / "independent-program-client-report.json"
+            observation = json.loads((output / "independent-program-client-observation.json").read_text())
+            report["program_client_report_sha256"] = sha256(client_report.read_bytes()).hexdigest()
+            report["passed"] = (counts["tests"] == 4 and counts["skipped"] == 0
+                                and observation["report_sha256"] == report["program_client_report_sha256"]
+                                and observation["scheduled"] == observation["first_attempt_accepted"]
+                                == observation["client_confirmed"] == observation["database_reconciled"] == 2)
         if args.suite == "ai-upgrade":
             evidence = output / "ai-dispatch-schema-upgrade.json"
             report["passed"] = report["passed"] and evidence.is_file()

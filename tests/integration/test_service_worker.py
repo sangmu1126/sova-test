@@ -7,6 +7,7 @@ from dataclasses import replace
 from hashlib import sha256
 import json
 import os
+import ssl
 import subprocess
 import sys
 import time
@@ -18,6 +19,7 @@ from contract_world import build_world, profiles
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 from handoff_drive import without_transport_control
+import httpx
 from qualification_fixture_placement import FixturePlacement
 from qualification_fixture_clock import observed_database_time
 from postgres_business import PROBE_INSERT, SCHEMA, TABLES, Route
@@ -245,16 +247,22 @@ def test_a_worker_takes_an_admitted_handoff_to_completion(postgres_database, now
     assert (h["app"], h["unit"]) not in w.open_units(h["tenant"])  # done: nothing to take
 
 
-def test_opted_in_worker_requires_current_and_causal_program_evidence(postgres_database, now, http_business, tmp_path, request):
+def test_opted_in_worker_requires_current_and_causal_program_evidence(postgres_database, now, tmp_path, request):
     from contextlib import ExitStack
     from qualification_orders import application as order_app, observe as read_orders, serve
+    from qualification_postgres import certificates
     from qualification_runtime import private_file
     from sova.adapters.postgres_effects import PostgresEffectJournal
     from sova.qualification.client_completion import build_completion_report
     from sova.qualification.http_orders import OrderHttpClient
     from sova.qualification.requests import OrderIntent, RequestJournal
 
-    business = http_business
+    if os.environ.get("SOVA_TEST_PROGRAM_INDEPENDENT") == "1":
+        from test_order_intake import independent_business
+
+        business = independent_business(postgres_database[0])
+    else:
+        business = request.getfixturevalue("http_business")
     h = admitted(postgres_database, now, business, witness_dir=tmp_path, program_gate=True)
     lifecycle = PostgresLifecycleRepository(h["connect"], tenant_id=h["tenant"])
     workload = sha256(b"one order before cutover and one after").hexdigest()
@@ -265,9 +273,17 @@ def test_opted_in_worker_requires_current_and_causal_program_evidence(postgres_d
                                           tenant_id=h["tenant"], profile_digest=workload)
     stack.callback(client_journal.close)
     client_token = uuid4().hex
-    origin = stack.enter_context(serve(order_app(business, h["route"], client_journal.scope, client_token)))
-    client = OrderHttpClient(origin, bearer_token=client_token, journal=client_journal)
-    stack.callback(client.close)
+    tls = tmp_path / "program-https"
+    tls.mkdir(mode=0o700)
+    certificates(tls)
+    origin = stack.enter_context(serve(order_app(business, h["route"], client_journal.scope, client_token),
+        certificate=tls / "server/server.pem", key=tls / "server/server-key.pem"))
+    with httpx.Client(timeout=5, trust_env=False) as untrusted:
+        with pytest.raises(httpx.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
+            untrusted.get(origin + "/healthz")
+    secure = stack.enter_context(httpx.Client(timeout=5, follow_redirects=False, trust_env=False,
+        verify=ssl.create_default_context(cafile=str(tls / "ca.pem"))))
+    client = OrderHttpClient(origin, bearer_token=client_token, journal=client_journal, client=secure)
     first = OrderIntent("before", "verification-client", "before", "31.01")
     assert client.submit(first) == 200
     programs = PostgresMigrationProgramRepository(lifecycle)
@@ -319,6 +335,7 @@ def test_opted_in_worker_requires_current_and_causal_program_evidence(postgres_d
     assert verdict == VerificationResult.UNKNOWN and set(missing) == {"report_sha256"}
     if parent := os.environ.get("SOVA_TEST_QUALIFICATION_ARTIFACTS"):
         private_file(Path(parent) / "independent-program-client-report.json", private_report.decode())
+        private_file(Path(parent) / "independent-program-client-observation.json", json.dumps(real_receipt))
     profile = publish_program_proofs(h, include=lambda ob: ob.due_gate == Gate.POSTFLIGHT,
                                      client_observation=(real_receipt, VerificationResult.PASS))
     auditor = h["people"][Role.AUDITOR]
