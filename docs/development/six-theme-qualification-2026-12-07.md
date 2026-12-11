@@ -83,3 +83,5 @@ Agent 시험은 토큰 갱신·회수를 서버에서 확인했다. 암호화 �
 `7c0fc17`의 동일 GitHub 워크플로에는 기존 보안 단위 204개도 포함됐다. Python 3.11과 3.14에서 각각 총 2,129개가 통과했고 콘솔 검사도 통과했다. 실제 클라우드·격리망 자격 발급과 별도의 검증이다. [보안 단위를 포함한 CI](https://github.com/sangmu1126/sova-test/actions/runs/48853709848)
 
 `4e25f1d`의 Linux 계약·보안 시험은 Python 3.11과 3.14에서 각각 2,132개, 콘솔 128개와 운영 빌드를 통과했다. 같은 이전 계획을 독립 TLS PostgreSQL 세 대와 앱 HTTPS에 연결한 시험은 별도 기록에 있다. [최신 격리 검사를 포함한 CI](https://github.com/sangmu1126/sova-test/actions/runs/48858826060) · [세 DB 이전 및 영수증 기록](same-run-qualification-2026-12-07.md)
+
+`6843065`의 Linux 계약·보안 시험은 Python 3.11과 3.14에서 각각 2,140개, 콘솔 128개와 운영 빌드를 통과했다. 같은 시기의 통제 시험에서는 성공 형식의 시험 종료 결과 뒤 필수 증거를 누락하거나 손상시켰다. 두 경우 모두 `run.json`을 실패로 기록하고 전용 TLS PostgreSQL을 종료했다. 감독기 원문은 `local-dev-records/sova-qualifier-failure-dec12-u10R25`다. [Linux CI](https://github.com/sangmu1126/sova-test/actions/runs/48862039680)
