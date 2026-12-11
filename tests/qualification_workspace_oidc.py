@@ -36,6 +36,17 @@ def docker(*args):
     return result.stdout.strip()
 
 
+def wait_for_http_ready(client, url, deadline):
+    while time.monotonic() < deadline:
+        try:
+            if client.get(url).status_code == 200:
+                return True
+        except httpx.TransportError:
+            pass
+        time.sleep(0.5)
+    return False
+
+
 @contextmanager
 def identity_provider(h, *, startup_seconds=100, security_roles=False):
     if type(startup_seconds) is not int or not 30 <= startup_seconds <= 900:
@@ -95,12 +106,13 @@ def identity_provider(h, *, startup_seconds=100, security_roles=False):
 
             start = ["-ec", WAIT_AND_START]
         entrypoint = ["--entrypoint", "/bin/bash"] if imported else []
+        management_port = ["--publish", "127.0.0.1::9000"] if imported else []
         container = docker("create", "--name", run, "--network", run,
             "--label", "sova.journey=" + run, *owner_labels, "--pull=never", "--memory", "1200m",
             "--cpus", "2", "--pids-limit", "256", "--cap-drop=ALL",
             "--security-opt=no-new-privileges", "--env-file", str(env_file),
             "--tmpfs", "/opt/keycloak/data:rw,size=192m,uid=1000,gid=0,mode=0700",
-            "-p", f"127.0.0.1:{port}:8080", *entrypoint, image, *start)
+            "-p", f"127.0.0.1:{port}:8080", *management_port, *entrypoint, image, *start)
         docker("start", container)
         if imported:
             from qualification_imported_identity import transfer
@@ -111,18 +123,21 @@ def identity_provider(h, *, startup_seconds=100, security_roles=False):
         started = time.monotonic()
         deadline = started + startup_seconds
         with httpx.Client(timeout=2, trust_env=False) as client:
-            while True:
-                try:
-                    response = client.get(origin + "/realms/" + (realm if imported else "master") + "/.well-known/openid-configuration")
-                    if response.status_code == 200:
-                        break
-                except httpx.TransportError:
-                    pass
-                if time.monotonic() >= deadline:
+            report["readiness_observed"] = False
+            if imported:
+                management = docker("port", container, "9000/tcp")
+                if not re.fullmatch(r"127[.]0[.]0[.]1:[1-9][0-9]{0,4}", management):
+                    raise RuntimeError("Identity management port is not loopback-only")
+                ready = wait_for_http_ready(client, f"http://{management}/health/ready", deadline)
+                report["management_readiness_observed"] = ready
+                if not ready:
                     report["cold_start_seconds"] = round(time.monotonic() - started, 3)
-                    report["readiness_observed"] = False
-                    raise RuntimeError("Run-owned Keycloak did not become ready")
-                time.sleep(0.5)
+                    raise RuntimeError("Run-owned Keycloak management readiness did not become healthy")
+                report["management_readiness_seconds"] = round(time.monotonic() - started, 3)
+            discovery = origin + "/realms/" + (realm if imported else "master") + "/.well-known/openid-configuration"
+            if not wait_for_http_ready(client, discovery, deadline):
+                report["cold_start_seconds"] = round(time.monotonic() - started, 3)
+                raise RuntimeError("Run-owned Keycloak discovery did not become ready")
         report["cold_start_seconds"] = round(time.monotonic() - started, 3)
         report["readiness_observed"] = True
         if imported:
