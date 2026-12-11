@@ -183,3 +183,5 @@ TLS PostgreSQL 세 대, 발행 프로세스 두 개, 125ms 고정 입력 간격,
 | 이전 B | 380/720 | 1,165.36ms | 465 | 8.68초 |
 
 네 실행 모두 125ms 입력 계약에 미달했다. PostgreSQL 범위 조회 비용은 단독 비교에서 줄었으나 이번 실행의 전체 전송 지연에서는 개선을 확인하지 못했다. 같은 Mac에서 별도 장기 시험과 빌드가 돌고 있어 결과만으로 긴 지연의 원인을 하나로 확정하지 않는다. 시험 DB와 생성 파일을 정리했다. 원문은 `local-dev-records/sova-intake-scope-crossover-dec12-hsXi9t/comparison`에 있다.
+
+`04c5cad`는 등록된 PostgreSQL 로그인 이름의 대소문자와 역할 OID를 함께 확인한다. 대문자가 포함된 기존 로그인의 접수·조회·집행을 유지하며, 별도 실행에 등록된 로그인에는 같은 영수증이 보이지 않는다. 고정한 커밋에서 대소문자 시험과 기존 스키마 업그레이드·상태 조회 시험 세 개를 실제 TLS PostgreSQL로 통과했다. 원문은 `local-dev-records/sova-intake-exact-role-dec12-TOa4lD/qualification`, 보고서 SHA-256은 `ec74d91beaa2bdd5dee23c9d448ef5f9cbc718d65ef90848cac224ccfcf0ea67`다.
