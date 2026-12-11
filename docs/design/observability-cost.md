@@ -196,3 +196,9 @@ CSV의 압축 원본은 오프라인 집계 입력에 `format: focus-csv-gzip-v1
 전용 mTLS Collector에서 이전 토큰과 새 토큰을 잠시 함께 허용하고 앱 파일을 교체한 뒤 이전 토큰을 회수했다. Collector 설정을 반영하기 위해 시험 컨테이너는 고정 주소에서 두 번 재시작했다. 이전 토큰은 전환 중 200, 회수 뒤 401을 받았다. 새 토큰은 등록된 리스너에서 200, 다른 환경 리스너에서는 401이었다. 상담 앱은 재시작 없이 실제 요청으로 준비·장애·복구 이벤트 3개와 추적 5개를 전달했다. 시계와 시험 자원 정리도 통과했다. 원문은 `local-dev-records/sova-20261207-browser-and-collector/collector-rotation`에 있다. 운영 Collector의 다중 인스턴스 교체와 교체 중 손실량은 별도 인수 대상이다.
 
 Prometheus 조회기는 권한과 크기를 확인한 열린 파일에서만 클라이언트 인증서와 키를 읽는다. 소유자 외 읽기 권한이나 심볼릭 링크가 있으면 접속을 보류한다. 실제 전용 Collector·Prometheus로 양쪽 환경의 표본 두 건을 조회했고 재시작 후 같은 시각의 두 표본도 그대로 읽었다. 단위 시험 7개와 실제 통합 시험 1개를 통과했다. 원문은 `local-dev-records/sova-prometheus-private-client-20261208-QI1xkm`에 있다.
+
+### 비용 화면의 통화·귀속 검증
+
+`8997889`의 `--suite history`는 실제 Keycloak PKCE 로그인, Chromium, TLS PostgreSQL과 콘솔 API를 연결했다. 합성 FOCUS 데이터에서 AWS의 청구액 USD 12.50과 상각 반영 USD 10.00, Google Cloud의 청구액 KRW 12,400과 상각 반영 KRW 10,700을 각각 표시했다. 선택한 앱에 귀속된 항목이 없는 Azure 행은 미확인으로 표시했고 금액을 반환하지 않았다. 다른 앱의 값과 계정 식별자도 조회 결과에 없었다.
+
+변경 이력과 서명 근거는 HTTP 200으로 조회됐다. 로그아웃 뒤 화면과 토큰이 남지 않았으며 브라우저 오류 0건, DB·Keycloak·네트워크 정리를 확인했다. 실제 공급자의 청구서 조회와 비용 절감 자격은 별도다. 원문은 `local-dev-records/sova-billing-browser-dec12-qzoqAu/qualification`이며 요약 SHA-256은 `30f5c0ab4a8e91ac4d9da332dcb5d0745ec6e28baa311831e556b77365085bbb`다.
