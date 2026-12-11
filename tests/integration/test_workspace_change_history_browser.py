@@ -1,4 +1,4 @@
-"""Real PKCE/browser, isolated native database, synthetic observation input."""
+"""Real PKCE/browser and isolated native database with synthetic observations and billing."""
 
 import pytest
 from test_order_http_handoff import http_business as http_business  # noqa: F401
@@ -6,7 +6,52 @@ from test_order_http_handoff import http_business as http_business  # noqa: F401
 pytestmark = pytest.mark.postgres
 
 
-def test_real_pkce_browser_reads_native_history(postgres_database, http_business, tmp_path):
+def scoped_billing_projections(directory, scope, collected_at, valid_until):
+    import csv
+    import hashlib
+    import json
+    from io import StringIO
+
+    from qualification_private_files import private_file
+    from sova.service.focus_billing import compile_focus_projection, publish_projection
+
+    registrations = []
+    for provider, name, currency, billed, effective in (
+        ("aws", "Amazon Web Services", "USD", "12.50", "10.00"),
+        ("gcp", "Google Cloud", "KRW", "12400", "10700"),
+        ("azure", "Microsoft", "JPY", "1860", "1430"),
+    ):
+        row = {
+            "ProviderName": name, "BillingAccountId": "fixture-private-billing-account",
+            "SubAccountId": "fixture-private-sub-account", "BillingPeriodStart": "2026-11-01",
+            "BillingPeriodEnd": "2026-12-01", "BillingCurrency": currency, "BilledCost": billed,
+            "EffectiveCost": effective, "Tags": json.dumps(dict(zip(("tenant", "app"), scope, strict=True))),
+        }
+        unrelated = row | {"Tags": json.dumps({"tenant": scope[0], "app": "unselected-app"}),
+                           "BilledCost": "987654.32"}
+        stream = StringIO(newline="")
+        writer = csv.DictWriter(stream, row.keys())
+        writer.writeheader()
+        writer.writerows([row, unrelated] if provider != "azure" else [unrelated])
+        export = private_file(directory / f"{provider}-focus.csv", stream.getvalue())
+        binding = {
+            "provider": provider, "provider_name": name, "environment_id": f"{provider}-billing-fixture",
+            "file": str(export), "file_sha256": hashlib.sha256(export.read_bytes()).hexdigest(),
+            "billing_account_id": row["BillingAccountId"], "sub_account_id": row["SubAccountId"],
+            "currency": currency, "period_start": row["BillingPeriodStart"], "period_end": row["BillingPeriodEnd"],
+            "collected_at": collected_at.isoformat(), "valid_until": valid_until.isoformat(),
+            "tenant_tag": "tenant", "application_tag": "app",
+        }
+        projection = compile_focus_projection(binding, scope)
+        encoded = (json.dumps(projection) + "\n").encode()
+        path = directory / f"{provider}-projection.json"
+        publish_projection(path, encoded)
+        registrations.append(binding | {"format": projection["format"], "file": str(path),
+                                        "file_sha256": hashlib.sha256(encoded).hexdigest()})
+    return registrations
+
+
+def test_real_pkce_browser_reads_history_and_scoped_billing(postgres_database, http_business, tmp_path):
     from dataclasses import replace
     import hashlib
     import json
@@ -88,6 +133,7 @@ def test_real_pkce_browser_reads_native_history(postgres_database, http_business
     evidence_store.save_envelope(signer.sign(measurement, issued_at=at))
     registration = private_file(tmp_path / "observations.json", json.dumps({"version": 1, "applications": [{
         "tenant_id": h.tenant, "application_id": h.app, "health": None, "cost": None,
+        "focus_billing": scoped_billing_projections(tmp_path, (h.tenant, h.app), at, until),
         "migration_program": {"program_sha256": program.fingerprint, "contract_sha256": contract.digest, "run": run,
                               "issuers": {method: signer.issuer_id for method in trust.allowed_verifiers}},
     }]}))
@@ -125,9 +171,10 @@ def test_real_pkce_browser_reads_native_history(postgres_database, http_business
             assert report["artifact_digest_visible"]
             assert report["bounded_client_completion_visible"]
             assert report["incomplete_run_visible"]
+            assert report["billing_http_status"] == 200 and report["scoped_billing_visible"]
             assert report["logout_cleared"] and report["persistent_tokens_absent"]
             report.update(aws_vm_migration=False, operational_qualification=False,
-                          fixture_events=True, fixture_inventory=True,
+                          fixture_events=True, fixture_inventory=True, fixture_billing_exports=True,
                           screenshot_sha256=hashlib.sha256((visible / "history.png").read_bytes()).hexdigest())
             (visible / "result.json").write_text(json.dumps(report, indent=2) + "\n")
     finally:

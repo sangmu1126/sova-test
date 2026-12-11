@@ -218,7 +218,7 @@ def main(argv=None):
     parser.add_argument("--artifacts", type=Path, required=True)
     parser.add_argument("--profile", choices=("moderate", "high"), default="high")
     parser.add_argument("--suite",
-                        choices=("intake", "intake-status", "authority", "journey", "ai-upgrade", "ai-model",
+                        choices=("intake", "intake-status", "authority", "journey", "history", "ai-upgrade", "ai-model",
                                  "core", "scanned-runtime", "platform-sessions", "platform-exit", "recovery",
                                  "alert-delivery", "independence", "attachment-rotation", "ai-transport",
                                  "consultation", "consultation-transition"),
@@ -350,14 +350,20 @@ def main(argv=None):
     else:
         from qualification_workspace_oidc import OPTIMIZED_IMAGE
 
-        if (not args.journey_case or not args.browser_tools or not args.browser_node or not args.browser_executable
+        if ((args.suite == "journey") != bool(args.journey_case)
+                or not args.browser_tools or not args.browser_node or not args.browser_executable
                 or not all(path.is_absolute() and path.is_file() for path in (
                     args.browser_tools / "node_modules/playwright-core/index.mjs", args.browser_node, args.browser_executable))
                 or not (repo / "console/dist/workspace/index.html").is_file()
                 or os.environ.get("DOCKER_CONTEXT") != "desktop-linux"):
-            parser.error("Journey requires a case, built console, the local Docker context and exact Chromium/Playwright paths")
-        tests, selector = ("tests/integration/test_workspace_user_journey.py",), args.journey_case
-        identity_owner = "workspace-journey-" + uuid4().hex
+            parser.error("Browser qualification requires a built console, local Docker, exact browser tooling, "
+                         "and --journey-case for the journey suite only")
+        if args.suite == "journey":
+            tests, selector = ("tests/integration/test_workspace_user_journey.py",), args.journey_case
+            identity_owner = "workspace-journey-" + uuid4().hex
+        else:
+            tests, selector = ("tests/integration/test_workspace_change_history_browser.py",), None
+            identity_owner = "change-history-" + uuid4().hex
         suite_timeout = 750
         suite_env = {"DOCKER_CONTEXT": "desktop-linux", "SOVA_TEST_WORKSPACE_JOURNEY_OWNER": identity_owner,
                      "SOVA_TEST_JOURNEY_KEYCLOAK_IMAGE": OPTIMIZED_IMAGE, "SOVA_TEST_JOURNEY_IDENTITY_SETUP": "realm-import",
@@ -579,10 +585,16 @@ def main(argv=None):
                             and report["database_files_removed"] and stopped == transport_denials
                             and set(stopped) == set(sides) and all(stopped.values()))
         if identity_owner and report["passed"]:
-            journey = json.loads((output / f"workspace-user-journey-{args.journey_case}.json").read_text())
-            identity = json.loads((output / f"workspace-user-journey-{args.journey_case}-identity.json").read_text())
-            report["passed"] = (journey["browser"].get("plan_workload_map_visible") is True
-                                and identity["run_id"].startswith("sova-journey-oidc-")
+            if args.suite == "journey":
+                case = f"workspace-user-journey-{args.journey_case}"
+                journey = json.loads((output / f"{case}.json").read_text())
+                browser_verified = journey["browser"].get("plan_workload_map_visible") is True
+            else:
+                case = "workspace-change-history"
+                history = json.loads((output / "change-history-browser/result.json").read_text())
+                browser_verified = (history["scoped_billing_visible"] is True and history["fixture_billing_exports"] is True)
+            identity = json.loads((output / f"{case}-identity.json").read_text())
+            report["passed"] = (browser_verified and identity["run_id"].startswith("sova-journey-oidc-")
                                 and identity.get("authorization_form_ready") is True
                                 and identity["container_removed"] and identity["network_removed"])
         if args.suite == "ai-upgrade":
