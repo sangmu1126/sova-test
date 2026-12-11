@@ -115,9 +115,9 @@ def revoke_postgres(admin_dsn, target_db, role):
         admin.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(sql.Identifier(role)))
         admin.execute(
             """SELECT pg_catalog.pg_terminate_backend(pid,2500) FROM pg_catalog.pg_stat_activity
-               WHERE usename=%s AND datname=current_database() AND backend_type='client backend'
+               WHERE usename=%s AND datname=%s AND backend_type='client backend'
                  AND pid<>pg_catalog.pg_backend_pid()""",
-            (role,),
+            (role, target_db),
         ).fetchall()
 
 
