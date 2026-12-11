@@ -86,6 +86,18 @@ S3 무재시작 회전을 사용할 경우 운영자는 동일 버킷과 접두 
 
 12월 12일 `7f0502f`에서는 앱의 같은 Transit 클라이언트가 새 연결을 열 때마다 명시된 신뢰 번들을 읽도록 했다. 로컬 TLS 서버의 CA를 바꾼 뒤 기존 번들로는 요청 본문이 서버에 전달되기 전에 연결이 거부됐다. 새 번들을 원자적으로 교체하자 같은 클라이언트에서 연결이 복구됐다. 번들이 사라지면 `transit_ca_unavailable`을 기록했다. TLS 전송과 객체 회귀 27개가 통과했다. 이 회전 시험은 TLS 전송 검사이며 실제 OpenBao 장기 시험은 별도로 기록한다.
 
+### 네트워크 연결 없이 상담 앱 이미지 빌드
+
+먼저 잠금 파일과 대상 아키텍처에 맞는 공개 패키지 wheel을 반입한다. 패키지를 담은 `wheelhouse/`의 상위 디렉터리를 아래 빌드 컨텍스트로 전달한다. 기반 이미지도 Dockerfile에 지정한 digest를 미리 반입한다. BuildKit은 런타임 단계에 wheel을 임시 마운트하고 잠금 파일의 SHA-256을 대조해 설치한다. 최종 이미지에는 해당 디렉터리가 들어가지 않는다. [Docker BuildKit의 이름 있는 빌드 컨텍스트](https://docs.docker.com/build/concepts/context/#named-contexts)
+
+```sh
+docker build --pull=false --network=none --platform linux/arm64 \
+  --build-context consultation-wheels=/path/to/approved-input \
+  --tag consultation:local examples/consultation
+```
+
+`6ddf820`로 해시가 고정된 36개 wheel을 사용해 오프라인 ARM64 이미지 빌드에 성공했다. 실제 컨테이너는 10001 UID로 실행됐으며 서비스 모듈의 해시가 일치했다. wheel 하나를 변형한 별도 빌드는 해시 불일치로 이미지 생성을 거부했다. 생성한 시험 이미지와 컨테이너는 제거했다. 이 시험에서 운영 DB나 외부 서비스에 접속하지 않았다. 원문은 `local-dev-records/sova-consultation-offline-build-dec12-Y3jRD3`, wheel 해시 목록의 SHA-256은 `a289f02f3bd807e9649cebdbd644578dbf4207cede8c6d833469be77ec3f62ed`다.
+
 ## 독립 VM에서 자격 갱신
 
 [OpenBao Agent 배치 구성](../../examples/consultation/openbao-agent.hcl)은 HTTPS와 고정 CA로 연결하고, 등록된 클라이언트 인증서에 대해서만 앱 토큰을 발급받는다. Kubernetes에 종속되지 않는 VM 배치의 선택 경로다. 운영자가 앱용 인증서 인증 경로와 역할을 등록하고, 이름과 앱 전용 인증서 또는 전용 발급자를 확인한다. 인증서 개인 키는 Agent의 전용 읽기 마운트에만 둔다. [OpenBao 인증서 Auto-Auth](https://openbao.org/docs/2.6.x/agent-and-proxy/autoauth/methods/cert/) · [인증서 정책](https://openbao.org/docs/api/auth/cert/)
