@@ -274,7 +274,7 @@ def transit_client_identity(tmp_path):
 def test_transit_client_certificate_is_required_and_rotates_without_app_restart(
     transit, transit_client_identity, tmp_path, monkeypatch,
 ):
-    endpoint, _, ca_file, _, token_file, _, admin, issue_token = transit
+    endpoint, _, ca_file, _, token_file, audit, admin, issue_token = transit
     _, _, first, replacement, untrusted = transit_client_identity
     mount = dict(endpoint=endpoint, ca_file=ca_file, token_file=token_file, mount=MOUNT, key=KEY, scope=SCOPE)
     no_client_identity = TransitCipher(**mount)
@@ -301,21 +301,40 @@ def test_transit_client_certificate_is_required_and_rotates_without_app_restart(
 
     from examples.consultation import onprem_objects
 
-    @contextmanager
-    def swap_before_second_open(path):
-        first_open = not swapped
-        with open_original(path) as source:
-            if first_open:
-                swapped.append(True)
-                rotate(first)
-            yield source
+    open_original = onprem_objects.private_file
 
-    open_original, swapped = onprem_objects.private_file, []
+    def decrypt_requests():
+        expected = f"{MOUNT}/decrypt/{KEY}"
+        return sum(entry.get("type") == "request" and entry.get("request", {}).get("path") == expected
+                   for entry in map(json.loads, audit.read_text().splitlines()))
+
+    def force_swaps(count):
+        opens = []
+
+        @contextmanager
+        def swap(path):
+            with open_original(path) as source:
+                attempt = len(opens) // 2
+                if len(opens) % 2 == 0 and attempt < count:
+                    rotate((first, replacement)[attempt])
+                opens.append(True)
+                yield source
+
+        return swap, opens
+
     with monkeypatch.context() as fault:
-        fault.setattr(onprem_objects, "private_file", swap_before_second_open)
+        before = decrypt_requests()
+        swap_once, opens = force_swaps(1)
+        fault.setattr(onprem_objects, "private_file", swap_once)
+        assert client.decrypt(attachment, ciphertext) == content
+        assert len(opens) == 4
+        assert decrypt_requests() == before + 1
+        swap_twice, opens = force_swaps(2)
+        fault.setattr(onprem_objects, "private_file", swap_twice)
         with pytest.raises(ObjectUnavailable, match="^transit_client_identity_unavailable$"):
             client.decrypt(attachment, ciphertext)
-    assert swapped == [True]
+        assert len(opens) == 4
+        assert decrypt_requests() == before + 1
     assert client.decrypt(attachment, ciphertext) == content
 
     pem_file.chmod(0o644)

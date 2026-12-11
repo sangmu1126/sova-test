@@ -81,14 +81,17 @@ class TransitCipher:
         context.load_verify_locations(cafile=self._ca_file)
         if self._client_pem_file is not None:
             # OpenSSL reads the certificate and key separately. Give it two
-            # independent offsets, and reject a rotation between the opens.
-            with (
-                private_file(self._client_pem_file) as certificate,
-                private_file(self._client_pem_file) as key,
-            ):
-                if not os.path.samestat(os.fstat(certificate.fileno()), os.fstat(key.fileno())):
-                    raise ValueError("Transit client identity changed during open")
-                context.load_cert_chain(f"/dev/fd/{certificate.fileno()}", f"/dev/fd/{key.fileno()}", password=b"")
+            # independent offsets. A single atomic replacement can be resolved
+            # locally before any TLS connection or Transit request is sent.
+            for _ in range(2):
+                with (
+                    private_file(self._client_pem_file) as certificate,
+                    private_file(self._client_pem_file) as key,
+                ):
+                    if os.path.samestat(os.fstat(certificate.fileno()), os.fstat(key.fileno())):
+                        context.load_cert_chain(f"/dev/fd/{certificate.fileno()}", f"/dev/fd/{key.fileno()}", password=b"")
+                        return context
+            raise ValueError("Transit client identity changed during both opens")
         return context
 
     def _post(self, operation, data):
