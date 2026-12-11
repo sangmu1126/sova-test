@@ -217,7 +217,7 @@ def main(argv=None):
     parser.add_argument("--suite",
                         choices=("intake", "intake-status", "authority", "journey", "ai-upgrade", "ai-model",
                                  "core", "scanned-runtime", "platform-sessions", "platform-exit", "recovery",
-                                 "alert-delivery"),
+                                 "alert-delivery", "independence"),
                         default="intake")
     parser.add_argument("--split-status-pool", action="store_true",
                         help="Reserve four admission and four status connections instead of sharing eight")
@@ -254,6 +254,13 @@ def main(argv=None):
         tests = ("tests/integration/test_postgres_physical_recovery_worker.py",
                  "tests/integration/test_physical_recovery_settlement.py", "tests/integration/test_recovery_status.py")
         selector, suite_timeout = None, 420
+    elif args.suite == "independence":
+        tests = (
+            "tests/integration/test_postgres_handoff_execution.py",
+            "tests/unit/test_exit_readiness.py",
+            "tests/unit/test_handoff_readiness.py",
+        )
+        selector = None
     elif args.suite == "alert-delivery":
         if (not args.alert_runtime or not args.alert_runtime.is_file()
                 or os.environ.get("DOCKER_CONTEXT") != "desktop-linux"):
@@ -371,7 +378,7 @@ def main(argv=None):
     sources.extend(repo / test for test in tests)
     if args.suite == "core":
         sources.extend(repo / "tests" / path for path in (
-            "postgres_fixtures.py", "security_patch_support.py", "oidc_fixture.py", "ai_quality_samples.py",
+            "security_patch_support.py", "oidc_fixture.py", "ai_quality_samples.py",
         ))
     if args.suite in ("core", "platform-sessions", "platform-exit"):
         sources.append(repo / "tests" / "platform_exit_support.py")
@@ -384,6 +391,12 @@ def main(argv=None):
         sources.extend(repo / "tests" / path for path in (
             "postgres_fixtures.py", "postgres_business.py", "qualification_fixture_clock.py",
             "qualification_orders.py", "security_patch_support.py",
+        ))
+    if args.suite in ("core", "independence"):
+        sources.extend(repo / path for path in (
+            "src/sova/application/exit_readiness.py", "src/sova/domain/exit_readiness.py",
+            "src/sova/service/control_plane.py", "src/sova/service/api.py",
+            "tests/handoff_support.py", "tests/postgres_fixtures.py",
         ))
     if args.suite == "alert-delivery":
         sources.extend(repo / "tests" / path for path in (
