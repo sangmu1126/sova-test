@@ -210,6 +210,8 @@ def test_status_backlog_preserves_durable_admission_capacity(monkeypatch):
     headers = HEADERS | {"authorization": "Bearer " + client_token, "x-order-customer": "customer"}
     path = "/order-intake/" + receipt_id
     with TestClient(app) as client, ThreadPoolExecutor(4) as threads:
+        assert client.post("/order-intake/status", json={"acceptance_ids": [receipt_id]},
+                           headers=headers).status_code == 405
         lookups = [threads.submit(client.get, path, headers=headers) for _ in range(4)]
         try:
             assert entered.wait(3)

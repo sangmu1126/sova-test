@@ -172,7 +172,7 @@ def test_status_batch_returns_only_scoped_orders_and_observes_revocation(intake_
     token = "a" * 32
     app = order_gateway(
         "https://active.example.test", ca_file=ssl.get_default_verify_paths().cafile, bearer_token="b" * 32,
-        tenant="orders", run=run, intake=store, client_token=token,
+        tenant="orders", run=run, intake=store, client_token=token, client_customer="buyer",
     )
     headers = {"authorization": "Bearer " + token, "x-qualification-tenant": "orders",
                "x-qualification-run": run, "x-order-customer": "buyer"}
@@ -192,6 +192,13 @@ def test_status_batch_returns_only_scoped_orders_and_observes_revocation(intake_
         assert client.post(endpoint, json=body, headers=headers | {"x-qualification-run": "other"}).status_code == 403
         assert client.post(endpoint, json=body, headers=list(headers.items()) + [("x-order-customer", "other")]
                            ).status_code == 422
+        other_headers = headers | {"x-order-customer": "other"}
+        assert client.post(endpoint, json=body, headers=other_headers).status_code == 403
+        assert client.get("/order-intake/" + keys[1], headers=other_headers).status_code == 403
+        assert client.post("/order-intake", json={"customer": "other", "amount": "5"},
+                           headers=headers | {"idempotency-key": "forbidden"}).status_code == 403
+        assert client.get("/orders", params={"customer": "other", "idempotency_key": "third"},
+                          headers=headers).status_code == 403
         with psycopg.connect(postgres_database[0]) as admin:
             admin.execute("DELETE FROM sova_order_intake.run_roles WHERE role_name=%s", (role,))
         assert client.post(endpoint, json=body, headers=headers).json() == {"orders": []}
@@ -497,7 +504,7 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
     with ExitStack() as stack:
         origin = stack.enter_context(serve(app, certificate=cert, key=key))
         gateway = order_gateway(origin, ca_file=ca, bearer_token=service_token, tenant=tenant, run=run,
-                                client_token=browser_token, intake=intake)
+                                client_token=browser_token, intake=intake, client_customer="load-test")
         entry = stack.enter_context(serve(gateway, certificate=cert, key=key, lifespan=True))
         if separate_dispatchers:
             token_path = tmp_path / "dispatch.token"

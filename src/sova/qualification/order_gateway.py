@@ -84,7 +84,7 @@ class _UpstreamRetryWindow:
 
 
 def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, transport=None,
-                  intake=None, client_token=None):
+                  intake=None, client_token=None, client_customer=None):
     """Serve bounded synchronous orders and optional durable acceptance."""
     origin = fixed_origin(origin)
     if urlsplit(origin).scheme != "https":
@@ -95,6 +95,10 @@ def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, tra
         raise ValueError("A scoped client credential is required")
     if intake is not None and (client_token is None or hmac.compare_digest(client_token, bearer_token)):
         raise ValueError("Durable intake requires a client credential separate from the upstream credential")
+    if client_customer is not None:
+        identifier(client_customer)
+        if client_token is None or hmac.compare_digest(client_token, bearer_token):
+            raise ValueError("A bound customer requires a separate client credential")
     supplied_credential = ("Bearer " + (client_token if client_token is not None else bearer_token)).encode()
     identifier(tenant)
     identifier(run)
@@ -175,6 +179,8 @@ def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, tra
                 intent = await submitted_order(request)
             except (ValueError, TypeError):
                 return result(422, body={"error": "invalid order"})
+            if client_customer is not None and intent.customer != client_customer:
+                return result(403, body={"error": "scope mismatch"})
             if app.state.intake_queue.locked():
                 return result(503, body={"error": "order intake capacity reached"})
             try:
@@ -203,6 +209,8 @@ def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, tra
             customers = request.headers.getlist("x-order-customer")
             if request.query_params or len(customers) != 1:
                 return None, result(422, body={"error": "invalid acceptance inquiry"})
+            if client_customer is not None and customers != [client_customer]:
+                return None, result(403, body={"error": "scope mismatch"})
             if app.state.intake_lookups.locked():
                 return None, result(503, body={"error": "order status capacity reached"})
             try:
@@ -213,7 +221,6 @@ def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, tra
             except PostgresError:
                 return None, result(503, body={"error": "order status unconfirmed"})
 
-        @app.post("/order-intake/status")
         async def order_statuses(request: Request):
             error = authorization_error(request)
             if error is not None:
@@ -234,6 +241,9 @@ def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, tra
             if any(row["state"] == "accepted" for row in rows):
                 response.headers["retry-after"] = "1"
             return response
+
+        if client_customer is not None:
+            app.add_api_route("/order-intake/status", order_statuses, methods=["POST"])
 
         @app.get("/order-intake/{acceptance_id}")
         async def order_status(request: Request, acceptance_id: str):
@@ -268,6 +278,8 @@ def order_gateway(origin, *, ca_file, bearer_token, tenant, run, capacity=8, tra
                 intent = OrderIntent("gateway", query["customer"], query["idempotency_key"], "1")
         except (ValueError, TypeError):
             return result(422, body={"error": "invalid order"})
+        if client_customer is not None and intent.customer != client_customer:
+            return result(403, body={"error": "scope mismatch"})
 
         slots = app.state.slots
         if slots.locked():
@@ -356,7 +368,8 @@ def main():
     args = parser.parse_args()
     config = json.loads(private_text(args.config))
     base = {"origin", "ca_file", "token_file", "tenant", "run"}
-    if type(config) is not dict or set(config) not in (base, base | {"intake", "client_token_file"}):
+    intake_configuration = base | {"intake", "client_token_file"}
+    if type(config) is not dict or set(config) not in (base, intake_configuration, intake_configuration | {"client_customer"}):
         raise ValueError("Exact isolated order gateway configuration required")
     token = private_text(config.pop("token_file"), limit=256).strip()
     if "intake" in config:
