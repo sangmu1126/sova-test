@@ -38,7 +38,7 @@ class Body(httpx.AsyncByteStream):
         yield self.data
 
 
-def reader(binding, now, *, properties=None, mode=None, authorize=lambda *_: True):
+def reader(binding, now, *, properties=None, identity=None, mode=None, authorize=lambda *_: True):
     credentials, requests = [], []
 
     def get_token(scope):
@@ -52,6 +52,8 @@ def reader(binding, now, *, properties=None, mode=None, authorize=lambda *_: Tru
         assert list(request.url.params.multi_items()) == [("api-version", API_VERSION[binding.kind])]
         assert request.headers["authorization"] == "Bearer " + "s" * 32
         raw = {"id": binding.resource_id, "type": str(binding.kind), "location": "East US", "properties": properties or {}}
+        if identity is not None:
+            raw["identity"] = identity
         if mode == "other-resource":
             raw["id"] = raw["id"].replace(GROUP, "different-resource-group")
         if mode == "wrong-region":
@@ -102,9 +104,45 @@ def test_projects_only_registered_azure_declarations(azure_scope, now, kind):
         assert report["declarations"]["workload_controls_verified"] is False
         assert report["declarations"]["local_accounts_disabled"] is None
         assert report["declarations"]["observed_kubernetes_version"] is None
+    elif kind is AzureResourceKind.VIRTUAL_MACHINE:
+        assert report["declarations"]["guest_controls_verified"] is False
+        assert report["declarations"]["os_type"] is None
+        assert report["declarations"]["host_encryption_enabled"] is None
     else:
         assert report["declarations"]["public_blob_access"] is False
         assert report["declarations"]["network_default_action"] is None
+
+
+@pytest.mark.parametrize("explicit", (True, False))
+def test_virtual_machine_facts_omit_guest_identity_and_credentials(azure_scope, now, explicit):
+    binding = azure_scope(AzureResourceKind.VIRTUAL_MACHINE)
+    properties = {
+        "storageProfile": {"osDisk": {"osType": "Linux" if explicit else "Windows",
+                                      "managedDisk": {"id": "private-disk-reference"}}},
+        "osProfile": {"adminUsername": "private-username", "adminPassword": "private-password",
+                      "linuxConfiguration": {"disablePasswordAuthentication": True, "provisionVMAgent": False,
+                                             "ssh": {"publicKeys": [{"keyData": "private-ssh-identity"}]}}},
+        "securityProfile": {"securityType": "TrustedLaunch" if explicit else "Standard",
+                            "encryptionAtHost": True if explicit else "true",
+                            "uefiSettings": {"secureBootEnabled": True, "vTpmEnabled": False}},
+    }
+    identity = {"type": "SystemAssigned, UserAssigned" if explicit else "surprise",
+                "principalId": "private-principal", "tenantId": "private-tenant",
+                "userAssignedIdentities": {"private-identity-path": {"clientId": "private-client"}}}
+    port, _, requests = reader(binding, now, properties=properties, identity=identity)
+    report = port.collect("auditor", binding)
+    assert len(requests) == 1 and "private-" not in repr(report)
+    assert report["declarations"] == {
+        "os_type": "Linux" if explicit else "Windows",
+        "security_type": "TrustedLaunch" if explicit else "Standard",
+        "secure_boot_enabled": True if explicit else None,
+        "virtual_tpm_enabled": False if explicit else None,
+        "host_encryption_enabled": True if explicit else None,
+        "managed_identity_type": "SystemAssigned, UserAssigned" if explicit else None,
+        "linux_password_authentication_disabled": True if explicit else None,
+        "linux_vm_agent_requested": False if explicit else None,
+        "guest_controls_verified": False,
+    }
 
 
 @pytest.mark.parametrize("kind", [AzureResourceKind.KEY_VAULT, AzureResourceKind.KUBERNETES_CLUSTER])

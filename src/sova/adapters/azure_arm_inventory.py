@@ -20,6 +20,7 @@ class AzureResourceKind(StrEnum):
     STORAGE_ACCOUNT = "Microsoft.Storage/storageAccounts"
     KEY_VAULT = "Microsoft.KeyVault/vaults"
     KUBERNETES_CLUSTER = "Microsoft.ContainerService/managedClusters"
+    VIRTUAL_MACHINE = "Microsoft.Compute/virtualMachines"
     FOUNDRY_DEPLOYMENT = "Microsoft.CognitiveServices/accounts/deployments"
 
 
@@ -29,6 +30,7 @@ API_VERSION = {
     AzureResourceKind.STORAGE_ACCOUNT: "2025-08-01",
     AzureResourceKind.KEY_VAULT: "2024-11-01",
     AzureResourceKind.KUBERNETES_CLUSTER: "2026-02-01",
+    AzureResourceKind.VIRTUAL_MACHINE: "2025-04-01",
     AzureResourceKind.FOUNDRY_DEPLOYMENT: "2025-06-01",
 }
 _NAMES = {
@@ -37,6 +39,7 @@ _NAMES = {
     AzureResourceKind.STORAGE_ACCOUNT: r"[a-z0-9]{3,24}",
     AzureResourceKind.KEY_VAULT: r"(?![a-z0-9-]*--)[a-z][a-z0-9-]{1,22}[a-z0-9]",
     AzureResourceKind.KUBERNETES_CLUSTER: r"[A-Za-z0-9](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?",
+    AzureResourceKind.VIRTUAL_MACHINE: r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,62}[A-Za-z0-9])?",
     AzureResourceKind.FOUNDRY_DEPLOYMENT: r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]|[A-Za-z0-9]",
 }
 FOUNDRY_ACCOUNT_KIND = "Microsoft.CognitiveServices/accounts"
@@ -208,9 +211,34 @@ def _aks_facts(properties):
     }
 
 
-def _facts(kind, properties):
+def _vm_facts(properties, identity):
+    security = _mapping(properties.get("securityProfile"))
+    security_type = _enum(security.get("securityType"), "Standard", "TrustedLaunch", "ConfidentialVM")
+    uefi = _mapping(security.get("uefiSettings")) if security_type in ("TrustedLaunch", "ConfidentialVM") else {}
+    os_disk = _mapping(_mapping(properties.get("storageProfile")).get("osDisk"))
+    os_type = _enum(os_disk.get("osType"), "Linux", "Windows")
+    os_profile = _mapping(properties.get("osProfile"))
+    linux = _mapping(os_profile.get("linuxConfiguration")) if os_type == "Linux" else {}
+    identity_type = _enum(_mapping(identity).get("type"), "None", "SystemAssigned", "UserAssigned",
+                          "SystemAssigned, UserAssigned")
+    return {
+        "os_type": os_type,
+        "security_type": security_type,
+        "secure_boot_enabled": _explicit_bool(uefi.get("secureBootEnabled")),
+        "virtual_tpm_enabled": _explicit_bool(uefi.get("vTpmEnabled")),
+        "host_encryption_enabled": _explicit_bool(security.get("encryptionAtHost")),
+        "managed_identity_type": identity_type,
+        "linux_password_authentication_disabled": _explicit_bool(linux.get("disablePasswordAuthentication")),
+        "linux_vm_agent_requested": _explicit_bool(linux.get("provisionVMAgent")),
+        "guest_controls_verified": False,
+    }
+
+
+def _facts(kind, properties, *, identity=None):
     if kind is AzureResourceKind.KUBERNETES_CLUSTER:
         return _aks_facts(properties)
+    if kind is AzureResourceKind.VIRTUAL_MACHINE:
+        return _vm_facts(properties, identity)
     if kind is AzureResourceKind.CONTAINER_APP:
         configuration = _mapping(properties.get("configuration"))
         ingress = _mapping(configuration.get("ingress"))
@@ -417,7 +445,7 @@ class AzureArmInventory:
                   "valid_until": min(binding.valid_until, finish + timedelta(minutes=10)).isoformat(),
                   "assurance": "provider_configuration", "authorizes_execution": False,
                   "declarations": _foundry_facts(response, properties, account) if account is not None
-                  else _facts(binding.kind, properties)}
+                  else _facts(binding.kind, properties, identity=response.get("identity"))}
         if child is not None:
             if binding.inspect_blob_service:
                 result["declarations"]["blob_service"] = _blob_service_facts(child)
