@@ -62,6 +62,47 @@ def test_exact_helper_receipts_and_actual_layers_match(tmp_path):
     assert qualified_helper(path, lambda _: actual, now=NOW) == config["image_id"]
 
 
+@pytest.mark.parametrize("change", [None, "wrong-manifest", "changed-config", "wrong-archive-layers", "wrong-runtime-layers"])
+def test_archive_scan_config_is_bound_to_the_loaded_image(tmp_path, change):
+    path, binding, scan, _, actual = files(tmp_path)
+
+    def digest(data):
+        return "sha256:" + hashlib.sha256(data).hexdigest()
+
+    def blob(name, document):
+        target = tmp_path / name
+        data = json.dumps(document).encode()
+        target.write_bytes(data)
+        target.chmod(0o600)
+        return str(target), digest(data)
+
+    archive_layers = ["sha256:" + "f" * 64] if change == "wrong-archive-layers" else actual["RootFS"]["Layers"]
+    config_file, config_id = blob("oci-config.json", {
+        "architecture": "arm64", "os": "linux", "rootfs": {"type": "layers", "diff_ids": archive_layers},
+    })
+    manifest_file, manifest_id = blob("oci-manifest.json", {
+        "schemaVersion": 2, "config": {"digest": config_id},
+        "layers": [{"digest": "sha256:" + "e" * 64}],
+    })
+    scan["Metadata"]["ImageID"] = config_id
+    scan_file, scan_id = blob("sealed-scan.json", scan)
+    binding.update(version=2, image_id=manifest_id, oci_manifest_file=manifest_file, oci_config_file=config_file,
+                   scan_file=scan_file, scan_sha256=scan_id.removeprefix("sha256:"))
+    actual["Id"] = manifest_id
+    if change == "wrong-manifest":
+        binding["image_id"] = config_id
+    if change == "changed-config":
+        Path(config_file).write_text("{}")
+    if change == "wrong-runtime-layers":
+        actual["RootFS"] = {"Layers": ["sha256:" + "d" * 64]}
+    path.write_text(json.dumps(binding))
+    if change is not None:
+        with pytest.raises(ContractError):
+            qualified_helper(path, lambda _: actual, now=NOW)
+    else:
+        assert qualified_helper(path, lambda _: actual, now=NOW) == manifest_id
+
+
 @pytest.mark.parametrize(
     "change",
     [

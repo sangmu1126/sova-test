@@ -10,16 +10,20 @@ from sova.domain.contracts import ContractError, utc
 from sova.domain.json_documents import json_document
 
 
-def _require_complete_clean_inventory(scan, image_id):
+_DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
+
+
+def _require_complete_clean_inventory(scan, identities):
     metadata, rows, scanner = scan.get("Metadata"), scan.get("Results"), scan.get("Trivy")
     if (
-        scan.get("SchemaVersion") != 2
+        type(scan.get("SchemaVersion")) is not int
+        or scan["SchemaVersion"] != 2
         or scan.get("ArtifactType") != "container_image"
         or scan.get("Errors")
         or type(scanner) is not dict
         or not re.fullmatch(r"0\.[0-9]+\.[0-9]+", str(scanner.get("Version", "")))
         or type(metadata) is not dict
-        or metadata.get("ImageID") != image_id
+        or metadata.get("ImageID") not in identities
         or type(rows) is not list
         or len(rows) != 2
     ):
@@ -37,32 +41,50 @@ def _require_complete_clean_inventory(scan, image_id):
                         and type(item.get("Name")) is str and type(item.get("Version")) is str and item["Version"]}
             if required[group] <= packages and (group[1] != "gobinary" or row.get("Target") == "bin/gost"):
                 required.pop(group)
-                if not any(row.get(field) for field in ("Vulnerabilities", "ModifiedFindings", "ExperimentalModifiedFindings")):
+                if all(row.get(field) in (None, []) for field in
+                       ("Vulnerabilities", "ModifiedFindings", "ExperimentalModifiedFindings")):
                     continue
         raise ContractError("Helper scan includes incomplete, modified or vulnerable findings")
+
+
+def _archive_binding(config):
+    """Join the standalone archive config ID to the loaded manifest ID."""
+    blobs = []
+    for name in ("oci_manifest_file", "oci_config_file"):
+        if type(config[name]) is not str or not Path(config[name]).is_absolute():
+            raise ContractError("Operator-selected OCI blob paths required")
+        raw = private_text(config[name], limit=262144)
+        blobs.append(("sha256:" + hashlib.sha256(raw.encode()).hexdigest(), json_document(raw, 262144)))
+    (manifest_id, manifest), (config_id, root) = blobs
+    try:
+        layers = root["rootfs"]["diff_ids"]
+        if (
+            manifest_id != config["image_id"]
+            or type(manifest["schemaVersion"]) is not int
+            or manifest["schemaVersion"] != 2
+            or manifest["config"]["digest"] != config_id
+            or (root["os"], root["architecture"], root["rootfs"]["type"]) != ("linux", "arm64", "layers")
+            or type(layers) is not list or not 1 <= len(layers) <= 32
+            or len(manifest["layers"]) != len(layers)
+            or any(type(layer) is not str or not _DIGEST.fullmatch(layer) for layer in layers)
+            or any(not _DIGEST.fullmatch(layer["digest"]) for layer in manifest["layers"])
+        ):
+            raise ContractError("Standalone scanner config is outside the mounted helper manifest")
+    except (KeyError, TypeError, ValueError):
+        raise ContractError("Standalone scanner manifest or config is invalid") from None
+    return config_id, layers
 
 
 def qualified_helper(path, image_inspect, *, now=None):
     now = utc(now or datetime.now(UTC))
     config = json_document(private_text(path), 65536)
-    if (
-        type(config) is not dict
-        or set(config)
-        != {
-            "version",
-            "image_id",
-            "scan_file",
-            "scan_sha256",
-            "database_file",
-            "database_sha256",
-        }
-        or type(config["version"]) is not int
-        or config["version"] != 1
-    ):
+    required = {"version", "image_id", "scan_file", "scan_sha256", "database_file", "database_sha256"}
+    version = config.get("version") if type(config) is dict else None
+    if version == 2:
+        required |= {"oci_manifest_file", "oci_config_file"}
+    if type(version) is not int or version not in (1, 2) or set(config) != required:
         raise ContractError("Exact private helper configuration required")
-    if not isinstance(config["image_id"], str) or not re.fullmatch(
-        r"sha256:[a-f0-9]{64}", config["image_id"]
-    ):
+    if type(config["image_id"]) is not str or not _DIGEST.fullmatch(config["image_id"]):
         raise ContractError("Exact local helper image identity required")
     records = {}
     for kind in ("scan", "database"):
@@ -76,7 +98,13 @@ def qualified_helper(path, image_inspect, *, now=None):
             raise ContractError("Helper inspection receipt changed")
         records[kind] = json_document(raw, 4 << 20)
     scan, db = records["scan"], records["database"]
-    _require_complete_clean_inventory(scan, config["image_id"])
+    identities = (config["image_id"],)
+    if version == 2:
+        archive_id, archive_layers = _archive_binding(config)
+        identities += (archive_id,)
+    _require_complete_clean_inventory(scan, identities)
+    if version == 2 and archive_layers != scan["Metadata"].get("DiffIDs"):
+        raise ContractError("Standalone scanner and image config layers differ")
     try:
         created = utc(datetime.fromisoformat(scan["CreatedAt"]))
         updated = utc(datetime.fromisoformat(db["UpdatedAt"]))
@@ -84,7 +112,8 @@ def qualified_helper(path, image_inspect, *, now=None):
     except (KeyError, TypeError, ValueError):
         raise ContractError("Valid helper scan and database timestamps required") from None
     if not (
-        db.get("Version") == 2
+        type(db.get("Version")) is int
+        and db["Version"] == 2
         and updated <= created <= now < next_update
         and next_update - updated <= timedelta(hours=48)
         and now - created <= timedelta(hours=24)
