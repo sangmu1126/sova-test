@@ -78,6 +78,24 @@ def test_onprem_read_failure_preserves_safe_diagnosis_and_does_not_decrypt(failu
     cipher.decrypt.assert_not_called()
 
 
+def test_onprem_unconfirmed_write_keeps_safe_readback_diagnosis_without_resending():
+    client, cipher = Mock(), Mock()
+    cipher.encrypt.return_value = b"vault:v1:c2FtcGxl"
+    client.put_object.side_effect = exceptions.ReadTimeoutError(endpoint_url="https://private.storage")
+    client.get_object.side_effect = exceptions.EndpointConnectionError(endpoint_url="https://private.storage")
+    store = OnPremS3Objects(client, bucket="sova-private-fixture", prefix="apps/app-a", cipher=cipher)
+
+    with pytest.raises(ObjectUnavailable, match="^s3_write_unconfirmed$") as result:
+        store.put(str(uuid4()), b"sample")
+
+    assert result.value.code == "object_store_unavailable" and result.value.status == 503
+    assert isinstance(result.value.__cause__, ObjectUnavailable)
+    assert str(result.value.__cause__) == "s3_read_connection"
+    client.put_object.assert_called_once()
+    client.get_object.assert_called_once()
+    cipher.decrypt.assert_not_called()
+
+
 def replace_credentials(path, raw, mode=0o600):
     ready = path.with_suffix(".new")
     ready.touch(mode=0o600, exist_ok=False)

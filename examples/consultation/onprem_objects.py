@@ -335,8 +335,8 @@ class OnPremS3Objects:
         # The immutable object's authenticated contents settle the request. Never retransmit here.
         try:
             stored = self.get(key)
-        except ObjectUnavailable:
-            raise ObjectUnavailable("s3_write_unconfirmed") from None
+        except ObjectUnavailable as failure:
+            raise ObjectUnavailable("s3_write_unconfirmed") from failure
         if not hmac.compare_digest(stored, content):
             raise Conflict() from None
 

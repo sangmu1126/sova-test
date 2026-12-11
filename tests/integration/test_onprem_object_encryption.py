@@ -397,6 +397,7 @@ def verify_agent_during_expiry(cipher, token, identity, content, ciphertext, *, 
     previous = token.read_bytes()
     rounds = changes = unavailable = 0
     failures, reasons = {}, {}
+    unconfirmed_readback_reasons = {}
     failure_samples = []
     last_round = began
     max_probe_gap = 0.0
@@ -408,6 +409,7 @@ def verify_agent_during_expiry(cipher, token, identity, content, ciphertext, *, 
                   "successful_rounds": rounds, "unavailable_rounds": unavailable, "credential_changes_observed": changes,
                   "s3_attachment_rounds": check_objects is not None, "unavailable_by_step": failures,
                   "unavailable_reasons_by_step": reasons, "failure_samples": failure_samples,
+                  "unconfirmed_write_readback_reasons": unconfirmed_readback_reasons,
                   "failure_samples_truncated": unavailable > len(failure_samples),
                   "maximum_probe_gap_seconds": round(max_probe_gap, 3)}
         temporary = path.with_suffix(".tmp")
@@ -443,6 +445,12 @@ def verify_agent_during_expiry(cipher, token, identity, content, ciphertext, *, 
                 reason = unavailable_reason(exc)
                 observed_reasons = reasons.setdefault(step, {})
                 observed_reasons[reason] = observed_reasons.get(reason, 0) + 1
+                readback_reason = None
+                if reason == "s3_write_unconfirmed":
+                    readback_reason = unavailable_reason(exc.__cause__)
+                    unconfirmed_readback_reasons[readback_reason] = (
+                        unconfirmed_readback_reasons.get(readback_reason, 0) + 1
+                    )
                 if len(failure_samples) < 128:
                     changed = None
                     if current is not None:
@@ -450,9 +458,12 @@ def verify_agent_during_expiry(cipher, token, identity, content, ciphertext, *, 
                             changed = token.read_bytes() != current
                         except OSError:
                             pass
-                    failure_samples.append({"elapsed_seconds": round(time.monotonic() - began, 3),
-                                            "stage": step, "reason": reason,
-                                            "credential_file_changed_since_round_begin": changed})
+                    sample = {"elapsed_seconds": round(time.monotonic() - began, 3),
+                              "stage": step, "reason": reason,
+                              "credential_file_changed_since_round_begin": changed}
+                    if readback_reason is not None:
+                        sample["readback_reason"] = readback_reason
+                    failure_samples.append(sample)
             record()
             remaining = began + seconds - time.monotonic()
             if remaining > 0:
@@ -843,6 +854,36 @@ def test_transit_fixture_removes_objects_beyond_the_first_page(s3_stores):
     with pytest.raises(ClientError) as missing:
         root.head_bucket(Bucket=bucket)
     assert missing.value.response["ResponseMetadata"]["HTTPStatusCode"] == 404
+
+
+def test_real_immutable_attachment_survives_unavailable_write_readback(protected_store, monkeypatch):
+    objects, root, bucket = protected_store
+    attachment = str(uuid4())
+    content = b"owned encrypted read-back fixture"
+    location = {"Bucket": bucket, "Key": f"{PREFIX}/{attachment}"}
+    objects.put(attachment, content)
+    with root.get_object(**location)["Body"] as body:
+        original = body.read()
+
+    calls = []
+    forward_get = Relay.do_GET
+
+    def unavailable(handler):
+        if handler.path.endswith("/" + attachment):
+            calls.append(handler.command)
+            handler.send_error(503)
+            return
+        return forward_get(handler)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(Relay, "do_GET", unavailable)
+        with pytest.raises(ObjectUnavailable, match="^s3_write_unconfirmed$") as result:
+            objects.put(attachment, content)
+        assert unavailable_reason(result.value.__cause__) == "s3_read_unavailable"
+    assert calls == ["GET"]
+    with root.get_object(**location)["Body"] as body:
+        assert body.read() == original
+    assert objects.get(attachment) == content
 
 
 def test_real_ciphertext_scope_rotation_and_token_revocation(protected_store, transit):
