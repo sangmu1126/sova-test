@@ -332,6 +332,24 @@ class OwnedKubernetesResponse(IndependentPodProbe):
             },
         }
 
+    @staticmethod
+    def policy_matches(observed, expected):
+        metadata, spec = observed["metadata"], observed["spec"]
+        binding = expected["metadata"]
+        return (
+            bool(metadata.get("uid"))
+            and metadata.get("name") == binding["name"]
+            and metadata.get("namespace") == binding["namespace"]
+            and all(metadata.get("annotations", {}).get(key) == value
+                    for key, value in binding["annotations"].items())
+            and all(metadata.get("labels", {}).get(key) == value
+                    for key, value in binding["labels"].items())
+            and spec.get("podSelector") == expected["spec"]["podSelector"]
+            and set(spec.get("policyTypes", [])) == {"Ingress", "Egress"}
+            and not spec.get("ingress", [])
+            and not spec.get("egress", [])
+        )
+
     def validate(self, command):
         if (
             command.adapter_id != self.adapter_id
@@ -405,17 +423,7 @@ class OwnedKubernetesResponse(IndependentPodProbe):
             observed = self.get(
                 "networkpolicy", self.source_ns, expected["metadata"]["name"]
             )
-            exact = (
-                observed["metadata"].get("annotations", {}).get("io.sova/plan-digest")
-                == command.plan_digest
-                and observed["metadata"]["namespace"] == self.source_ns
-                and observed["spec"].get("podSelector")
-                == expected["spec"]["podSelector"]
-                and set(observed["spec"].get("policyTypes", []))
-                == {"Ingress", "Egress"}
-                and not observed["spec"].get("ingress", [])
-                and not observed["spec"].get("egress", [])
-            )
+            exact = self.policy_matches(observed, expected)
             denied = []
             for _ in range(3):
                 if not self.probe_alive():
@@ -429,11 +437,17 @@ class OwnedKubernetesResponse(IndependentPodProbe):
             policies = json.loads(
                 self.kube("-n", self.source_ns, "get", "networkpolicy", "-o", "json")
             )["items"]
-            applied = exact and len(policies) == 1 and len(denied) >= 2 and all(denied)
+            current = (
+                len(policies) == 1
+                and self.policy_matches(policies[0], expected)
+                and policies[0]["metadata"]["uid"] == observed["metadata"]["uid"]
+            )
+            alive = self.probe_alive()
+            applied = exact and current and alive and len(denied) >= 2 and all(denied)
             facts.update(
                 policy_uid=observed["metadata"]["uid"],
                 new_connection_denied=applied,
-                probe_path_alive=self.probe_alive(),
+                probe_path_alive=alive,
             )
         elif command.action == "activate_replacement":
             target = self.get("deployment", self.target_ns, self.target_name)

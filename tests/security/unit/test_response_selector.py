@@ -1,13 +1,15 @@
 """Actual response adapter must not quarantine another app with the same name."""
 
 from copy import deepcopy
+from datetime import UTC, datetime
 import json
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from kubernetes_response import OwnedKubernetesResponse
-from sova.domain.contracts import ContractError
+from sova.domain.contracts import ContractError, EffectStatus, ResourceScope
 
 
 def subject():
@@ -96,3 +98,32 @@ def test_readiness_has_finite_deadline_and_does_not_accept_old_generation(monkey
     with pytest.raises(ContractError, match="deadline"):
         adapter.wait_replacement_ready()
     assert adapter.kube.call_count == 3
+
+
+@pytest.mark.parametrize("change", [None, "source-uid", "policy-recreated", "rule-drift", "no-live-probe"])
+def test_isolation_readback_requires_the_same_bound_policy_and_live_probe(change):
+    adapter = subject()
+    adapter.source_ns = "blue"
+    adapter.source_uid = "own-deployment"
+    adapter.selector = adapter.workload_selector("api")
+    adapter.binding = SimpleNamespace(source=SimpleNamespace(graph=SimpleNamespace(application_id="orders")))
+    command = SimpleNamespace(
+        action="apply_isolation", plan_digest="a" * 64, fingerprint="b" * 64,
+        scope=ResourceScope("tenant", "orders", "blue", "api"),
+    )
+    observed = adapter.policy(command)
+    observed["metadata"]["uid"] = "policy-instance"
+    listed = deepcopy(observed)
+    if change == "source-uid":
+        observed["metadata"]["annotations"]["io.sova/source-uid"] = "previous-deployment"
+    elif change == "policy-recreated":
+        listed["metadata"]["uid"] = "different-policy-instance"
+    elif change == "rule-drift":
+        listed["spec"]["egress"].append({})
+    adapter.get = Mock(return_value=observed)
+    adapter.kube = Mock(return_value=json.dumps({"items": [listed]}))
+    adapter.check_identities = Mock()
+    adapter.probe_alive = Mock(side_effect=[True, True, change != "no-live-probe"])
+    adapter.probe = Mock(return_value={"new_connection_blocked": True})
+    result = adapter.readback(command, datetime.now(UTC))
+    assert result.status == (EffectStatus.APPLIED if change is None else EffectStatus.UNKNOWN)
