@@ -81,3 +81,5 @@ Agent 시험은 토큰 갱신·회수를 서버에서 확인했다. 암호화 �
 `7021bb0`의 GitHub Linux CI에서 Python 3.11·3.14 계약 시험과 콘솔 타입·동작·빌드·서식 검사를 통과했다. 앞선 동일 워크플로에서는 Azure 공개 단가 시험이 로컬 전용 경로를 참조했고 콘솔 다섯 파일의 서식이 어긋나 실패했다. 경로를 파일에서 직접 찾도록 수정하고 기존 서식으로 맞춘 뒤 재실행했다. 같은 커밋의 Mac 로컬 전체 단위 시험은 1,925개, 콘솔 시험은 128개가 통과했다. 로컬 원문은 `local-dev-records/sova-ci-equivalent-dec12-3mAByu`다. [GitHub CI 결과](https://github.com/sangmu1126/sova-test/actions/runs/48852557582)
 
 `7c0fc17`의 동일 GitHub 워크플로에는 기존 보안 단위 204개도 포함됐다. Python 3.11과 3.14에서 각각 총 2,129개가 통과했고 콘솔 검사도 통과했다. 실제 클라우드·격리망 자격 발급과 별도의 검증이다. [보안 단위를 포함한 CI](https://github.com/sangmu1126/sova-test/actions/runs/48853709848)
+
+`4e25f1d`의 Linux 계약·보안 시험은 Python 3.11과 3.14에서 각각 2,132개, 콘솔 128개와 운영 빌드를 통과했다. 같은 이전 계획을 독립 TLS PostgreSQL 세 대와 앱 HTTPS에 연결한 시험은 별도 기록에 있다. [최신 격리 검사를 포함한 CI](https://github.com/sangmu1126/sova-test/actions/runs/48858826060) · [세 DB 이전 및 영수증 기록](same-run-qualification-2026-12-07.md)
