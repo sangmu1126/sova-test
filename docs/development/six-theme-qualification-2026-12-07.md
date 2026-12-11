@@ -79,3 +79,5 @@ Agent 시험은 토큰 갱신·회수를 서버에서 확인했다. 암호화 �
 `31b19ea`에서는 전용 Keycloak 관리 포트의 준비 응답을 먼저 기다리고 실제 로그인 폼을 별도로 확인했다. 관리 준비까지 128.527초, 로그인 폼까지 135.429초가 걸렸다. Chromium에서 두 신원으로 로그인한 뒤 별도 승인 원본 복귀와 목적지에서 쓰인 주문의 복귀를 확인했다. 논리 주문 4건이 모두 확정됐고 HTTP 시도 5건 가운데 차단 구간 오류가 1건이었다. 운영 무중단 자격은 발급하지 않았다. DB 시계와 전용 ID 서버·네트워크·DB 정리를 확인했다. 원문은 `local-dev-records/sova-browser-readiness-dec12-2AOrjI/failback`, 브라우저 보고서 SHA-256은 `0c552335d2ce52210f03ffca15bff3354f7c46b67082a96c4d707a4e41f0bc4c`다. [Keycloak 준비 검사](https://www.keycloak.org/server/health)
 
 `7021bb0`의 GitHub Linux CI에서 Python 3.11·3.14 계약 시험과 콘솔 타입·동작·빌드·서식 검사를 통과했다. 앞선 동일 워크플로에서는 Azure 공개 단가 시험이 로컬 전용 경로를 참조했고 콘솔 다섯 파일의 서식이 어긋나 실패했다. 경로를 파일에서 직접 찾도록 수정하고 기존 서식으로 맞춘 뒤 재실행했다. 같은 커밋의 Mac 로컬 전체 단위 시험은 1,925개, 콘솔 시험은 128개가 통과했다. 로컬 원문은 `local-dev-records/sova-ci-equivalent-dec12-3mAByu`다. [GitHub CI 결과](https://github.com/sangmu1126/sova-test/actions/runs/48852557582)
+
+`7c0fc17`의 동일 GitHub 워크플로에는 기존 보안 단위 204개도 포함됐다. Python 3.11과 3.14에서 각각 총 2,129개가 통과했고 콘솔 검사도 통과했다. 실제 클라우드·격리망 자격 발급과 별도의 검증이다. [보안 단위를 포함한 CI](https://github.com/sangmu1126/sova-test/actions/runs/48853709848)
