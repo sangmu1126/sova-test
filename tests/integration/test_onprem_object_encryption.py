@@ -743,6 +743,23 @@ class Relay(BaseHTTPRequestHandler):
     do_GET = do_PUT = do_HEAD = forward
 
 
+@contextmanager
+def transit_test_bucket(root):
+    gateway = urlsplit(root.meta.endpoint_url)
+    assert gateway.hostname in {"localhost", "127.0.0.1", "::1"} and gateway.port
+    bucket = "sova-transit-" + uuid4().hex[:12]
+    root.create_bucket(Bucket=bucket)
+    try:
+        yield bucket
+    finally:
+        # Snapshot the isolated fixture's keys before deleting any pages.
+        pages = root.get_paginator("list_objects_v2").paginate(Bucket=bucket)
+        keys = [entry["Key"] for page in pages for entry in page.get("Contents", [])]
+        for key in keys:
+            root.delete_object(Bucket=bucket, Key=key)
+        root.delete_bucket(Bucket=bucket)
+
+
 @pytest.fixture
 def protected_store(s3_stores, transit, monkeypatch, tmp_path, request):
     from examples.consultation.service import configured_objects
@@ -750,10 +767,7 @@ def protected_store(s3_stores, transit, monkeypatch, tmp_path, request):
     _, _, ca_file, key_file, token_file, _, _, _ = transit
     root = s3_stores["root"]("target")
     gateway = urlsplit(root.meta.endpoint_url)
-    assert gateway.hostname in {"localhost", "127.0.0.1", "::1"} and gateway.port
-    bucket = "sova-transit-" + uuid4().hex[:12]
-    root.create_bucket(Bucket=bucket)
-    with ThreadingHTTPServer(("127.0.0.1", 0), Relay) as relay:
+    with transit_test_bucket(root) as bucket, ThreadingHTTPServer(("127.0.0.1", 0), Relay) as relay:
         relay.gateway = gateway.hostname, gateway.port
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(ca_file, key_file)
@@ -817,9 +831,18 @@ def protected_store(s3_stores, transit, monkeypatch, tmp_path, request):
         finally:
             relay.shutdown()
             worker.join(timeout=7)
-            for entry in root.list_objects_v2(Bucket=bucket).get("Contents", []):
-                root.delete_object(Bucket=bucket, Key=entry["Key"])
-            root.delete_bucket(Bucket=bucket)
+
+
+def test_transit_fixture_removes_objects_beyond_the_first_page(s3_stores):
+    root = s3_stores["root"]("target")
+    with transit_test_bucket(root) as bucket:
+        for index in range(1001):
+            root.put_object(Bucket=bucket, Key=f"{PREFIX}/cleanup-{index:04d}", Body=b"x")
+        first = root.list_objects_v2(Bucket=bucket)
+        assert first["IsTruncated"] and first["KeyCount"] == 1000
+    with pytest.raises(ClientError) as missing:
+        root.head_bucket(Bucket=bucket)
+    assert missing.value.response["ResponseMetadata"]["HTTPStatusCode"] == 404
 
 
 def test_real_ciphertext_scope_rotation_and_token_revocation(protected_store, transit):
