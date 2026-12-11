@@ -1,0 +1,33 @@
+# Sova 여섯 테마 실측과 남은 운영 인수
+
+개인 `sova-test`의 `feature/onprem-runtime-adapters`에서 [통합 명세 v1.1](../specifications/contract-driven-migration-platform-v1.1-integrated-notion.md)을 기준으로 검증했다. 실측은 이 Mac의 전용 시험 환경에서 진행했다. 기존 개인 AWS·GCP 현장 기록은 연결 경로의 이력으로 사용했다. 이번 작업에서 새 유료 클라우드 자원과 운영 자격을 발급하지 않았다.
+
+| 테마 | 확인한 범위 | 운영 인수 조건 |
+| --- | --- | --- |
+| 무중단 이전 | 독립 TLS PostgreSQL 세 곳에서 최초 접수·최종 금액·영수증을 직접 대조했다. 360건·250ms 간격의 한 반복은 360건 모두 제한 시간 안에 발행했고 쓰기 정지는 1.139초였다. 같은 입력의 다른 반복에는 발행 지연과 상태 조회 오류가 있었다. 720건·125ms 간격의 행 정책 전후 네 차례에서도 각각 720건을 접수·확정했으며 입력 시간은 네 번 모두 넘었다. [주문 근거와 개별 실행](../design/durable-order-intake.md) | 고객이 사용할 Edge·앱·DB로 계약 부하 중 이전과 원복을 반복한다. DB 건수·금액 일치와 요청·지연 예산을 각각 판정한다. |
+| 보안·거버넌스 | 실제 TLS PostgreSQL에서 역할·테넌트 범위를 확인하고 근거가 회수되거나 실행 결과가 불명확하면 변경을 보류했다. 정상 이전 브라우저에서 두 신원의 로그인, 자기 승인 403, 현재 워크로드 지도와 원본 폐기 보류를 확인했다. [거버넌스 설계](../design/security-governance.md) · [사용자 경로](user-journey-six-themes-2026-11-19.md) | 같은 운영 계획으로 IAM·네트워크·감사·복구의 권한 거부와 재확인을 수행한다. 검색·기록·로그의 보존과 승인 결속을 확인한다. |
+| 목적지 기능 재현 | Kubernetes 없이 독립 Linux에서 두 DB와 HAProxy를 사용했다. 상담 앱 OCI의 실제 로그인, 테넌트·익명 접근 거부, 앱 재시작 후 메시지와 감사 기록 보존을 검증했다. 별도 OpenBao·Versity 시험에서 첨부 이전과 원복을 확인했다. Azure VM·AKS·Key Vault·Blob은 공급자 응답 계약 시험을 사용했다. [런타임 경로](../design/onprem-runtime-adapters.md) · [첨부·키 관리](onprem-encrypted-attachments-2026-12-05.md) · [목적지 보호](../design/destination-parity.md) | 목적지별 운영 IAM·시크릿·관측·첨부·복원 계약을 실제 자원으로 검증한다. 원본 클라우드 접근을 끊은 상태에서 고객 업무를 확인한다. |
+| AI 리소스·데이터 위치 | 사설 `llama.cpp`의 실제 호출에 요청 예산·중복 제한과 실행 위치 정책을 적용했다. 별도 Mac 다국어 분류는 54건 중 47건 일치였다. 격리된 vLLM은 모델 파일을 읽었으나 1,500초 안에 추론 API가 준비되지 않았다. [공급자별 검증 범위](../design/ai-residency.md) | 지정 모델의 실제 처리 위치·저장·로그·도구 실행 경계를 확인하고, 고객 품질과 가용성 기준을 충족한다. |
+| AI 에이전트·샌드박스 | 제한된 Harbor 작업과 독립 검증의 서명 근거를 승인 후보와 연결했다. 전용 kind에서 배포·원복의 실제 이미지 digest와 HTTP 응답을 확인했다. 실제 Trivy 결과가 확정 불가일 때 후보를 보류하는 경로도 관측했다. [격리·검증 설계](../design/sandbox.md) · [스캐너와 원복](scanner-backed-remediation-2026-12-08.md) | 같은 고객 변경에서 격리·정책·서명·승인·배포·롤백을 함께 확인한다. |
+| 비용·횡단 관측 | 실제 Collector → mTLS → Prometheus와 PostgreSQL에서 재시작 뒤 관측 기록, 회수된 자격·다른 환경의 수집 거부, OTLP의 정확한 시간 경계를 검증했다. 실제 브라우저에 표시한 AWS·GCP 금액은 합성 FOCUS 데이터다. Azure는 공개 단가를 확인했다. [관측·비용 설계와 기록](../design/observability-cost.md) | 현행 청구 원본, 실제 목적지 운영비와 보존 기간을 같은 이전 계획·기간에 결속한다. |
+
+## 동일한 콘솔 소스의 정상 이전
+
+`c1111ee`의 콘솔을 새로 빌드하고 등록된 Chromium, 전용 Keycloak과 TLS PostgreSQL로 정상 이전 시험 1건을 통과했다. 브라우저에서 두 계정의 PKCE 로그인, 자기 승인 HTTP 403, 앱 워크로드 지도, 원본 폐기 보류가 표시됐다. 모바일 가로 넘침, 페이지 오류, 로그아웃 뒤 남은 토큰은 관측하지 못했다. 업무 주문 3건을 모두 확인했고 쓰기 차단 구간의 HTTP 오류 1건은 보고서에 남겼다. 운영 무중단 자격을 발급하지 않았다.
+
+소스 체크아웃과 실행 파일의 대조, 콘솔 빌드 지문, DB 시계 검사, DB·IdP·시험 네트워크 제거를 확인했다. 원문은 `local-dev-records/sova-console-full-provenance-dec12-drPXet/qualification`에 있다. 실행 보고서 SHA-256은 `85e132248664365a6b3e1a64999046b4fd7a3b4fe0bab8a7616c48700201c47d`, 브라우저 업무 보고서는 `2b7e878d4a223a5aa6f63b9a2f3ab0ed86b507ce2e552f9f49db73b99ab4237f`다.
+
+## 첨부파일 연속 시험과 종료 검사
+
+| 코드와 시험 | 시간 | 성공 | 응답 불가 | 최대 표본 간격 | 판정 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `17dbd56` OpenBao Agent·Versity | 6시간 10분 | 6,334 | 2 | 7.861초 | 미통과 |
+| `eca310e` OpenBao Agent·Versity, 앱의 mTLS | 3시간 | 3,031 | 0 | 8.252초 | 업무 관측 통과, 종료 검사 실패 |
+
+6시간 10분 시험의 응답 불가는 S3 읽기 전송 오류와 Transit TLS 오류 각 1건이었다. 두 표본에서 같은 회차 중 토큰 파일 변경은 관측되지 않았다. 이 결과만으로 원인을 확정할 수 없다. 3시간 시험에서 확인한 토큰 값 변경은 254회, 재시작 없이 교체한 앱 클라이언트 인증서는 50회다. 두 시험 모두 시험용 버킷의 종료 검사가 객체 목록의 첫 페이지에서 멈춰 `BucketNotEmpty`를 반환했다. 바깥 실행기는 각 전용 저장소 컨테이너와 두 시험 볼륨을 정리했다. 두 pytest의 종료 코드는 실패다.
+
+파일 원문은 `local-dev-records/sova-encrypted-soak-20261207/strict-attachment-dec12-vvuyO6`과 `local-dev-records/sova-s3-dense-dec12-WLKGcI/qualification`에 있다. 관측 상태 SHA-256은 각각 `72694df804b89fb95dd2883bcbe71c2256b5755cc392467e469a033145a59378`와 `19ac2ab3e3daa9214892350b52e83742e54e8b7b6b11a88379472ec60bf24d92`다. S3 객체 목록의 응답은 페이지당 최대 1,000개다. [S3 ListObjectsV2](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html)
+
+## 공통 검증
+
+개인 저장소 Linux CI의 `9ed52d6`에서 Python 3.11·3.14 각각 2,147개, 콘솔 128개와 빌드·서식이 통과했다. 출발지와 목적지의 고객 자격은 같은 운영 계획·배포·기간으로 결속한 별도 기록을 요구한다. [Linux CI](https://github.com/sangmu1126/sova-test/actions/runs/48878247747) · [이전 종합 기록](six-theme-qualification-2026-12-07.md)
