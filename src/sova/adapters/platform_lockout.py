@@ -22,8 +22,8 @@ _PG_REFUSALS = ("password authentication failed", "is not permitted to log in",
                 "permission denied", "no pg_hba.conf entry")
 _REQUIRED_LOCKOUTS = frozenset(("kubernetes", "postgresql", "postgresql-sessions",
                                 "identity-provider", "object-storage"))
-_REQUIRED_OPERATIONS = frozenset(("deploy_with_rotated_secret", "new_connection_stores_data",
-                                  "backup_and_restore", "reset_a_users_password"))
+_REQUIRED_OPERATIONS = ("deploy_with_rotated_secret", "new_connection_stores_data", "backup_and_restore",
+                        "reset_a_users_password")
 
 
 def kubernetes_token(request):
@@ -119,12 +119,23 @@ def platform_exit(lockouts, operations):
     refused and every customer operation succeeded; one undecided lockout is
     enough to withhold the pass. This drill qualifies the Kubernetes, PostgreSQL,
     OIDC and S3 profile. Other profiles need their own set of obligations."""
-    if not _REQUIRED_LOCKOUTS <= lockouts.keys() or not _REQUIRED_OPERATIONS <= operations.keys():
+    if not _REQUIRED_LOCKOUTS <= lockouts.keys() or not set(_REQUIRED_OPERATIONS) <= operations.keys():
         raise ContractError("The platform exit profile requires every credential and customer operation")
-    locked = {name: probe() for name, probe in sorted(lockouts.items())}
-    done = {name: run() for name, run in sorted(operations.items())}
-    passed = all(r is True for r, _ in locked.values()) and all(
-        ok is True for ok, _ in done.values())
-    return passed, {"probe": "customer_operates_after_revocation",
-                    "platform_refused": {n: o for n, (_, o) in locked.items()},
-                    "customer_operations": {n: o for n, (_, o) in done.items()}}
+
+    def measure_lockout():
+        results = {name: probe() for name, probe in sorted(lockouts.items())}
+        return all(refused is True for refused, _ in results.values()), {n: detail for n, (_, detail) in results.items()}
+
+    locked, before = measure_lockout()
+    report = {"probe": "customer_operates_after_revocation", "platform_refused_before": before,
+              "platform_refused": before, "platform_rechecked": False, "customer_operations": {}}
+    if not locked:
+        return False, report
+    operation_order = (*_REQUIRED_OPERATIONS, *sorted(operations.keys() - set(_REQUIRED_OPERATIONS)))
+    for name in operation_order:
+        passed, detail = operations[name]()
+        report["customer_operations"][name] = detail
+        if passed is not True:
+            return False, report
+    locked, after = measure_lockout()
+    return locked, report | {"platform_refused": after, "platform_rechecked": True}

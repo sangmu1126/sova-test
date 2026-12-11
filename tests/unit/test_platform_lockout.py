@@ -81,3 +81,22 @@ def test_complete_profile_required_and_one_undecided_lockout_withholds_the_pass(
         lockout.platform_exit({key: value for key, value in credentials.items() if key != "object-storage"}, operations)
     with pytest.raises(ContractError):
         lockout.platform_exit(credentials, {"deploy_with_rotated_secret": ok})
+
+
+def test_customer_operations_wait_for_lockout_and_backup_includes_the_new_write():
+    steps = []
+    checks = ("kubernetes", "postgresql", "postgresql-sessions", "identity-provider", "object-storage")
+    orders = ("deploy_with_rotated_secret", "new_connection_stores_data", "backup_and_restore", "reset_a_users_password")
+    credentials = {name: Mock(return_value=(True, {})) for name in checks}
+
+    def operation(name):
+        steps.append(name)
+        return True, {}
+
+    operations = {name: lambda name=name: operation(name) for name in reversed(orders)}
+    blocked = credentials | {"postgresql-sessions": lambda: (False, {})}
+    assert not lockout.platform_exit(blocked, operations)[0] and steps == []
+    credentials["postgresql"].side_effect = [(True, {}), (False, {})]
+    passed, report = lockout.platform_exit(credentials, operations)
+    assert tuple(steps) == orders
+    assert not passed and report["platform_rechecked"]
