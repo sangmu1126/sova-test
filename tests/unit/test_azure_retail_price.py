@@ -2,13 +2,26 @@ import asyncio
 from copy import deepcopy
 from datetime import UTC, datetime
 from decimal import Decimal
+import importlib.util
 import json
+from pathlib import Path
 
 import httpx
 import pytest
 
-from direct_cloud_pricing import AZURE_PROFILE, azure_price, capture_azure_price, main
 from sova.service.direct_cloud_reads import _rates
+
+
+_SPEC = importlib.util.spec_from_file_location(
+    "personal_direct_cloud_pricing",
+    Path(__file__).resolve().parents[2] / "infra/personal-journey/direct_cloud_pricing.py",
+)
+_MODULE = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_MODULE)
+AZURE_PROFILE = _MODULE.AZURE_PROFILE
+azure_price = _MODULE.azure_price
+capture_azure_price = _MODULE.capture_azure_price
+main = _MODULE.main
 
 
 NOW = datetime(2026, 12, 7, tzinfo=UTC)
