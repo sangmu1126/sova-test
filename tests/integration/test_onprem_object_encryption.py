@@ -1,7 +1,7 @@
 """An isolated OpenBao Transit process and the loopback S3 integration fixture."""
 
 import base64
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -21,7 +21,7 @@ from botocore.exceptions import ClientError, ConnectionClosedError
 import pytest
 
 from examples.consultation.objects import ObjectUnavailable
-from examples.consultation.onprem_objects import OnPremS3Objects, TransitCipher
+from examples.consultation.onprem_objects import OnPremS3Objects, TransitCipher, configured_onprem_objects
 from examples.consultation.storage import Conflict
 from test_consultation_workload import consultation as consultation_fixture
 
@@ -912,6 +912,54 @@ def test_unauthorized_storage_principal_and_wrong_cert_hostname(
         token_file.touch(mode=0o600)
         token_file.write_bytes(original)
     assert objects.get(attachment) == b"sova-synthetic"
+
+
+def test_storage_credentials_rotate_without_restarting_the_attachment_adapter(
+    protected_store, s3_stores, tmp_path,
+):
+    _, root, bucket = protected_store
+    registered = s3_stores["principals"]["target"]
+    credential_file = tmp_path / "rotating-storage.json"
+    first, second = (
+        {"version": 1, "access_key": access, "secret_key": secret}
+        for access, secret in (value.split(":", 1) for value in os.environ["SOVA_TEST_S3_WRITERS"].split(","))
+    )
+    env = os.environ.copy()
+    env.pop("CONSULTATION_ONPREM_S3_ACCESS_FILE")
+    env.pop("CONSULTATION_ONPREM_S3_SECRET_FILE")
+    env["CONSULTATION_ONPREM_S3_CREDENTIAL_FILE"] = str(credential_file)
+
+    def allow_only(*users):
+        root.put_bucket_policy(Bucket=bucket, Policy=json.dumps({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"],
+                "Principal": {"AWS": registered[user]},
+                "Resource": f"arn:aws:s3:::{bucket}/{PREFIX}/*",
+            } for user in users],
+        }))
+
+    previous, following = str(uuid4()), str(uuid4())
+    payload = b"synthetic encrypted attachment"
+    replace_token(credential_file, json.dumps(first))
+    with closing(configured_onprem_objects(env)) as objects:
+        objects.put(previous, payload)
+        assert objects.get(previous) == payload
+        allow_only("app", "other")
+        replace_token(credential_file, json.dumps(second))
+        assert objects.get(previous) == payload
+        objects.put(following, payload)
+        allow_only("other")
+        with closing(s3_stores["as"]("target", "app")) as retired:
+            with pytest.raises(ClientError) as denied:
+                retired.get_object(Bucket=bucket, Key=f"{PREFIX}/{previous}")
+            assert denied.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+        assert objects.get(previous) == objects.get(following) == payload
+        replace_token(credential_file, '{"version": 0}')
+        with pytest.raises(ObjectUnavailable, match="^s3_credentials_unavailable$"):
+            objects.get(previous)
+        replace_token(credential_file, json.dumps(second))
+        assert objects.get(previous) == payload
 
 
 @pytest.fixture

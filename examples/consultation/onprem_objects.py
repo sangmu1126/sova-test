@@ -1,6 +1,8 @@
 """Private S3 attachments protected by customer-operated OpenBao Transit."""
 
 import base64
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 import hashlib
 import hmac
 import http.client
@@ -9,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import ssl
+from threading import Lock
 from urllib.parse import urlsplit
 
 from .objects import ObjectUnavailable, object_id
@@ -176,6 +179,73 @@ class TransitCipher:
         return plaintext
 
 
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate S3 credential fields")
+    return fields
+
+
+@dataclass(slots=True)
+class _S3ClientSlot:
+    fingerprint: bytes
+    client: object
+    leases: int = 0
+
+
+class _RotatingS3Client:
+    """One pooled client per observed credential, retired after its last request."""
+
+    def __init__(self, path, factory):
+        if not Path(path).is_absolute():
+            raise ValueError("Absolute S3 credential file required")
+        self._path = path
+        self._factory = factory
+        self._lock = Lock()
+        self._slot = None
+        self._closed = False
+
+    def _replace(self, slot):
+        prior = self._slot
+        self._slot = slot
+        if prior is not None and prior.leases == 0:
+            prior.client.close()
+
+    @contextmanager
+    def borrow(self):
+        with self._lock:
+            if self._closed:
+                raise ObjectUnavailable("s3_credentials_unavailable")
+            try:
+                raw = private_text(self._path)
+                fingerprint = hashlib.sha256(raw.encode()).digest()
+                if self._slot is None or self._slot.fingerprint != fingerprint:
+                    fields = json.loads(raw, object_pairs_hook=_unique_fields)
+                    if (type(fields) is not dict or set(fields) != {"version", "access_key", "secret_key"}
+                            or type(fields["version"]) is not int or fields["version"] != 1
+                            or not re.fullmatch(r"[A-Za-z0-9_-]{3,128}", fields["access_key"])
+                            or not re.fullmatch(r"[!-~]{8,512}", fields["secret_key"])):
+                        raise ValueError("Invalid S3 credential fields")
+                    client = self._factory(fields["access_key"], fields["secret_key"])
+                    self._replace(_S3ClientSlot(fingerprint, client))
+            except (OSError, ValueError, TypeError, RecursionError):
+                raise ObjectUnavailable("s3_credentials_unavailable") from None
+            slot = self._slot
+            slot.leases += 1
+        try:
+            yield slot.client
+        finally:
+            with self._lock:
+                slot.leases -= 1
+                if slot is not self._slot and slot.leases == 0:
+                    slot.client.close()
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            self._replace(None)
+
+
 class OnPremS3Objects:
     def __init__(self, client, *, bucket, prefix, cipher):
         if (
@@ -195,6 +265,11 @@ class OnPremS3Objects:
     def close(self):
         self._client.close()
 
+    def _borrow_client(self):
+        if isinstance(self._client, _RotatingS3Client):
+            return self._client.borrow()
+        return nullcontext(self._client)
+
     def _location(self, key):
         return {"Bucket": self._bucket, "Key": self._prefix + "/" + object_id(key)}
 
@@ -210,16 +285,17 @@ class OnPremS3Objects:
         if type(content) is not bytes or not 1 <= len(content) <= MAX_ATTACHMENT:
             raise AppError()
         location = self._location(key)
-        ciphertext = self._cipher.encrypt(key, content)
         try:
-            self._client.put_object(
-                **location,
-                Body=ciphertext,
-                IfNoneMatch="*",
-                ChecksumSHA256=encode(hashlib.sha256(ciphertext).digest()),
-                ContentType="application/octet-stream",
-                CacheControl="no-store",
-            )
+            with self._borrow_client() as client:
+                ciphertext = self._cipher.encrypt(key, content)
+                client.put_object(
+                    **location,
+                    Body=ciphertext,
+                    IfNoneMatch="*",
+                    ChecksumSHA256=encode(hashlib.sha256(ciphertext).digest()),
+                    ContentType="application/octet-stream",
+                    CacheControl="no-store",
+                )
         except ClientError as exc:
             code = exc.response.get("Error", {}).get("Code")
             status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
@@ -261,21 +337,22 @@ class OnPremS3Objects:
 
         location = self._location(key)
         try:
-            result = self._client.get_object(**location, ChecksumMode="ENABLED")
-            with result["Body"] as body:
-                length = result.get("ContentLength")
-                checksum = result.get("ChecksumSHA256")
-                if (
-                    type(length) is not int
-                    or not 1 <= length <= MAX_CIPHERTEXT
-                    or type(checksum) is not str
-                ):
-                    raise ObjectUnavailable("s3_read_metadata_invalid")
-                ciphertext = body.read(MAX_CIPHERTEXT + 1)
-                if len(ciphertext) != length or not hmac.compare_digest(
-                    encode(hashlib.sha256(ciphertext).digest()), checksum
-                ):
-                    raise ObjectUnavailable("s3_read_integrity_failed")
+            with self._borrow_client() as client:
+                result = client.get_object(**location, ChecksumMode="ENABLED")
+                with result["Body"] as body:
+                    length = result.get("ContentLength")
+                    checksum = result.get("ChecksumSHA256")
+                    if (
+                        type(length) is not int
+                        or not 1 <= length <= MAX_CIPHERTEXT
+                        or type(checksum) is not str
+                    ):
+                        raise ObjectUnavailable("s3_read_metadata_invalid")
+                    ciphertext = body.read(MAX_CIPHERTEXT + 1)
+                    if len(ciphertext) != length or not hmac.compare_digest(
+                        encode(hashlib.sha256(ciphertext).digest()), checksum
+                    ):
+                        raise ObjectUnavailable("s3_read_integrity_failed")
         except ClientError as exc:
             status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
             error = exc.response.get("Error", {}).get("Code")
@@ -307,6 +384,7 @@ def configured_onprem_objects(env=os.environ):
 
     origin = https_origin(env["CONSULTATION_ONPREM_S3_ENDPOINT"])
     s3_ca = private_ca(env["CONSULTATION_ONPREM_S3_CA_FILE"])
+    region = env["CONSULTATION_S3_REGION"]
     cipher = TransitCipher(
         endpoint=env["CONSULTATION_TRANSIT_ENDPOINT"],
         ca_file=env["CONSULTATION_TRANSIT_CA_FILE"],
@@ -316,30 +394,40 @@ def configured_onprem_objects(env=os.environ):
         key=env["CONSULTATION_TRANSIT_KEY"],
         scope=env["CONSULTATION_TRANSIT_SCOPE"],
     )
-    client = boto3.client(
-        "s3",
-        endpoint_url=f"https://{origin.netloc}",
-        verify=s3_ca,
-        region_name=env["CONSULTATION_S3_REGION"],
-        aws_access_key_id=private_text(env["CONSULTATION_ONPREM_S3_ACCESS_FILE"]),
-        aws_secret_access_key=private_text(env["CONSULTATION_ONPREM_S3_SECRET_FILE"]),
-        config=Config(
-            s3={"addressing_style": "path"},
-            signature_version="s3v4",
-            proxies={},
-            ignore_configured_endpoint_urls=True,
-            connect_timeout=3,
-            read_timeout=5,
-            retries={"total_max_attempts": 1},
-        ),
+    config = Config(
+        s3={"addressing_style": "path"},
+        signature_version="s3v4",
+        proxies={},
+        ignore_configured_endpoint_urls=True,
+        connect_timeout=3,
+        read_timeout=5,
+        retries={"total_max_attempts": 1},
     )
+
+    def create_client(access_key, secret_key):
+        # Do not use Boto3's process-wide default session for rotating clients.
+        return boto3.Session().client(
+            "s3", endpoint_url=f"https://{origin.netloc}", verify=s3_ca,
+            region_name=region, config=config,
+            aws_access_key_id=access_key, aws_secret_access_key=secret_key,
+        )
+
+    legacy_files = ("CONSULTATION_ONPREM_S3_ACCESS_FILE", "CONSULTATION_ONPREM_S3_SECRET_FILE")
+    if "CONSULTATION_ONPREM_S3_CREDENTIAL_FILE" in env:
+        if any(name in env for name in legacy_files):
+            raise ValueError("Choose one S3 credential file mode")
+        client = _RotatingS3Client(env["CONSULTATION_ONPREM_S3_CREDENTIAL_FILE"], create_client)
+    else:
+        client = create_client(*(private_text(env[name]) for name in legacy_files))
     try:
-        return OnPremS3Objects(
+        objects = OnPremS3Objects(
             client,
             cipher=cipher,
             bucket=env["CONSULTATION_S3_BUCKET"],
             prefix=env["CONSULTATION_S3_PREFIX"],
         )
+        with objects._borrow_client():
+            return objects
     except Exception:
         client.close()
         raise

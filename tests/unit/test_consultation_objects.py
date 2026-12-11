@@ -3,6 +3,7 @@
 import base64
 import hashlib
 from io import BytesIO
+import json
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -13,7 +14,7 @@ from botocore.stub import Stubber
 import pytest
 
 from examples.consultation.objects import S3Objects, ObjectUnavailable
-from examples.consultation.onprem_objects import OnPremS3Objects
+from examples.consultation.onprem_objects import OnPremS3Objects, _RotatingS3Client
 
 ACCOUNT = "111122223333"
 KMS = (
@@ -42,6 +43,78 @@ def test_onprem_read_failure_preserves_safe_diagnosis_and_does_not_decrypt(failu
         Bucket="sova-private-fixture", Key="apps/app-a/" + key, ChecksumMode="ENABLED",
     )
     cipher.decrypt.assert_not_called()
+
+
+def replace_credentials(path, raw, mode=0o600):
+    ready = path.with_suffix(".new")
+    ready.touch(mode=mode, exist_ok=False)
+    ready.write_text(raw)
+    ready.replace(path)
+
+
+def test_onprem_credential_rotation_keeps_in_flight_stream_and_retires_clients(tmp_path):
+    path = tmp_path / "credential"
+    old, new = Mock(), Mock()
+    factory = Mock(side_effect=[old, new])
+    client = _RotatingS3Client(path, factory)
+    first = {"version": 1, "access_key": "first", "secret_key": "fixture-first"}
+    second = first | {"access_key": "second", "secret_key": "fixture-second"}
+    replace_credentials(path, json.dumps(first))
+    with client.borrow() as in_flight:
+        assert in_flight is old
+        with client.borrow() as same:
+            assert same is old
+        replace_credentials(path, json.dumps(second))
+        with client.borrow() as current:
+            assert current is new
+            old.close.assert_not_called()
+            client.close()
+            new.close.assert_not_called()
+        new.close.assert_called_once_with()
+        with pytest.raises(ObjectUnavailable, match="^s3_credentials_unavailable$"):
+            with client.borrow():
+                pytest.fail("Closed clients must not be reacquired")
+        old.close.assert_not_called()
+    old.close.assert_called_once_with()
+    assert [call.args for call in factory.call_args_list] == [
+        ("first", "fixture-first"), ("second", "fixture-second"),
+    ]
+
+
+@pytest.mark.parametrize("problem", ["missing", "permissions", "wrong-type", "duplicates", "symlink"])
+def test_onprem_invalid_rotation_never_falls_back_to_previous_key(tmp_path, problem):
+    path = tmp_path / "credential"
+    raw = '{"version": 1, "access_key": "first", "secret_key": "fixture-first"}'
+    replace_credentials(path, raw)
+    client, cipher = Mock(), Mock()
+    factory = Mock(return_value=client)
+    rotating = _RotatingS3Client(path, factory)
+    with rotating.borrow():
+        pass
+    store = OnPremS3Objects(rotating, bucket="sova-private-fixture", prefix="apps/app-a", cipher=cipher)
+    if problem == "missing":
+        path.unlink()
+    elif problem == "permissions":
+        replace_credentials(path, raw, mode=0o644)
+    elif problem == "wrong-type":
+        replace_credentials(path, raw.replace('"first"', 'null'))
+    elif problem == "duplicates":
+        replace_credentials(path, raw.replace('"version": 1', '"version": 2, "version": 1'))
+    else:
+        original = path.rename(tmp_path / "legacy")
+        path.symlink_to(original)
+    try:
+        with pytest.raises(ObjectUnavailable, match="^s3_credentials_unavailable$"):
+            store.get(str(uuid4()))
+        with pytest.raises(ObjectUnavailable, match="^s3_credentials_unavailable$"):
+            store.put(str(uuid4()), b"synthetic")
+        client.get_object.assert_not_called()
+        client.put_object.assert_not_called()
+        cipher.encrypt.assert_not_called()
+        cipher.decrypt.assert_not_called()
+        factory.assert_called_once()
+    finally:
+        store.close()
 
 
 @pytest.fixture
