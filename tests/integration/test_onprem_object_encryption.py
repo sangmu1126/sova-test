@@ -914,9 +914,8 @@ def test_unauthorized_storage_principal_and_wrong_cert_hostname(
     assert objects.get(attachment) == b"sova-synthetic"
 
 
-def test_storage_credentials_rotate_without_restarting_the_attachment_adapter(
-    protected_store, s3_stores, tmp_path,
-):
+@pytest.fixture
+def rotating_store(protected_store, s3_stores, tmp_path):
     _, root, bucket = protected_store
     registered = s3_stores["principals"]["target"]
     credential_file = tmp_path / "rotating-storage.json"
@@ -939,32 +938,71 @@ def test_storage_credentials_rotate_without_restarting_the_attachment_adapter(
             } for user in users],
         }))
 
-    previous, following = str(uuid4()), str(uuid4())
-    payload = b"synthetic encrypted attachment"
     replace_token(credential_file, json.dumps(first))
     with closing(configured_onprem_objects(env)) as objects:
-        objects.put(previous, payload)
-        assert objects.get(previous) == payload
-        allow_only("app", "other")
-        replace_token(credential_file, json.dumps(second))
-        assert objects.get(previous) == payload
-        objects.put(following, payload)
-        allow_only("other")
-        with closing(s3_stores["as"]("target", "app")) as retired:
-            with pytest.raises(ClientError) as denied:
-                retired.get_object(Bucket=bucket, Key=f"{PREFIX}/{previous}")
-            assert denied.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
-        assert objects.get(previous) == objects.get(following) == payload
-        replace_token(credential_file, '{"version": 0}')
-        with pytest.raises(ObjectUnavailable, match="^s3_credentials_unavailable$"):
-            objects.get(previous)
-        replace_token(credential_file, json.dumps(second))
-        assert objects.get(previous) == payload
+        yield objects, bucket, allow_only, credential_file, second
+
+
+def test_storage_credentials_rotate_without_restarting_the_attachment_adapter(rotating_store, s3_stores):
+    objects, bucket, allow_only, credential_file, second = rotating_store
+    previous, following = str(uuid4()), str(uuid4())
+    payload = b"synthetic encrypted attachment"
+    objects.put(previous, payload)
+    assert objects.get(previous) == payload
+    allow_only("app", "other")
+    replace_token(credential_file, json.dumps(second))
+    assert objects.get(previous) == payload
+    objects.put(following, payload)
+    allow_only("other")
+    with closing(s3_stores["as"]("target", "app")) as retired:
+        with pytest.raises(ClientError) as denied:
+            retired.get_object(Bucket=bucket, Key=f"{PREFIX}/{previous}")
+        assert denied.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+    assert objects.get(previous) == objects.get(following) == payload
+    replace_token(credential_file, '{"version": 0}')
+    with pytest.raises(ObjectUnavailable, match="^s3_credentials_unavailable$"):
+        objects.get(previous)
+    replace_token(credential_file, json.dumps(second))
+    assert objects.get(previous) == payload
 
 
 @pytest.fixture
-def consultation_objects(protected_store):
+def consultation_objects(request, protected_store):
+    if getattr(request, "param", None) == "rotating":
+        return request.getfixturevalue("rotating_store")[0]
     return protected_store[0]
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("consultation_objects", ["rotating"], indirect=True)
+def test_consultation_attachment_api_remains_usable_during_storage_rotation(
+    consultation, rotating_store, s3_stores,
+):
+    _, bucket, allow_only, credential_file, second = rotating_store
+    app, neighbor, _ = consultation["clients"]
+    room = consultation["users"][0]["room_id"]
+    previous, next_attachment = str(uuid4()), str(uuid4())
+    existing = f"/api/rooms/{room}/attachments/{previous}"
+    next_uri = f"/api/rooms/{room}/attachments/{next_attachment}"
+    payload = b"synthetic consultation statement"
+    headers = {"Content-Type": "application/octet-stream", "X-Filename": "statement.txt"}
+    assert app.put(existing, content=payload, headers=headers).status_code == 200
+    allow_only("app", "other")
+    replace_token(credential_file, json.dumps(second))
+    assert app.get(existing).content == payload
+    assert app.put(next_uri, content=payload, headers=headers).status_code == 200
+    assert neighbor.get(next_uri).status_code == 403
+    allow_only("other")
+    with closing(s3_stores["as"]("target", "app")) as old:
+        with pytest.raises(ClientError) as denied:
+            old.get_object(Bucket=bucket, Key=f"{PREFIX}/{previous}")
+        assert denied.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+    assert app.get(existing).content == app.get(next_uri).content == payload
+    replace_token(credential_file, '{"version": 0}')
+    failed = app.get(next_uri)
+    assert failed.status_code == 503 and failed.json() == {"error": "object_store_unavailable"}
+    replace_token(credential_file, json.dumps(second))
+    assert app.get(next_uri).content == payload
 
 
 @pytest.mark.postgres
