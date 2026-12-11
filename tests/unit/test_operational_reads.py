@@ -4,6 +4,7 @@ import hashlib
 from io import StringIO
 import json
 from pathlib import Path
+import stat
 from types import SimpleNamespace
 
 import pytest
@@ -252,6 +253,33 @@ def test_focus_projection_streams_large_exports_but_keeps_scope_and_source_pin(f
     later = (NOW + timedelta(hours=2)).isoformat()
     entry["focus_billing"] = [staged | {"valid_until": later}]
     assert OperationalReadModels([entry], clock=lambda: NOW).read(*scope)["focus_billing"]["sources"][0]["state"] == "unavailable"
+
+
+def test_focus_projection_publishes_only_a_complete_new_private_file(tmp_path, monkeypatch):
+    from sova.service import focus_billing as billing
+
+    target = tmp_path / "projection.json"
+    with monkeypatch.context() as failing:
+        def fail_before_publish(fd):
+            raise OSError("fixture storage interrupted")
+
+        failing.setattr(billing.os, "fsync", fail_before_publish)
+        with pytest.raises(OSError, match="fixture storage interrupted"):
+            billing.publish_projection(target, b"{}\n")
+    assert list(tmp_path.iterdir()) == []
+
+    billing.publish_projection(target, b"{}\n")
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    with pytest.raises(FileExistsError):
+        billing.publish_projection(target, b"other")
+    assert target.read_bytes() == b"{}\n"
+    assert list(tmp_path.iterdir()) == [target]
+
+    link = tmp_path / "linked.json"
+    link.symlink_to(target)
+    with pytest.raises(FileExistsError):
+        billing.publish_projection(link, b"other")
+    assert link.is_symlink() and target.read_bytes() == b"{}\n"
 
 
 @pytest.mark.parametrize("provider,name", [("aws", "Amazon"), ("gcp", "Google Cloud"), ("azure", "Microsoft")])

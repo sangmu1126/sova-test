@@ -12,6 +12,7 @@ from io import StringIO
 import os
 from pathlib import Path
 import re
+from tempfile import NamedTemporaryFile
 from zlib import error as CompressionError
 
 from sova.adapters.kubernetes.https import private_file, private_text
@@ -337,6 +338,21 @@ def read_focus_billing(specs, scope, now):
             "complete_invoice": False, "comparison_authorized": False, "authorizes_execution": False}
 
 
+def publish_projection(output, raw):
+    # Link a fully written file in the same directory. The link either creates
+    # the final name atomically or leaves an existing registration untouched.
+    with NamedTemporaryFile(dir=output.parent, prefix=".sova-focus-") as staged:
+        staged.write(raw)
+        staged.flush()
+        os.fsync(staged.fileno())
+        os.link(staged.name, output, follow_symlinks=False)
+    directory = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Project a private FOCUS CSV into bounded, app-scoped totals")
     parser.add_argument("--registration", required=True, type=Path)
@@ -347,8 +363,7 @@ def main():
     spec = json_document(private_text(args.registration))
     report = compile_focus_projection(spec, (args.tenant, args.application))
     raw = (canonical_json(report, limit=16384) + "\n").encode()
-    with os.fdopen(os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb") as target:
-        target.write(raw)
+    publish_projection(args.output, raw)
     print(sha256(raw).hexdigest())
 
 
