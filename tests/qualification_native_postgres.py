@@ -717,6 +717,14 @@ def main(argv=None):
                 and proof["example_contract"]["write_pause_budget_met"]
                 and proof["example_contract"]["all_client_completions_within_budget"]
             )
+    except BaseException as error:
+        # A successful pytest exit is insufficient when required proof is
+        # missing, malformed, or could not be checked by the supervisor.
+        report["passed"] = False
+        if args.suite == "intake":
+            report["met_example_budgets"] = False
+        report["supervisor_failure_type"] = type(error).__name__
+        raise
     finally:
         if identity_owner:
             try:
