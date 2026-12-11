@@ -18,18 +18,19 @@ def retry_delay(response, default):
     return min(4, max(1, int(value))) if value.isascii() and value.isdecimal() and len(value) <= 2 else default
 
 
-async def poll_status_batches(queue, reader, entry, headers):
+async def poll_status_batches(queue, reader, entry, headers, on_request):
     while True:
         group = [await queue.get()]
         await asyncio.sleep(.025)
         while len(group) < MAX_STATUS_IDS and not queue.empty():
             group.append(queue.get_nowait())
-        group = [(key, future) for key, future in group if not future.done()]
+        group = [(key, order, future) for key, order, future in group if not future.done()]
         if not group:
             continue
-        keys = [key for key, _ in group]
+        keys = [key for key, _, _ in group]
         response, orders = None, {}
         try:
+            on_request(group[0][1])
             response = await reader.post(entry + "/order-intake/status", headers=headers, json={"acceptance_ids": keys})
             if response.status_code == 200:
                 body = response.json()
@@ -42,9 +43,9 @@ async def poll_status_batches(queue, reader, entry, headers):
                     raise ValueError("Unbound order status response")
         except (httpx.TransportError, KeyError, TypeError, ValueError):
             orders = {}
-        for position, (key, future) in enumerate(group):
+        for key, _, future in group:
             if not future.done():
-                future.set_result((response, orders.get(key), int(position == 0)))
+                future.set_result((response, orders.get(key)))
 
 
 async def observe_intake(entry, *, tls, headers, count, interval, accepted, confirmed,
@@ -59,16 +60,20 @@ async def observe_intake(entry, *, tls, headers, count, interval, accepted, conf
         timings = {}
         queue = asyncio.Queue() if batch_status else None
 
-        async def lookup(acceptance_uri):
+        def count_status_request(order):
+            timings[order]["status_http_requests"] += 1
+
+        async def lookup(acceptance_uri, order):
             if queue is None:
+                count_status_request(order)
                 try:
                     response = await reader.get(entry + acceptance_uri, headers=headers)
-                    return response, response.json() if response.status_code == 200 else None, 1
+                    return response, response.json() if response.status_code == 200 else None
                 except httpx.TransportError:
-                    return None, None, 1
+                    return None, None
             key = acceptance_uri.removeprefix("/order-intake/")
             future = loop.create_future()
-            queue.put_nowait((key, future))
+            queue.put_nowait((key, order, future))
             return await future
 
         async def user_order(number, offered_at):
@@ -135,11 +140,10 @@ async def observe_intake(entry, *, tls, headers, count, interval, accepted, conf
                 await asyncio.sleep(pause)
                 try:
                     async with asyncio.timeout_at(deadline):
-                        response, report, requests = await lookup(acceptance_uri)
+                        response, report = await lookup(acceptance_uri, key)
                 except TimeoutError:
                     unavailable_polls += 1
                     break
-                timing["status_http_requests"] += requests
                 retry = retry_delay(response, 1) if response is not None else 1
                 if (type(report) is dict and report.get("idempotency_key") == key
                         and report.get("customer") == "load-test"
@@ -161,7 +165,9 @@ async def observe_intake(entry, *, tls, headers, count, interval, accepted, conf
 
         start = loop.time() if start_at is None else start_at
         tasks = []
-        batcher = asyncio.create_task(poll_status_batches(queue, reader, entry, headers)) if batch_status else None
+        batcher = asyncio.create_task(
+            poll_status_batches(queue, reader, entry, headers, count_status_request),
+        ) if batch_status else None
         try:
             for number in range(shard, count, client_count):
                 offered_at = start + interval * number
