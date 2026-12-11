@@ -233,6 +233,17 @@ try {
     await affected.waitFor();
     if (await affected.count() !== 1) throw new Error("A scoped hold marked more than one workload");
   }
+  await b.getByRole("button", { name: "이전 계획", exact: true }).click();
+  const independence = b.getByRole("region", { name: "이전 후 독립 운영", exact: true });
+  const independenceStatus = c.outcome === "unknown"
+    ? "보안 보류" : "등록된 검증 근거 조회 완료";
+  await independence.getByText(independenceStatus, { exact: true }).waitFor({ timeout: 15000 });
+  await independence.getByText("검토 보류", { exact: true }).waitFor();
+  const independenceStates = await independence.locator("dd").allTextContents();
+  if (independenceStates.includes("통과") || independenceStates.includes("별도 승인 검토 가능"))
+    throw new Error("The browser promoted a handoff without independent drill results");
+  await independence.screenshot({ path: join(c.directory, "independence.png") });
+
   await a.screenshot({ path: join(c.directory, "execution-status.png"), fullPage: true });
   await a.setViewportSize({ width: 390, height: 844 });
   const overflow = await a.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
@@ -242,6 +253,7 @@ try {
     token_exchanges: tokenExchanges, page_errors: errors.length, mobile_overflow: overflow,
     self_approval_status: selfApprovalStatus,
     token_injection: false, persistent_tokens: false, plan_workload_map_visible: true,
+    unverified_independence_visible: true, retirement_requires_current_drills: true,
     unregistered_program_denied: c.outcome === "complete",
     forward_plan_id: compiled.plan_id,
     plan_id: finalPlan.plan_id, unit_digest: finalAdmission.unit_digest,

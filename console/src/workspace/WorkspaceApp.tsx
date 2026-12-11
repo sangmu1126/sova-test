@@ -18,6 +18,7 @@ import { checkedBlockers, PlanBlockers } from "./PlanBlockers";
 import type { PlanBlocker } from "./PlanBlockers";
 import { TrustPanel } from "./TrustPanel";
 import { PlanProtection } from "./PlanProtection";
+import { PlanIndependence } from "./PlanIndependence";
 import { PlanTopology } from "./PlanTopology";
 import { NativePlanView } from "../features/native/NativePlanPanel";
 import { nativeStatus } from "../features/native/status";
@@ -915,6 +916,14 @@ export function WorkspaceApp() {
                     plan={detail.plan_id}
                     digest={detail.plan_digest}
                   />
+                  {has("auditor") && (
+                    <PlanIndependence
+                      key={"independence-" + detail.plan_digest}
+                      path={`${base}/plans/${segment(detail.plan_id)}`}
+                      plan={detail.plan_id}
+                      digest={detail.plan_digest}
+                    />
+                  )}
                 </section>
               )}
               {tab === "execute" && detail && (
