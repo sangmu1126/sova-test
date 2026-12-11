@@ -5,6 +5,7 @@ from copy import copy
 from datetime import datetime, timedelta
 from http.client import IncompleteRead
 import hashlib
+import io
 import json
 import re
 import ssl
@@ -120,9 +121,24 @@ class LiveHarborDeployment:
             layout = self.assets / (stage + "-layout")
             identity = image_identity(layout, architecture="arm64")
             digest = identity["manifest_digest"]
+            declared = REPOSITORY + ":" + stage
+            index = json.loads((layout / "index.json").read_bytes())
+            manifest, = index["manifests"]
+            if manifest["digest"] != digest:
+                raise ContractError("OCI import index differs from its verified manifest")
+            # A local exporter may omit the name. Bind the import name to the
+            # verified descriptor without changing any content-addressed blob.
+            manifest.setdefault("annotations", {}).update({
+                "org.opencontainers.image.ref.name": stage,
+                "io.containerd.image.name": declared,
+            })
+            index_bytes = json.dumps(index).encode()
+            index_member = tarfile.TarInfo("index.json")
+            index_member.size = len(index_bytes)
             path = self.assets / (stage + ".tar")
             with tarfile.open(path, "w") as archive:
-                for relative in ("oci-layout", "index.json", "blobs"):
+                archive.addfile(index_member, io.BytesIO(index_bytes))
+                for relative in ("oci-layout", "blobs"):
                     archive.add(layout / relative, arcname=relative)
             with path.open("rb") as packed:
                 loaded = subprocess.run(["docker", "exec", "-i", node, "ctr", "-n", "k8s.io", "images",
@@ -130,7 +146,6 @@ class LiveHarborDeployment:
                                         check=False, text=True, timeout=90)
             if loaded.returncode:
                 raise RuntimeError("OCI import into the owned kind node failed: " + loaded.stderr[-600:])
-            declared = REPOSITORY + ":" + stage
             already = _run("docker", "exec", node, "ctr", "-n", "k8s.io", "images", "list", "-q").splitlines()
             pinned = REPOSITORY + "@" + digest
             if pinned not in already:
