@@ -217,7 +217,7 @@ def main(argv=None):
     parser.add_argument("--suite",
                         choices=("intake", "intake-status", "authority", "journey", "ai-upgrade", "ai-model",
                                  "core", "scanned-runtime", "platform-sessions", "platform-exit", "recovery",
-                                "alert-delivery", "independence", "attachment-rotation", "ai-transport"),
+                                "alert-delivery", "independence", "attachment-rotation", "ai-transport", "consultation"),
                         default="intake")
     parser.add_argument("--split-status-pool", action="store_true",
                         help="Reserve four admission and four status connections instead of sharing eight")
@@ -248,6 +248,9 @@ def main(argv=None):
                     "or http_accepts_while or restart_recovers")
     elif args.suite == "intake-status":
         tests, selector = ("tests/integration/test_order_intake.py",), "status_batch"
+    elif args.suite == "consultation":
+        tests, selector = ("tests/integration/test_consultation_workload.py",
+                           "tests/integration/test_consultation_management.py"), None
     elif args.suite == "platform-sessions":
         tests, selector = ("tests/integration/test_postgres_platform_sessions.py",
                            "tests/unit/test_platform_lockout.py"), None
@@ -427,6 +430,9 @@ def main(argv=None):
             "examples/consultation/onprem_objects.py", "examples/consultation/private_files.py",
             "examples/consultation/service.py", "examples/consultation/storage.py",
         ))
+    if args.suite == "consultation":
+        sources.extend(sorted((repo / "examples/consultation").glob("*.py")))
+        sources.append(repo / "tests/postgres_fixtures.py")
     if args.suite in ("ai-transport", "ai-model"):
         sources.extend(repo / path for path in (
             "src/sova/adapters/ai_text_routes.py", "src/sova/service/ai_text.py",
