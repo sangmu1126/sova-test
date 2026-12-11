@@ -174,10 +174,13 @@ class PostgresOrderIntake:
                 pool.wait(5)
 
     @staticmethod
-    def _clock(conn):
-        conn.execute("SET LOCAL statement_timeout='2000ms'")
-        conn.execute("SET LOCAL TIME ZONE 'UTC'")
-        return utc(conn.execute("SELECT clock_timestamp()").fetchone()[0])
+    def _configure_transaction(conn, *, read_only):
+        if read_only:
+            conn.execute("""SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY;
+                SET LOCAL statement_timeout='2000ms'; SET LOCAL TIME ZONE 'UTC'""")
+        else:
+            conn.execute("""SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE;
+                SET LOCAL statement_timeout='2000ms'; SET LOCAL TIME ZONE 'UTC'; SET LOCAL synchronous_commit=on""")
 
     @staticmethod
     def _snapshot(row, now):
@@ -195,8 +198,7 @@ class PostgresOrderIntake:
         if not isinstance(intent, OrderIntent):
             raise ContractError("Validated idempotent order required")
         with self.connect() as conn:
-            conn.execute("""SET LOCAL statement_timeout='2000ms';
-                SET LOCAL TIME ZONE 'UTC'; SET LOCAL synchronous_commit=on""")
+            self._configure_transaction(conn, read_only=False)
             # Take the same lock as the storage trigger in a separate statement.
             # The subsequent read gets a new snapshot after any earlier insert commits.
             conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s),hashtext(%s))", self.scope)
@@ -223,7 +225,7 @@ class PostgresOrderIntake:
             raise ContractError("Valid acceptance ID required")
         connect = self.status_pool.connection if self.status_pool is not None else self.connect
         with connect() as conn:
-            conn.execute("SET TRANSACTION READ ONLY; SET LOCAL statement_timeout='2000ms'; SET LOCAL TIME ZONE 'UTC'")
+            self._configure_transaction(conn, read_only=True)
             row = conn.execute("SELECT " + _FIELDS + ",clock_timestamp() FROM sova_order_intake.orders "
                 "WHERE tenant_id=%s AND run_id=%s AND acceptance_id=%s AND customer=%s",
                 (*self.scope, acceptance_id, identifier(customer))).fetchone()
@@ -234,7 +236,7 @@ class PostgresOrderIntake:
             raise ContractError("Bounded intake dispatch lease required")
         token = uuid4()
         with self.connect() as conn:
-            self._clock(conn)
+            self._configure_transaction(conn, read_only=False)
             row = conn.execute("""WITH candidate AS (
                    SELECT tenant_id,run_id,acceptance_id FROM sova_order_intake.orders
                    WHERE tenant_id=%s AND run_id=%s AND expires_at>clock_timestamp()
@@ -256,7 +258,7 @@ class PostgresOrderIntake:
         if not isinstance(lease, IntakeLease) or type(reserve_seconds) is not int or not 1 <= reserve_seconds <= 5:
             raise ContractError("Current intake lease and bounded submission time required")
         with self.connect() as conn:
-            self._clock(conn)
+            self._configure_transaction(conn, read_only=True)
             return conn.execute("""SELECT EXISTS(SELECT 1 FROM sova_order_intake.orders
                 WHERE tenant_id=%s AND run_id=%s AND acceptance_id=%s AND lease_token=%s
                   AND state='leased' AND lease_until>clock_timestamp()+%s)""",
@@ -273,7 +275,7 @@ class PostgresOrderIntake:
             raise ContractError("Authenticated result does not match the accepted order")
         target = "review" if review_required else ("pending" if receipt is None else "confirmed")
         with self.connect() as conn:
-            self._clock(conn)
+            self._configure_transaction(conn, read_only=False)
             changed = conn.execute("""UPDATE sova_order_intake.orders
                 SET state=CASE WHEN %s='pending' AND (attempts>=%s OR expires_at<=clock_timestamp()+%s)
                                THEN 'review' ELSE %s END,

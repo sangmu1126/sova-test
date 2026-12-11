@@ -214,7 +214,9 @@ def main(argv=None):
     pg, security_source, pool_source = checked_inputs(args)
     suite_env, identity_owner, suite_timeout = {}, None, 270
     if args.suite == "intake":
-        file, selector = "test_order_intake.py", "logical-independent-servers or status_pool_saturation"
+        file = "test_order_intake.py"
+        selector = ("logical-independent-servers or status_pool_saturation or pooled_intake_checks "
+                    "or role_bound_durable_intake or conflicting_role_defaults or http_accepts_while or restart_recovers")
     elif args.suite == "ai-upgrade":
         file, selector = "test_ai_dispatch_schema_upgrade.py", None
     elif args.suite == "authority":

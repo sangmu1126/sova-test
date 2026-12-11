@@ -160,6 +160,35 @@ def test_role_bound_durable_intake_is_idempotent_and_capacity_limited(intake_rol
     assert dispatch.claim() is not None
 
 
+def test_intake_and_dispatch_preserve_transaction_contract_with_conflicting_role_defaults(
+        intake_roles, postgres_database):
+    run = uuid4().hex
+    intake, writer = intake_roles("order-database-defaults", run)
+    dispatch, worker = intake_roles("order-database-defaults", run, dispatch=True)
+    with psycopg.connect(postgres_database[0], autocommit=True) as admin:
+        for role in (writer, worker):
+            for config in ("default_transaction_isolation='repeatable read'", "default_transaction_read_only=on",
+                           "synchronous_commit=off"):
+                admin.execute(sql.SQL("ALTER ROLE {} SET " + config).format(sql.Identifier(role)))
+
+    with intake.connect() as conn:
+        assert conn.execute("""SELECT current_setting('transaction_isolation'),
+            current_setting('transaction_read_only'),current_setting('synchronous_commit')""").fetchone() == (
+            "repeatable read", "on", "off",
+        )
+
+    order = OrderIntent("test", "buyer", "unique", "17.43")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        admissions = list(pool.map(intake.accept, (order,) * 4))
+    assert len({row["acceptance_id"] for row in admissions}) == 1
+    assert admissions == [admissions[0]] * 4
+    lease = dispatch.claim()
+    assert lease is not None and dispatch.allows_submission(lease)
+    dispatch.settle(lease, review_required=True)
+    assert intake.status(lease.acceptance_id, order.customer)["state"] == "review"
+    assert dispatch.claim() is None
+
+
 def stop_dispatcher(process):
     if process.poll() is None:
         process.terminate()
