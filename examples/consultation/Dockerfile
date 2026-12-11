@@ -1,9 +1,18 @@
-# Same multi-platform base and locked dependencies for source and destination.
-FROM python:3.12-slim@sha256:2c941e860699f878900b0edc2403613c234d4b32eda3cc9fa7036991a2a63c4a
+# Same multi-platform base and locked binary dependencies for both environments.
+FROM python:3.12-slim@sha256:2c941e860699f878900b0edc2403613c234d4b32eda3cc9fa7036991a2a63c4a AS base
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /app
+
+FROM base AS consultation-wheels
 COPY requirements.lock /app/requirements.lock
-RUN python -m pip install --no-cache-dir --require-hashes -r requirements.lock \
+RUN python -m pip download --no-cache-dir --only-binary=:all: --require-hashes \
+    --dest /wheelhouse -r requirements.lock
+
+FROM base AS runtime
+COPY requirements.lock /app/requirements.lock
+RUN --network=none --mount=type=bind,from=consultation-wheels,source=/wheelhouse,target=/wheelhouse \
+    python -m pip install --no-cache-dir --only-binary=:all: --require-hashes \
+    --no-index --find-links=/wheelhouse -r requirements.lock \
     && groupadd --gid 10001 consultation \
     && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin consultation \
     && mkdir -p /data/objects \
