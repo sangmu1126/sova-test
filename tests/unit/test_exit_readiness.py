@@ -170,6 +170,29 @@ def test_all_drills_passing_makes_retirement_reviewable_not_approved(now):
                                           "reviewable": True}
 
 
+@pytest.mark.parametrize("drill_id,field", [
+    ("IAM-10.old_issuer_rejected_after_end", "old_issuer_rejected_after_end"),
+    ("IAM-11.bridge_and_dual_issuer_retired", "bridge_and_dual_issuer_retired"),
+])
+@pytest.mark.parametrize("observation,expected", [
+    ((VerificationResult.FAIL, -1), "fail"),
+    (None, "unknown"),
+    ((VerificationResult.PASS, -601), "unknown"),
+    ((VerificationResult.NOT_APPLICABLE, -1), "unknown"),
+])
+def test_identity_retirement_requires_current_pass_even_after_provider_exit(
+    now, drill_id, field, observation, expected,
+):
+    h = handoff(now)
+    complete(h)
+    h["drills"][drill_id] = observation
+    value = assess(h)
+    assert value["levels"]["PROVIDER_EXIT_VERIFIED"]["status"] == "PASS"
+    assert value["identity"][field] == expected
+    assert value["source_retirement"] == {"approval": "SEPARATE_APPROVAL_REQUIRED",
+                                          "reviewable": False}
+
+
 def test_a_failed_removal_drill_fails_provider_exit(now):
     """AT-35: with the source secret/DB blocked the service must still start."""
     h = handoff(now)

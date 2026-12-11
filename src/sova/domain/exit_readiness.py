@@ -141,6 +141,11 @@ def assess_exit(revision, record, verdicts):
         "status": provider, "derived_from": [str(p) for p in _PROVIDER_PARTS]}
 
     identity_status = _identity(identity, verdicts, complete)
+    # Retirement-only checks stay separate from day-to-day provider independence.
+    retirement_verified = all(
+        verdicts[drill.drill_id].result == VerificationResult.PASS
+        for drill in drills if drill.level is None
+    )
     return {
         "schema_version": 1,
         "plan_digest": record.plan_digest,
@@ -152,8 +157,7 @@ def assess_exit(revision, record, verdicts):
         "residual_dependencies": sorted(retained),
         "source_retirement": {
             "approval": "SEPARATE_APPROVAL_REQUIRED",
-            "reviewable": provider == "PASS"
-            and identity_status["status"] not in ("IDENTITY_BLOCKED", "IDENTITY_UNKNOWN"),
+            "reviewable": provider == "PASS" and retirement_verified,
         },
     }
 
