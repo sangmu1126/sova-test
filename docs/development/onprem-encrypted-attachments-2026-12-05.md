@@ -28,6 +28,7 @@
 | `CONSULTATION_S3_REGION`, `CONSULTATION_S3_BUCKET`, `CONSULTATION_S3_PREFIX` | 해당 게이트웨이의 서명 리전, 실제 버킷과 경로 |
 | `CONSULTATION_TRANSIT_ENDPOINT`, `CONSULTATION_TRANSIT_CA_FILE` | 고객 OpenBao 주소와 CA |
 | `CONSULTATION_TRANSIT_MOUNT`, `CONSULTATION_TRANSIT_KEY`, `CONSULTATION_TRANSIT_SCOPE` | Transit 마운트, 앱별 AES-GCM 키, `tenant/application` |
+| `CONSULTATION_TRANSIT_CLIENT_PEM_FILE` | mTLS를 사용하는 경로의 앱 전용 인증서 체인과 키. 운영자가 관리하는 절대경로의 UID 일치·0600 일반 파일 |
 | `CONSULTATION_TRANSIT_TOKEN_FILE` | 앱 키의 암복호화만 허용하는 단기 토큰 파일 |
 
 앱과 동일 UID의 전용 볼륨에 권한 0600인 일반 파일을 제공한다. 토큰 갱신 시 파일을 원자적으로 교체한다. S3 자격 회전은 교체한 파일로 새 앱 프로세스를 시작하는 방식이다. 운영 적용 전에는 고객의 워크로드 인증 발급, 볼륨 권한, egress 및 저장소 정책을 실제 환경에서 검증한다.
@@ -102,6 +103,12 @@ ARM64 Versity의 전용 버킷과 실제 TLS OpenBao Agent를 같은 시험에 �
 12월 8일에는 자격 파일 부재·권한 오류, Transit의 인증서 오류와 서비스 거부, S3 읽기 권한 거부·개체 부재·전송·체크섬 검증을 내부 코드로 구분했다. 공개 앱 응답은 일반적인 첨부 오류를 반환한다. 장시간 결과에는 단계별 허용 목록의 코드와 횟수만 남긴다.
 
 진단을 적용한 실제 Agent·OpenBao·Versity의 30분 시험은 145회 모두 성공했고 43회 토큰 교체가 관측됐다. 후속 90초 시험도 8회 모두 성공했다. 후속 시험에서는 다른 저장소 사용자의 읽기 거부, 없는 개체와 잘못된 TLS 이름, 자격 파일 부재·공개 권한을 각각 확인했다. 두 실행의 전용 S3 컨테이너와 볼륨은 제거했다. 원문은 각각 `local-dev-records/sova-encrypted-soak-20261207/diagnostic-attachment-20261207-ypvbPf`, `local-dev-records/sova-encrypted-soak-20261207/read-cause-20261208-ScIAhb`에 있다.
+
+### 앱에서 Transit까지 상호 TLS
+
+고객이 Transit 리스너에서 클라이언트 인증서를 강제하면 상담 앱도 전용 인증서와 최소 권한 토큰이 모두 있어야 연결한다. 운영자는 OpenBao 리스너에서 `tls_require_and_verify_client_cert`와 `tls_client_ca_file`을 설정한다. 앱에는 같은 파일에 인증서 체인과 해당 키를 넣고, 교체할 때는 완성된 파일을 원자적으로 바꾼다. 앱은 각 요청에서 새 TLS 자료를 읽는다. 다른 파일로 교체되는 중이거나 파일 권한이 넓거나 심볼릭 링크인 경우 전송하지 않는다. 앱의 발급자·SAN 검증, 리스너의 클라이언트 인증서 검증, 토큰의 경로 권한을 독립 적용한다. [OpenBao TLS 리스너](https://openbao.org/docs/configuration/listener/tcp/)
+
+12월 12일 실제 로컬 OpenBao에서 같은 토큰으로도 인증서가 없으면 연결이 거부됨을 확인했다. 유효한 인증서로 암호화·복호화한 뒤 다른 CA의 인증서로 바꾸자 TLS 단계에서 거부됐다. 새 정상 인증서로 교체한 다음 기존 암호문을 복호화했고 앱 인스턴스는 유지했다. 파일 권한·심볼릭 링크 거부 및 같은 인증서에서 토큰 회수 후 권한 거부, 새 토큰 복구도 확인했다. Mac에서 동일 파일의 디스크립터를 한 번만 연 최초 시험은 SSL이 인증서와 키를 따로 읽는 과정의 파일 위치 공유로 실패했다. 같은 inode를 독립적으로 연 파일 두 개로 재시험해 15개가 통과했다. 원문은 `local-dev-records/sova-transit-mtls-dec12-{5g5wvF,YzNn3Q}`에 있다. 장기 운영 중 TLS 연결 오류와 고객 인증기관·인증서 폐기는 별도 확인 범위다.
 
 ### 키 서비스 리더 장애와 정족수
 

@@ -12,7 +12,7 @@ import ssl
 from urllib.parse import urlsplit
 
 from .objects import ObjectUnavailable, object_id
-from .private_files import private_text
+from .private_files import private_file, private_text
 from .storage import AppError, Conflict
 
 MAX_ATTACHMENT = 1024 * 1024
@@ -55,7 +55,7 @@ def encode(value):
 
 
 class TransitCipher:
-    def __init__(self, *, endpoint, ca_file, token_file, mount, key, scope):
+    def __init__(self, *, endpoint, ca_file, token_file, mount, key, scope, client_pem_file=None):
         if (
             not NAME.fullmatch(mount)
             or not NAME.fullmatch(key)
@@ -65,12 +65,31 @@ class TransitCipher:
                 "Registered Transit mount, key and tenant/app scope required"
             )
         origin = https_origin(endpoint)
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-        context.load_verify_locations(cafile=private_ca(ca_file))
-        self._host, self._port, self._tls = origin.hostname, origin.port, context
+        if client_pem_file is not None and not Path(client_pem_file).is_absolute():
+            raise ValueError("Absolute Transit client identity file required")
+        self._ca_file = private_ca(ca_file)
+        self._client_pem_file = client_pem_file
+        self._host, self._port = origin.hostname, origin.port
+        initial_context = self._context()
+        self._tls = initial_context if client_pem_file is None else None
         self._token_file = token_file
         self._mount, self._key, self._scope = mount, key, scope
+
+    def _context(self):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_verify_locations(cafile=self._ca_file)
+        if self._client_pem_file is not None:
+            # OpenSSL reads the certificate and key separately. Give it two
+            # independent offsets, and reject a rotation between the opens.
+            with (
+                private_file(self._client_pem_file) as certificate,
+                private_file(self._client_pem_file) as key,
+            ):
+                if not os.path.samestat(os.fstat(certificate.fileno()), os.fstat(key.fileno())):
+                    raise ValueError("Transit client identity changed during open")
+                context.load_cert_chain(f"/dev/fd/{certificate.fileno()}", f"/dev/fd/{key.fileno()}", password=b"")
+        return context
 
     def _post(self, operation, data):
         # Read a rotating credential at call time. No redirect, proxy, or
@@ -83,8 +102,12 @@ class TransitCipher:
             raise ObjectUnavailable("transit_credential_unavailable") from None
         if not re.fullmatch(r"[A-Za-z0-9._-]{1,4096}", token):
             raise ObjectUnavailable("transit_credential_invalid")
+        try:
+            tls = self._tls if self._tls is not None else self._context()
+        except (OSError, ValueError):
+            raise ObjectUnavailable("transit_client_identity_unavailable") from None
         connection = http.client.HTTPSConnection(
-            self._host, self._port, timeout=5, context=self._tls
+            self._host, self._port, timeout=5, context=tls
         )
         try:
             connection.request(
@@ -106,6 +129,8 @@ class TransitCipher:
             return result
         except TimeoutError:
             raise ObjectUnavailable("transit_timeout") from None
+        except ssl.SSLCertVerificationError:
+            raise ObjectUnavailable("transit_tls_peer_identity") from None
         except ssl.SSLError:
             raise ObjectUnavailable("transit_tls") from None
         except (OSError, http.client.HTTPException):
@@ -176,6 +201,7 @@ class OnPremS3Objects:
             ClientError,
             ConnectionClosedError,
             ReadTimeoutError,
+            SSLError,
         )
 
         if type(content) is not bytes or not 1 <= len(content) <= MAX_ATTACHMENT:
@@ -200,6 +226,8 @@ class OnPremS3Objects:
                 raise ObjectUnavailable("s3_write_unavailable") from None
         except (ConnectionClosedError, ReadTimeoutError):
             pass  # The object server may have committed the PUT before the response was lost.
+        except SSLError:
+            raise ObjectUnavailable("s3_write_tls") from None
         except BotoCoreError:
             raise ObjectUnavailable("s3_write_transport") from None
         else:
@@ -258,6 +286,7 @@ def configured_onprem_objects(env=os.environ):
         endpoint=env["CONSULTATION_TRANSIT_ENDPOINT"],
         ca_file=env["CONSULTATION_TRANSIT_CA_FILE"],
         token_file=env["CONSULTATION_TRANSIT_TOKEN_FILE"],
+        client_pem_file=env.get("CONSULTATION_TRANSIT_CLIENT_PEM_FILE"),
         mount=env["CONSULTATION_TRANSIT_MOUNT"],
         key=env["CONSULTATION_TRANSIT_KEY"],
         scope=env["CONSULTATION_TRANSIT_SCOPE"],

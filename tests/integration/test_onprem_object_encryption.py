@@ -90,7 +90,7 @@ def certificate(path):
 
 
 @pytest.fixture
-def transit(tmp_path):
+def transit(tmp_path, request):
     binary = os.environ.get("SOVA_TEST_OPENBAO_BINARY")
     if not binary:
         pytest.skip("Verified OpenBao binary required for isolated Transit test")
@@ -99,6 +99,11 @@ def transit(tmp_path):
     tmp_path.chmod(0o700)
     ca_file, key_file = certificate(tmp_path)
     context = ssl.create_default_context(cafile=str(ca_file))
+    client_tls = ""
+    if getattr(request, "param", None) == "require-client":
+        client_ca, admin_pair, *_ = request.getfixturevalue("transit_client_identity")
+        context.load_cert_chain(*admin_pair)
+        client_tls = f'  tls_client_ca_file = "{client_ca}"\n  tls_require_and_verify_client_cert = true\n'
     with socket.socket() as listener, socket.socket() as peer:
         listener.bind(("127.0.0.1", 0))
         peer.bind(("127.0.0.1", 0))
@@ -113,7 +118,7 @@ def transit(tmp_path):
         f'storage "raft" {{\n path = "{backend}"\n node_id = "local-trial"\n}}\n'
         f'listener "tcp" {{\n  address = "127.0.0.1:{port}"\n'
         f'  cluster_address = "127.0.0.1:{peer_port}"\n'
-        f'  tls_cert_file = "{ca_file}"\n  tls_key_file = "{key_file}"\n}}\n'
+        f'  tls_cert_file = "{ca_file}"\n  tls_key_file = "{key_file}"\n{client_tls}}}\n'
         f'audit "file" "trial" {{\n options {{\n file_path = "{audit}"\n }}\n}}\n'
     )
     with (tmp_path / "bao.log").open("w") as log:
@@ -247,6 +252,71 @@ def client_credential(path, *, common_name, ca, ca_key):
     return cert, key
 
 
+@pytest.fixture
+def transit_client_identity(tmp_path):
+    trust, other = tmp_path / "trusted-clients", tmp_path / "untrusted-clients"
+    trust.mkdir(mode=0o700)
+    other.mkdir(mode=0o700)
+    ca, key = certificate(trust)
+    outside_ca, outside_key = certificate(other)
+    admin = client_credential(trust / "admin", common_name="operator", ca=ca, ca_key=key)
+    first, replacement = (
+        client_credential(trust / name, common_name="consultation", ca=ca, ca_key=key)
+        for name in ("initial", "replacement")
+    )
+    untrusted = client_credential(other / "outside", common_name="consultation", ca=outside_ca, ca_key=outside_key)
+    return ca, admin, first, replacement, untrusted
+
+
+@pytest.mark.parametrize("transit", ["require-client"], indirect=True)
+def test_transit_client_certificate_is_required_and_rotates_without_app_restart(
+    transit, transit_client_identity, tmp_path,
+):
+    endpoint, _, ca_file, _, token_file, _, admin, issue_token = transit
+    _, _, first, replacement, untrusted = transit_client_identity
+    mount = dict(endpoint=endpoint, ca_file=ca_file, token_file=token_file, mount=MOUNT, key=KEY, scope=SCOPE)
+    no_client_identity = TransitCipher(**mount)
+    attachment = str(uuid4())
+    content = b"isolated consultation mTLS attachment"
+    with pytest.raises(ObjectUnavailable, match="^transit_tls$"):
+        no_client_identity.encrypt(attachment, content)
+
+    pem_file = tmp_path / "active-client.pem"
+
+    def rotate(pair):
+        replace_token(pem_file, "".join(path.read_text() for path in pair))
+
+    rotate(first)
+    client = TransitCipher(**mount, client_pem_file=pem_file)
+    ciphertext = client.encrypt(attachment, content)
+    assert client.decrypt(attachment, ciphertext) == content
+
+    rotate(untrusted)
+    with pytest.raises(ObjectUnavailable, match="^transit_tls$"):
+        client.decrypt(attachment, ciphertext)
+    rotate(replacement)
+    assert client.decrypt(attachment, ciphertext) == content
+
+    pem_file.chmod(0o644)
+    with pytest.raises(ObjectUnavailable, match="^transit_client_identity_unavailable$"):
+        client.decrypt(attachment, ciphertext)
+    pem_file.chmod(0o600)
+    alias = tmp_path / "alias.pem"
+    pem_file.rename(alias)
+    pem_file.symlink_to(alias)
+    with pytest.raises(ObjectUnavailable, match="^transit_client_identity_unavailable$"):
+        client.decrypt(attachment, ciphertext)
+    pem_file.unlink()
+    alias.rename(pem_file)
+    assert client.decrypt(attachment, ciphertext) == content
+
+    assert admin("auth/token/revoke", {"token": token_file.read_text()})[0] == 204
+    with pytest.raises(ObjectUnavailable, match="^transit_denied$"):
+        client.decrypt(attachment, ciphertext)
+    replace_token(token_file, issue_token())
+    assert client.decrypt(attachment, ciphertext) == content
+
+
 def until(check, *, seconds, message):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -261,8 +331,9 @@ def unavailable_reason(error):
     code = error.args[0] if isinstance(error, ObjectUnavailable) and error.args else None
     if isinstance(code, str) and code in {
         "transit_credential_invalid", "transit_denied", "transit_unavailable", "transit_invalid_reply",
-        "transit_timeout", "transit_transport", "transit_tls", "transit_credential_unavailable",
-        "s3_write_denied", "s3_write_unavailable", "s3_write_transport", "s3_write_unconfirmed",
+        "transit_timeout", "transit_transport", "transit_tls", "transit_tls_peer_identity",
+        "transit_credential_unavailable", "transit_client_identity_unavailable",
+        "s3_write_denied", "s3_write_unavailable", "s3_write_transport", "s3_write_unconfirmed", "s3_write_tls",
         "s3_read_metadata_invalid", "s3_read_integrity_failed", "s3_read_denied", "s3_read_not_found",
         "s3_read_unavailable", "s3_read_transport", "attachment_ciphertext_invalid",
     }:
@@ -753,7 +824,7 @@ def test_unauthorized_storage_principal_and_wrong_cert_hostname(
         key=KEY,
         scope=SCOPE,
     )
-    with pytest.raises(ObjectUnavailable, match="^transit_tls$"):
+    with pytest.raises(ObjectUnavailable, match="^transit_tls_peer_identity$"):
         cipher.encrypt(attachment, b"sova-synthetic")
     original = token_file.read_bytes()
     token_file.unlink()
