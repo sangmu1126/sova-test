@@ -103,3 +103,11 @@ Storage Account 등록에 `"inspect_blob_service": true`를 지정하면 계정�
 결과는 Blob 버전 보존, Blob·컨테이너 소프트 삭제, 변경 피드, 시점 복원 설정을 담는다. 설정이 빠졌거나 값이 올바르지 않으면 미확인으로 남긴다. 변경 피드의 무기한 보존은 응답에 명시된 경우만 표시한다. 시점 복원 일수는 그 값이 Blob 소프트 삭제 보존일보다 짧을 때 표시한다. 실제 복원 여부는 별도 운영 시험으로 확인한다.
 
 합성 ARM 응답에서 다른 계정의 하위 리소스, 부모 리전 불일치와 하위 조회 전 권한 회수를 거부했다. CORS 원문과 자격증명이 결과에 포함되지 않음을 확인했다. Azure 실계정에서 Blob 생성·복원·권한 거부는 검증 범위에 남아 있다.
+
+### Azure VM의 게스트 보안 설정 조사
+
+`discover-azure-arm`에서 `Microsoft.Compute/virtualMachines`로 등록한 VM 한 대의 선언을 읽는다. 같은 구독·리소스 그룹·VM·리전을 확인하며 구독 전체를 탐색하거나 게스트에 접속하지 않는다. 요청은 등록된 VM의 ARM GET 한 건이다. [Azure Virtual Machines Get](https://learn.microsoft.com/en-us/rest/api/compute/virtual-machines/get?view=rest-compute-2025-04-01)
+
+결과에는 OS 유형, Trusted Launch 또는 Confidential VM 구성, Secure Boot·vTPM·호스트 암호화, 관리 신원 유형, Linux 비밀번호 인증 비활성화 및 VM Agent 요청 여부를 담는다. 신원 ID·관리자 정보·공개키·디스크 경로는 응답에서 제외한다. 누락된 선언이나 지원 범위 밖 조합은 미확인으로 기록한다. 게스트에서의 실제 접속 거부와 키 검증, 네트워크 분리, 복구는 운영 인수에서 시험한다.
+
+Azure ARM의 합성 응답으로 이 동작을 확인했다. Azure 인벤토리·공개 단가 단위 시험 57개가 통과했다. 이번 시험에서는 Azure에 자원을 생성하거나 실제 VM을 조회하지 않았다.
