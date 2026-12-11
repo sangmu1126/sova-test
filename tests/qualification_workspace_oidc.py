@@ -5,7 +5,9 @@ Only an explicitly supplied, cached image is accepted. No shared container,
 realm, account, kubeconfig or cloud resource is changed.
 """
 
+import base64
 from contextlib import contextmanager
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -162,6 +164,33 @@ def identity_provider(h, *, startup_seconds=100, security_roles=False):
             report["administrator_token_cached_with_server_expiry"] = True
         report["dedicated_security_roles"] = security_roles
         issuer = origin + "/realms/" + realm
+        if imported:
+            # Discovery can respond while the account form is still starting.
+            # Probe rendering only. The browser independently performs both
+            # credential submissions and the actual token exchange.
+            probe = {
+                "client_id": CLIENT, "redirect_uri": h.origin + "/workspace/callback",
+                "response_type": "code", "scope": "openid", "state": secrets.token_urlsafe(24),
+                "nonce": secrets.token_urlsafe(24), "code_challenge_method": "S256",
+                "code_challenge": base64.urlsafe_b64encode(
+                    sha256(secrets.token_urlsafe(32).encode()).digest(),
+                ).decode().rstrip("="),
+            }
+            report["authorization_form_ready"] = False
+            with httpx.Client(timeout=3, trust_env=False, follow_redirects=False) as client:
+                while time.monotonic() < deadline:
+                    try:
+                        response = client.get(issuer + "/protocol/openid-connect/auth", params=probe)
+                        if (response.status_code == 200 and "text/html" in response.headers.get("content-type", "")
+                                and 'id="username"' in response.text):
+                            report["authorization_form_ready"] = True
+                            report["authorization_form_ready_seconds"] = round(time.monotonic() - started, 3)
+                            break
+                    except httpx.TransportError:
+                        pass
+                    time.sleep(0.5)
+            if not report["authorization_form_ready"]:
+                raise RuntimeError("Run-owned Keycloak authorization form did not become ready")
         h.environment.update(SOVA_OIDC_ISSUER=issuer,
             SOVA_OIDC_JWKS_URL=issuer + "/protocol/openid-connect/certs",
             SOVA_CONSOLE_ROOT=str(Path(__file__).resolve().parents[1] / "console/dist"),

@@ -11,7 +11,7 @@ if (metadata.version !== "1.56.1") throw new Error("Pinned browser driver requir
 const { chromium } = await import(pathToFileURL(join(c.tools, "node_modules/playwright-core/index.mjs")));
 const browser = await chromium.launch({ executablePath: c.executable, headless: true,
   args: ["--disable-background-networking"] });
-const requests = [], errors = [], contexts = [];
+const requests = [], errors = [], transport = [], contexts = [];
 let pkce = 0, tokenExchanges = 0, operatorAuthorization = "", selfApprovalStatus = null;
 async function phase(name) {
   await writeFile(join(c.directory, "phase.json"), JSON.stringify({ phase: name, at: new Date().toISOString() }), { mode: 0o600 });
@@ -41,6 +41,13 @@ async function context() {
       const url = new URL(response.url());
       if (url.origin === c.origin && url.pathname.startsWith("/v1/"))
         requests.push({ method: response.request().method(), path: url.pathname, status: response.status() });
+    });
+    page.on("requestfailed", request => {
+      if (!request.isNavigationRequest() || transport.length >= 20) return;
+      const url = new URL(request.url());
+      const service = url.origin === c.idpOrigin ? "identity" : url.origin === c.origin ? "console" : "external";
+      const code = request.failure()?.errorText;
+      transport.push({ service, code: /^net::ERR_[A-Z0-9_]{1,60}$/.test(code ?? "") ? code : "unknown" });
     });
   });
   return context;
@@ -240,6 +247,7 @@ try {
     plan_id: finalPlan.plan_id, unit_digest: finalAdmission.unit_digest,
     independent_subjects: c.users.planner.subject !== c.users.approver.subject, requests }));
 } catch (error) {
+  await writeFile(join(c.directory, "navigation-failures.json"), JSON.stringify(transport), { mode: 0o600 });
   for (let i = 0; i < contexts.length; i++) {
     const pages = contexts[i].pages();
     for (let j = 0; j < pages.length; j++) {

@@ -464,6 +464,7 @@ def main(argv=None):
             identity = json.loads((output / f"workspace-user-journey-{args.journey_case}-identity.json").read_text())
             report["passed"] = (journey["browser"].get("plan_workload_map_visible") is True
                                 and identity["run_id"].startswith("sova-journey-oidc-")
+                                and identity.get("authorization_form_ready") is True
                                 and identity["container_removed"] and identity["network_removed"])
         if args.suite == "ai-upgrade":
             evidence = output / "ai-dispatch-schema-upgrade.json"
