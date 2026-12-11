@@ -275,22 +275,26 @@ def verify_agent_during_expiry(cipher, token, identity, content, ciphertext, *, 
     if not raw_seconds:
         return
     seconds = int(raw_seconds)
+    interval = int(os.environ.get("SOVA_TEST_AGENT_SOAK_INTERVAL", "12"))
     path = Path(os.environ["SOVA_TEST_AGENT_SOAK_REPORT"])
-    if not 45 <= seconds <= 28800 or not path.is_absolute() or path.exists():
-        pytest.fail("Bounded native Agent run duration and a fresh absolute report path required")
+    if not 45 <= seconds <= 28800 or not 1 <= interval <= 12 or not path.is_absolute() or path.exists():
+        pytest.fail("Bounded native Agent duration, interval and a fresh absolute report path required")
     began = time.monotonic()
     previous = token.read_bytes()
     rounds = changes = unavailable = 0
     failures, reasons = {}, {}
+    failure_samples = []
     last_round = began
     max_probe_gap = 0.0
     state = "running"
 
     def record():
-        result = {"state": state, "planned_seconds": seconds, "elapsed_seconds": int(time.monotonic() - began),
+        result = {"state": state, "planned_seconds": seconds, "probe_interval_seconds": interval,
+                  "elapsed_seconds": int(time.monotonic() - began),
                   "successful_rounds": rounds, "unavailable_rounds": unavailable, "credential_changes_observed": changes,
                   "s3_attachment_rounds": check_objects is not None, "unavailable_by_step": failures,
-                  "unavailable_reasons_by_step": reasons,
+                  "unavailable_reasons_by_step": reasons, "failure_samples": failure_samples,
+                  "failure_samples_truncated": unavailable > len(failure_samples),
                   "maximum_probe_gap_seconds": round(max_probe_gap, 3)}
         temporary = path.with_suffix(".tmp")
         with temporary.open("x", encoding="utf-8") as output:
@@ -305,6 +309,7 @@ def verify_agent_during_expiry(cipher, token, identity, content, ciphertext, *, 
             max_probe_gap = max(max_probe_gap, observed - last_round)
             last_round = observed
             step = "agent_token_read"
+            current = None
             try:
                 current = token.read_bytes()
                 if current != previous:
@@ -324,10 +329,20 @@ def verify_agent_during_expiry(cipher, token, identity, content, ciphertext, *, 
                 reason = unavailable_reason(exc)
                 observed_reasons = reasons.setdefault(step, {})
                 observed_reasons[reason] = observed_reasons.get(reason, 0) + 1
+                if len(failure_samples) < 128:
+                    changed = None
+                    if current is not None:
+                        try:
+                            changed = token.read_bytes() != current
+                        except OSError:
+                            pass
+                    failure_samples.append({"elapsed_seconds": round(time.monotonic() - began, 3),
+                                            "stage": step, "reason": reason,
+                                            "credential_file_changed_since_round_begin": changed})
             record()
             remaining = began + seconds - time.monotonic()
             if remaining > 0:
-                time.sleep(min(12, remaining))
+                time.sleep(min(interval, remaining))
         max_probe_gap = max(max_probe_gap, time.monotonic() - last_round)
         assert changes >= 1 and unavailable == 0
         assert max_probe_gap <= 30, "Agent soak has an unobserved interval"
