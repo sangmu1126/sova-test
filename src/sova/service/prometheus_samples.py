@@ -4,7 +4,6 @@ import asyncio
 from datetime import timedelta
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -93,6 +92,8 @@ def _rows(document):
     data = document.get("data") if type(document) is dict and document.get("status") == "success" else None
     if type(data) is not dict or data.get("resultType") != "vector":
         raise ContractError("Expected a bounded metrics vector")
+    if document.get("warnings", []) != [] or document.get("infos", []) != []:
+        raise ContractError("Annotated metrics response cannot establish a complete observation")
     series = data.get("result")
     if type(series) is not list or len(series) > 16 + len(HEALTH_ALERTS) + 2:
         raise ContractError("Metrics vector exceeds per-workload limit")
@@ -106,7 +107,7 @@ def _row_sample(row, labels, requested_at):
     if any(metric.get(key) != expected for key, expected in labels.items()):
         raise ContractError("Metric scope or deployment differs")
     if (type(value) is not list or len(value) != 2 or type(value[0]) not in (int, float)
-            or not math.isfinite(value[0]) or abs(value[0] - requested_at) > 0.01 or type(value[1]) is not str):
+            or not requested_at - 0.01 <= value[0] <= requested_at + 0.01 or type(value[1]) is not str):
         raise ContractError("Invalid sampled metric value")
     return metric, value[1]
 

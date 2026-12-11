@@ -74,8 +74,10 @@ def test_scope_mismatch_and_duplicate_series_cannot_claim_counts():
     crossed["metric"]["sova_tenant_id"] = "other"
     stale = sample()
     stale["value"][0] -= 5
+    distant = sample()
+    distant["value"][0] = 10 ** 320
     for raw in (vector(crossed), vector(sample(), sample()), vector(stale),
-                vector(sample("200", "0.5")), vector(sample("000")), vector(sample("200", "inf"))):
+                vector(distant), vector(sample("200", "0.5")), vector(sample("000")), vector(sample("200", "inf"))):
         with pytest.raises(ContractError):
             _series(raw, LABELS, NOW.timestamp())
 
@@ -109,7 +111,15 @@ def test_metrics_transport_loads_private_certificate_and_key_from_verified_files
         _context(spec)
 
 
-def test_both_environments_share_one_query_time_and_a_slow_peer_cannot_hide_the_other(monkeypatch):
+@pytest.mark.parametrize("annotation", [
+    None,
+    {"warnings": ["store timeout"]},
+    {"infos": ["series skipped"]},
+    {"warnings": None},
+])
+def test_both_environments_share_one_query_time_and_an_unverified_peer_cannot_hide_the_other(
+    monkeypatch, annotation,
+):
     from sova.service import prometheus_samples
 
     monkeypatch.setattr(prometheus_samples, "check_metrics_backend", lambda _: None)
@@ -125,7 +135,14 @@ def test_both_environments_share_one_query_time_and_a_slow_peer_cannot_hide_the_
         query = request.url.params["query"]
         if 'sova_environment_id="source"' in query:
             await asyncio.wait_for(ready.wait(), .5)
-            return httpx.Response(503)
+            if annotation is None:
+                return httpx.Response(503)
+            # An evaluation marker and a successful counter can still arrive
+            # with an incomplete alert vector.
+            evaluator = {"metric": LABELS | {"__name__": "sova_health_alert_evaluation"},
+                         "value": [NOW.timestamp(), "1"]}
+            raw = vector(sample(), evaluator) | annotation
+            return httpx.Response(200, stream=httpx.ByteStream(json.dumps(raw).encode()))
         assert 'sova_environment_id="target"' in query
         ready.set()
         row = sample() | {"metric": sample()["metric"] | {"sova_environment_id": "target"}}
@@ -138,5 +155,7 @@ def test_both_environments_share_one_query_time_and_a_slow_peer_cannot_hide_the_
     }, clock=lambda: NOW, transport=httpx.MockTransport(backend))
     assert ready.is_set() and requests == [NOW.timestamp()] * 2
     assert [row["status"] for row in report["workloads"]] == ["unavailable", "observed", "expired"]
+    assert report["workloads"][0]["counts"] == []
+    assert report["workloads"][0]["alerts"] == {"evaluation": "unverified", "active": []}
     assert report["workloads"][1]["counts"] == [{"http_status": 200, "sampled_count": 1}]
     assert report["valid_until"] == (NOW + timedelta(seconds=12)).isoformat()
