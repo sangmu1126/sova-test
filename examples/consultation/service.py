@@ -6,7 +6,8 @@ executes schema migrations, invents an AI summary or exposes an admin endpoint.
 
 import asyncio
 from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import copy_context
 from dataclasses import asdict
 import hashlib
 from http.cookies import SimpleCookie, CookieError
@@ -30,6 +31,7 @@ from .telemetry import configured_telemetry
 
 
 BODY_READ_SECONDS = 10
+ATTACHMENT_CONCURRENCY = 4
 
 
 class TooLarge(AppError):
@@ -40,6 +42,11 @@ class TooLarge(AppError):
 class BodyTimeout(AppError):
     status = 408
     code = "body_timeout"
+
+
+class AttachmentCapacity(AppError):
+    status = 503
+    code = "attachment_capacity"
 
 
 async def body_bytes(request, maximum):
@@ -199,6 +206,37 @@ def create_app(
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.store, app.state.telemetry = store, telemetry
     login_attempts, login_lock = deque(maxlen=64), threading.Lock()
+    attachment_slots = threading.BoundedSemaphore(ATTACHMENT_CONCURRENCY)
+
+    @contextmanager
+    def attachment_slot():
+        if not attachment_slots.acquire(blocking=False):
+            raise AttachmentCapacity()
+        submitted = False
+
+        def start(function, *args):
+            nonlocal submitted
+            if submitted:
+                raise RuntimeError("Attachment slot is already in use")
+
+            def work():
+                try:
+                    return function(*args)
+                finally:
+                    attachment_slots.release()
+
+            future = asyncio.get_running_loop().run_in_executor(None, copy_context().run, work)
+            submitted = True
+            # A disconnected caller can stop waiting. The storage operation
+            # and its permit still belong to the thread until it actually ends.
+            future.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            return asyncio.shield(future)
+
+        try:
+            yield start
+        finally:
+            if not submitted:
+                attachment_slots.release()
 
     @app.exception_handler(AppError)
     async def rejected(_request, exc):
@@ -366,20 +404,13 @@ def create_app(
         current = await asyncio.to_thread(actor, request)
         if request.headers.get("content-type") != "application/octet-stream":
             raise AppError()
-        content = await body_bytes(request, 1048576)
-        # Keep the known writer gate across storage I/O and metadata commit.
-        result = await traced(
-            request,
-            "/api/rooms/{room_id}/attachments",
-            store.upload_attachment,
-            current,
-            room_id,
-            attachment_id,
-            attachment_filename(request.headers),
-            content,
-            objects.put,
-        )
-        return result
+        with attachment_slot() as start:
+            content = await body_bytes(request, 1048576)
+            # Keep the writer gate across storage I/O and metadata commit.
+            return await start(
+                store.upload_attachment, current, room_id, attachment_id,
+                attachment_filename(request.headers), content, objects.put,
+            )
 
     @app.get("/api/rooms/{room_id}/attachments/{attachment_id}")
     async def download(request: Request, room_id: str, attachment_id: str):
@@ -393,7 +424,8 @@ def create_app(
             attachment_id,
         )
         try:
-            content = await asyncio.to_thread(objects.get, meta["id"])
+            with attachment_slot() as start:
+                content = await start(objects.get, meta["id"])
         except OSError:
             raise ObjectUnavailable() from None
         if (

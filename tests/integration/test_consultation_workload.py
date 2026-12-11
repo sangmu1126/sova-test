@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import ExitStack
 from datetime import timedelta
 import hashlib
-from threading import Event
+from threading import Barrier, Event
 from uuid import uuid4
 
 import psycopg
@@ -19,7 +19,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 from examples.consultation.operator import prepare, set_writes
 from examples.consultation.objects import LocalObjects
-from examples.consultation.service import create_app
+from examples.consultation.service import ATTACHMENT_CONCURRENCY, create_app
 from examples.consultation.storage import ConsultationStore
 from examples.consultation.telemetry import WorkloadTelemetry
 
@@ -123,6 +123,46 @@ def test_customer_room_and_attachment_access_isolation(consultation):
     assert (
         counselor.get(f"/api/rooms/{room}/attachments/{attachment}").content == content
     )
+
+
+def test_attachment_saturation_preserves_messages_and_recovers(consultation, monkeypatch):
+    c = consultation
+    customer, unrelated, _ = c["clients"]
+    room, unrelated_room = (user["room_id"] for user in c["users"][:2])
+    registered = f"/api/rooms/{room}/attachments/{uuid4()}"
+    overflow = f"/api/rooms/{room}/attachments/{uuid4()}"
+    payload, headers = b"synthetic attachment", {"Content-Type": "application/octet-stream",
+                                                 "X-Filename": "statement.txt"}
+    assert customer.put(registered, content=payload, headers=headers).status_code == 200
+
+    local_read = c["objects"].get
+    begun, released = Barrier(ATTACHMENT_CONCURRENCY + 1), Event()
+
+    def blocked_read(key):
+        begun.wait(timeout=5)
+        assert released.wait(10)
+        return local_read(key)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(c["objects"], "get", blocked_read)
+        with ThreadPoolExecutor(max_workers=ATTACHMENT_CONCURRENCY) as pool:
+            admitted = [pool.submit(customer.get, registered) for _ in range(ATTACHMENT_CONCURRENCY)]
+            try:
+                begun.wait(timeout=5)
+                result = customer.put(overflow, content=payload, headers=headers)
+                assert result.status_code == 503 and result.headers["retry-after"] == "2"
+                assert result.json() == {"error": "attachment_capacity"}
+                response = unrelated.post(f"/api/rooms/{unrelated_room}/messages", json={
+                    "client_request_id": str(uuid4()), "content": "available during attachment incident"})
+                assert response.status_code == 200
+                assert unrelated.get(registered).status_code == 403
+                assert customer.get(overflow).status_code == 403
+            finally:
+                released.set()
+            assert all(future.result(timeout=5).content == payload for future in admitted)
+
+    assert customer.put(overflow, content=payload, headers=headers).status_code == 200
+    assert customer.get(overflow).content == payload
 
 
 def test_commit_ack_and_retry_do_not_duplicate_message_or_room_sequence(consultation):

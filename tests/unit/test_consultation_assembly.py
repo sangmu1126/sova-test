@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+from threading import Event
 from unittest.mock import Mock
 
 import pytest
@@ -54,6 +56,54 @@ def test_consultation_never_accepts_a_stalled_or_inconsistent_request_body(monke
         assert store.mock_calls == []
     finally:
         application.state.telemetry.close()
+
+
+def test_cancelled_attachment_request_keeps_its_permit_until_storage_finishes(monkeypatch):
+    from examples.consultation import service
+
+    origin = "http://127.0.0.1:8794"
+    started, release = Event(), Event()
+    content = b"synthetic bytes"
+    store, objects = Mock(environment="source"), Mock()
+    store.attachment.return_value = {"id": "fixture", "filename": "synthetic.txt", "byte_length": len(content),
+                                     "content_digest": hashlib.sha256(content).hexdigest()}
+
+    def slow_read(_):
+        started.set()
+        assert release.wait(5)
+        return content
+
+    objects.get.side_effect = slow_read
+    monkeypatch.setattr(service, "ATTACHMENT_CONCURRENCY", 1)
+    app = service.create_app(store, origin=origin, objects=objects)
+    path = "/api/rooms/demo/attachments/fixture"
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin,
+                                     cookies={"consultation_session": "fixture"},
+                                     headers={"X-Consultation-CSRF": "fixture"}) as client:
+            first = asyncio.create_task(client.get(path))
+            try:
+                assert await asyncio.to_thread(started.wait, 3)
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+                overload = await client.get(path)
+                assert overload.status_code == 503 and overload.headers["retry-after"] == "2"
+                assert overload.json() == {"error": "attachment_capacity"}
+                assert objects.get.call_count == 1
+            finally:
+                release.set()
+
+            async with asyncio.timeout(3):
+                while (recovered := await client.get(path)).status_code == 503:
+                    await asyncio.sleep(0.01)
+            assert recovered.content == content
+
+    try:
+        asyncio.run(run())
+    finally:
+        app.state.telemetry.close()
 
 
 def test_s3_configuration_uses_fixed_owner_key_region_and_bounded_transport(
