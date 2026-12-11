@@ -138,6 +138,8 @@ AWS는 [Price List](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2
 
 승인된 테넌트·앱·환경·워크로드·배포 지문으로 Prometheus 경보 규칙을 생성한다. `/health` 상태 확인의 누적 5xx 표본 증가와 수집 스트림 부재를 각각 평가한다. 콘솔은 같은 범위의 최신 평가 지표가 있을 때만 해당 경보를 확인 중, 발생, 해제로 표시한다. 수신이 불분명하거나 등록이 만료되면 결과를 미확인으로 표시한다.
 
+Prometheus가 성공 응답에 `warnings` 또는 `infos`를 함께 반환하면 원본 지표와 경보가 일부 누락됐을 수 있다. 이 경우 해당 워크로드의 숫자와 경보 해제 표시는 보류한다. 같은 시각에 성공한 다른 워크로드의 관측 결과는 표시한다. [Prometheus HTTP 응답 형식](https://prometheus.io/docs/prometheus/latest/querying/api/)
+
 2026년 12월 7일 두 환경의 등록 읽기 모델과 별도로, 격리 네트워크에서 Prometheus → Alertmanager → HTTPS 수신기 전송을 실제 시험했다. 수신기가 첫 발생 통지를 HTTP 503으로 응답하면서 재전송이 일어났고, 두 번째 통지와 해제 통지는 HTTP 204로 기록됐다. 올바르지 않은 송신자와 인증서 없는 요청을 거부했다. Prometheus의 정확한 범위에서 대기·발생 상태를 조회했고, 발생 해제 시 별개의 수집 누락은 확인 중으로 그대로 남았다. 두 구성 요소와 시험 수신기, 전용 브리지를 제거했다.
 
 입력은 시험용 OTLP 표본이고 수신기는 격리된 전용 프로세스다. 실제 운영 담당자 전달·온콜 정책·HA는 아직 실환경 인수 범위다. 원문은 `local-dev-records/sova-alerting-20261207/trial-d`에 있다. [배포 구성](../../deploy/observability/metrics/README.md)
