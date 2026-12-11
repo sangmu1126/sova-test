@@ -11,6 +11,7 @@ each of them, ``revoke`` is what the customer does with its own tools, and
 import base64
 import json
 import os
+import re
 import shlex
 import secrets
 import subprocess
@@ -42,13 +43,16 @@ def postgres_exec():
 
 def app_deployment(version, *, secret, key):
     """An application that reads its API key from ``secret`` at start."""
+    image = os.environ.get("SOVA_TEST_PLATFORM_EXIT_APP_IMAGE", IMAGE)
+    if image != IMAGE and not re.fullmatch(r"sova-qualification\.local/platform-exit:[a-f0-9]{12}", image):
+        raise ValueError("An exact local platform-exit image reference is required")
     return {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "orders-app"},
             "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "orders"}},
                      "template": {"metadata": {"labels": {"app": "orders"},
                                                "annotations": {"version": version}},
                                   "spec": {"terminationGracePeriodSeconds": 0, "containers": [{
-                                      "name": "app", "image": IMAGE,
-                                      "imagePullPolicy": "IfNotPresent",
+                                      "name": "app", "image": image,
+                                      "imagePullPolicy": "IfNotPresent" if image == IMAGE else "Never",
                                       "command": ["sh", "-c", "sleep 3600"],
                                       "env": [{"name": "API_KEY", "valueFrom": {
                                           "secretKeyRef": {"name": secret, "key": key}}}]}]}}}}

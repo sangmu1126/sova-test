@@ -9,6 +9,7 @@ import json
 import os
 import platform
 import re
+import shlex
 from pathlib import Path
 import signal
 import socket
@@ -214,7 +215,7 @@ def main(argv=None):
     parser.add_argument("--profile", choices=("moderate", "high"), default="high")
     parser.add_argument("--suite",
                         choices=("intake", "intake-status", "authority", "journey", "ai-upgrade", "ai-model",
-                                 "core", "scanned-runtime", "platform-sessions"),
+                                 "core", "scanned-runtime", "platform-sessions", "platform-exit"),
                         default="intake")
     parser.add_argument("--split-status-pool", action="store_true",
                         help="Reserve four admission and four status connections instead of sharing eight")
@@ -246,6 +247,23 @@ def main(argv=None):
     elif args.suite == "platform-sessions":
         tests, selector = ("tests/integration/test_postgres_platform_sessions.py",
                            "tests/unit/test_platform_lockout.py"), None
+    elif args.suite == "platform-exit":
+        tests, selector, suite_timeout = ("tests/integration/test_platform_exit.py",), None, 660
+        keys = ("SOVA_TEST_KUBECONFIG", "SOVA_TEST_KUBE_CONTEXT", "SOVA_TEST_KEYCLOAK_URLS",
+                "SOVA_TEST_KEYCLOAK_ADMIN", "SOVA_TEST_S3_ENDPOINTS", "SOVA_TEST_S3_ROOT",
+                "SOVA_TEST_S3_WRITERS", "SOVA_TEST_S3_PLATFORM", "SOVA_TEST_PLATFORM_EXIT_APP_IMAGE")
+        suite_env = {key: os.environ.get(key, "") for key in keys}
+        local_context = re.fullmatch(r"kind-sova-exit-([a-f0-9]{12})", suite_env["SOVA_TEST_KUBE_CONTEXT"])
+        local_url = r"http://127\.0\.0\.1:[0-9]{1,5}"
+        if (not all(suite_env.values())
+                or local_context is None
+                or not Path(suite_env["SOVA_TEST_KUBECONFIG"]).is_file()
+                or suite_env["SOVA_TEST_PLATFORM_EXIT_APP_IMAGE"] !=
+                    "sova-qualification.local/platform-exit:" + local_context[1]
+                or not re.fullmatch(f"{local_url},{local_url}", suite_env["SOVA_TEST_KEYCLOAK_URLS"])
+                or not re.fullmatch(local_url, suite_env["SOVA_TEST_S3_ENDPOINTS"])):
+            parser.error("Platform exit requires the run-owned local kind, Keycloak and storage settings")
+        suite_env["SOVA_TEST_POSTGRES_EXEC"] = shlex.join((sys.executable, str(repo / "tests/qualification_pg_tools.py")))
     elif args.suite == "ai-upgrade":
         tests, selector = ("tests/integration/test_ai_dispatch_schema_upgrade.py",), None
     elif args.suite == "ai-model":
@@ -334,8 +352,13 @@ def main(argv=None):
         sources.extend(repo / "tests" / path for path in (
             "postgres_fixtures.py", "security_patch_support.py", "oidc_fixture.py", "ai_quality_samples.py",
         ))
-    if args.suite in ("core", "platform-sessions"):
+    if args.suite in ("core", "platform-sessions", "platform-exit"):
         sources.append(repo / "tests" / "platform_exit_support.py")
+    if args.suite == "platform-exit":
+        sources.extend(repo / "tests" / path for path in (
+            "qualification_pg_tools.py", "postgres_fixtures.py", "postgres_business.py", "kind_support.py",
+            "keycloak_fixtures.py", "s3_fixtures.py",
+        ))
     if args.suite == "scanned-runtime":
         sources.extend(repo / "tests" / path for path in (
             "qualification_kind_scanner.py", "qualification_kind_harbor.py", "qualification_pool.py",
@@ -447,6 +470,14 @@ def main(argv=None):
             report["passed"] = report["passed"] and evidence.is_file()
             if evidence.is_file():
                 report["ai_schema_upgrade_sha256"] = sha256(evidence.read_bytes()).hexdigest()
+        if args.suite == "platform-exit":
+            evidence = output / "customer-operations-after-platform-exit.json"
+            report["passed"] = report["passed"] and evidence.is_file()
+            if evidence.is_file():
+                recorded = json.loads(evidence.read_bytes())
+                report["passed"] = (report["passed"] and recorded["profiles"].get("PLATFORM_EXIT_VERIFIED") == "PASS"
+                                    and recorded["profiles"].get("PROVIDER_EXIT_VERIFIED") == "UNKNOWN")
+                report["platform_exit_sha256"] = sha256(evidence.read_bytes()).hexdigest()
         if args.suite == "ai-model":
             evidence = output / "local-model-dispatch.json"
             report["passed"] = report["passed"] and evidence.is_file()

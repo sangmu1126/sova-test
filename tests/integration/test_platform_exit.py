@@ -15,6 +15,9 @@ customer runs the database's own ``pg_dump``/``pg_restore`` for the backup.
 
 import base64
 from datetime import UTC, datetime, timedelta
+import json
+import os
+from pathlib import Path
 import secrets
 from uuid import uuid4
 
@@ -100,3 +103,11 @@ def test_the_platform_is_locked_out_and_the_customer_operates_alone(
               x["readiness"].assess(x["revision"], x["plan"])["levels"].items()}
     assert levels["PLATFORM_EXIT_VERIFIED"] == "PASS", levels
     assert levels["PROVIDER_EXIT_VERIFIED"] == "UNKNOWN"  # not measured in this test
+    if output := os.environ.get("SOVA_TEST_QUALIFICATION_ARTIFACTS"):
+        destination = Path(output) / "customer-operations-after-platform-exit.json"
+        with destination.open("x") as result:
+            os.fchmod(result.fileno(), 0o600)
+            json.dump({"profiles": levels, "observation": observation,
+                       "fixture": "run-owned kind, PostgreSQL, Keycloak and loopback S3",
+                       "production_qualification_issued": False}, result, indent=2)
+            result.write("\n")
