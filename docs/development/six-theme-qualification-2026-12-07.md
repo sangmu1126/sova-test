@@ -65,3 +65,5 @@ Agent 시험은 토큰 갱신·회수를 서버에서 확인했다. 암호화 �
 기존 개인 GCP 프로젝트의 활성 상태, Compute·IAP 활성화 및 고정 Debian 이미지의 Ready 상태를 읽기 전용으로 확인했다. 원문은 `local-dev-records/sova-personal-gcp-read-only-dec12-4oO6pr`이며 SHA-256은 `140c859da6af4be538ed8b284723891212ae4e719fbe6d7d770d356706553efe`다. 이번 AWS 조회는 사용할 개인 프로필이 확인되지 않아 실행되지 않았다. Azure는 공개 단가만 조회했다. 세 공급자에 새 자원을 만들지 않았다. [공개 단가 증거](../design/observability-cost.md)
 
 복구 작업자·영속 상태·복구 조회 시험 13개가 별도 실제 TLS PostgreSQL에서 통과했다. 실제 원장의 승격 기록, 응답 유실 후 재호출 거부, 검증자 회수 뒤 경로 적용 중단, 열린 보류가 안전 상태로 표시되지 않음을 확인했다. 비교에 쓴 외부 실행·경로는 시험용이다. 전용 DB 시계와 종료·정리도 확인했다. 원문은 `local-dev-records/sova-recovery-authority-dec12-uWZypi`이며 보고서 SHA-256은 `2c15d62abafe112446b086032f4fee1a49a01be1b961c7b63b0fd9f28fe71ac8`다.
+
+`b43115d`로 Chromium·Keycloak·TLS PostgreSQL의 복귀 경로를 다시 실행했다. 신규 쓰기를 포함한 논리 주문 4건이 확정됐고 클라이언트 요청 5번 중 의도한 쓰기 차단 구간의 HTTP 오류가 한 건이었다. 다른 신원으로 승인, 자기 승인 403, 워크로드 지도 표시, 모바일 가로 넘침 없음, DB·IdP 정리를 확인했다. 같은 묶음의 정상 전환과 불명 보류는 첫 로그인 단계에서 실패했으므로 이 실행을 세 경로 통과로 기록하지 않는다. 원문은 `local-dev-records/sova-browser-journeys-dec12-oYsTPl`이며 복귀 보고서 SHA-256은 `274a58fb0f816ebc24d8796dcd3a3cfdc4a10c426e748a0f299c102932c4ba31`다.
