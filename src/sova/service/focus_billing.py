@@ -5,11 +5,13 @@ import csv
 from collections import defaultdict
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, localcontext
+from gzip import GzipFile
 from hashlib import sha256
 from io import StringIO
 import os
 from pathlib import Path
 import re
+from zlib import error as CompressionError
 
 from sova.adapters.kubernetes.https import private_file, private_text
 from sova.domain.contracts import ContractError, canonical_json, digest, identifier, utc
@@ -28,6 +30,7 @@ _LIMIT = 1048576
 _EXPORT_BYTES = 64 * 1048576
 _EXPORT_ROWS = 250_000
 _PROJECTION_FORMAT = "focus-projection-v1"
+_GZIP_FORMAT = "focus-csv-gzip-v1"
 
 
 def _day(value):
@@ -177,25 +180,56 @@ def _checked_lines(source, expected):
         total += len(line)
         if len(line) > 65536 or total > _EXPORT_BYTES:
             raise ContractError("FOCUS source exceeds the offline byte limits")
-        checksum.update(line)
+        if expected is not None:
+            checksum.update(line)
         text = line.decode("utf-8")
         yield text.removeprefix("\ufeff") if first else text
-    if checksum.hexdigest() != expected:
+    if expected is not None and checksum.hexdigest() != expected:
         raise ContractError("FOCUS source checksum changed during projection")
 
 
+class _BoundedArchive:
+    def __init__(self, source):
+        self.source = source
+        self.remaining = _EXPORT_BYTES
+        self.checksum = sha256()
+
+    def read(self, size=-1):
+        if size < 0:
+            size = self.remaining + 1
+        block = self.source.read(min(size, self.remaining + 1))
+        self.remaining -= len(block)
+        if self.remaining < 0:
+            raise ContractError("Compressed FOCUS source exceeds the offline byte limit")
+        self.checksum.update(block)
+        return block
+
+
 def compile_focus_projection(spec, scope):
-    check_focus_billing_registration([spec])
-    if spec.get("format", "focus-csv-v1") != "focus-csv-v1":
+    compressed = type(spec) is dict and spec.get("format") == _GZIP_FORMAT
+    check_focus_billing_registration([spec | {"format": "focus-csv-v1"} if compressed else spec])
+    if not compressed and spec.get("format", "focus-csv-v1") != "focus-csv-v1":
         raise ContractError("FOCUS projection requires an original CSV")
     if type(scope) is not tuple or len(scope) != 2:
         raise ContractError("Exact tenant and application required")
     tenant, application = (identifier(part) for part in scope)
+    expected = spec["file_sha256"]
+
+    def totals(source, pin):
+        rows = csv.reader(_checked_lines(source, pin), strict=True)
+        return _sum_rows(rows, spec, scope, max_rows=_EXPORT_ROWS)
+
     try:
         with private_file(spec["file"]) as source:
-            rows = csv.reader(_checked_lines(source, spec["file_sha256"]), strict=True)
-            count, billed, effective = _sum_rows(rows, spec, scope, max_rows=_EXPORT_ROWS)
-    except (UnicodeError, csv.Error) as error:
+            if compressed:
+                archive = _BoundedArchive(source)
+                with GzipFile(fileobj=archive, mode="rb") as decompressed:
+                    count, billed, effective = totals(decompressed, None)
+                if archive.checksum.hexdigest() != expected:
+                    raise ContractError("Compressed FOCUS source checksum changed during projection")
+            else:
+                count, billed, effective = totals(source, expected)
+    except (UnicodeError, csv.Error, EOFError, CompressionError) as error:
         raise ContractError("Invalid FOCUS source rows") from error
     return {
         "format": _PROJECTION_FORMAT, "binding": _binding(spec), "scope": [tenant, application],

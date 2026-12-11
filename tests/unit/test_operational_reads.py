@@ -254,6 +254,57 @@ def test_focus_projection_streams_large_exports_but_keeps_scope_and_source_pin(f
     assert OperationalReadModels([entry], clock=lambda: NOW).read(*scope)["focus_billing"]["sources"][0]["state"] == "unavailable"
 
 
+@pytest.mark.parametrize("provider,name", [("aws", "Amazon"), ("gcp", "Google Cloud"), ("azure", "Microsoft")])
+def test_offline_focus_gzip_preserves_scope_and_the_exact_compressed_pin(focus_billing, tmp_path, provider, name):
+    from gzip import compress
+    from sova.service.focus_billing import compile_focus_projection
+
+    entry, source = focus_billing
+    scope = ("tenant", "orders")
+    spec = source(provider, name, "USD")
+    plain = compile_focus_projection(spec, scope)
+    archive = tmp_path / "billing.csv.gz"
+    archive.write_bytes(compress(Path(spec["file"]).read_bytes(), mtime=0))
+    archive.chmod(0o600)
+    zipped = spec | {"file": str(archive), "format": "focus-csv-gzip-v1",
+                    "file_sha256": hashlib.sha256(archive.read_bytes()).hexdigest()}
+    projection = compile_focus_projection(zipped, scope)
+    assert projection == plain | {"export_sha256": zipped["file_sha256"]}
+    projected = tmp_path / "safe-totals.json"
+    projected.write_text(json.dumps(projection))
+    projected.chmod(0o600)
+    entry["focus_billing"] = [spec | {"format": "focus-projection-v1", "file": str(projected),
+                                    "file_sha256": hashlib.sha256(projected.read_bytes()).hexdigest()}]
+    view = OperationalReadModels([entry], clock=lambda: NOW).read(*scope)["focus_billing"]["sources"][0]
+    assert view["state"] == "observed" and view["billed_cost"] == plain["billed_cost"]
+
+
+@pytest.mark.parametrize("fault", ["wrong-pin", "truncated", "bad-checksum", "compressed-limit", "decoded-limit"])
+def test_gzip_focus_never_projects_an_incomplete_or_unbounded_source(focus_billing, tmp_path, monkeypatch, fault):
+    from gzip import compress
+    from sova.service import focus_billing as billing
+
+    _, source = focus_billing
+    spec = source("aws", "Amazon", "USD")
+    raw = Path(spec["file"]).read_bytes()
+    data = compress(raw, mtime=0)
+    if fault == "truncated":
+        data = data[:-8]
+    elif fault == "bad-checksum":
+        data = data[:-8] + bytes([data[-8] ^ 1]) + data[-7:]
+    elif fault == "compressed-limit":
+        monkeypatch.setattr(billing, "_EXPORT_BYTES", len(data) - 1)
+    elif fault == "decoded-limit":
+        monkeypatch.setattr(billing, "_EXPORT_BYTES", len(raw) - 1)
+    archive = tmp_path / "billing.csv.gz"
+    archive.write_bytes(data)
+    archive.chmod(0o600)
+    checksum = "a" * 64 if fault == "wrong-pin" else hashlib.sha256(data).hexdigest()
+    spec |= {"file": str(archive), "file_sha256": checksum, "format": "focus-csv-gzip-v1"}
+    with pytest.raises(ContractError):
+        billing.compile_focus_projection(spec, ("tenant", "orders"))
+
+
 @pytest.mark.parametrize("problem", [None, "overlaps", "missing-interval", "changed-interval"])
 def test_focus_charges_use_environment_and_complete_utc_intervals(focus_billing, tmp_path, problem):
     from sova.service.focus_billing import compile_focus_projection
