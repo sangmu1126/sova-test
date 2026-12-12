@@ -182,3 +182,17 @@ ARM64 Versity의 전용 버킷과 실제 TLS OpenBao Agent를 같은 시험에 �
 `165cdd5`부터 S3 TLS 오류에 인증서 검증 실패와 TLS 연결 종료를 각 코드로 남긴다. 최초 회귀에서는 SDK가 별도 유형으로 감싼 호스트명 불일치를 구분하지 못했다. 해당 유형을 추가한 뒤 실제 로컬 저장소에서 주소와 인증서가 맞지 않는 읽기를 구분했고, TLS PostgreSQL·OpenBao·Versity 시험 5개와 SDK 단위 시험 42개가 통과했다. 앱의 첨부 오류는 HTTP 503으로 전달된다. 앞선 45분 시험의 TLS 오류는 상세 원인 미확인으로 보존한다. 원문은 `local-dev-records/sova-attachment-relay-dec12-7HhI45/tls-verified`이며 실행 보고서 SHA-256은 `04d3be7cb7e5b4cc6b71712137f51ef66467e6650a0a4a7cfd2f41cb5fee73fa`다.
 
 관련 시험 3개가 통과했고 DB·Versity 컨테이너·볼륨을 정리했다. 원문은 `local-dev-records/sova-encrypted-current-recheck-dec12-oNOwRC/qualification`에 있다. 양방향 보고서의 SHA-256은 `e3199dea44d704127ffc5761420e825f687d74ead3cb06845d36f422baf46e18`이다.
+
+### 12월 13일 저장소 직접 TLS와 첨부 왕복
+
+시험기에 직접 TLS 경로를 추가했다. 전용 Versity에 서버 인증서를 설정하고 루프백 HTTPS 주소와 별도 CA 파일을 등록한다. 애플리케이션과 독립 검사기가 이 CA로 저장소를 검증하며 OpenBao의 클라이언트 인증 경로는 그대로 사용한다. 응답을 의도적으로 바꾸는 시험은 로컬 중계 경로에서 수행한다. 최초 직접 경로 실행에서는 중계의 409 주입을 기대하는 시험 한 건이 실패했다. 그 시험을 경로별로 분리한 뒤 다시 실행했다.
+
+`ffdbda9`의 직접 TLS에서 스토리지 자격 교체, 기존 자격과 별도 CA 거부, 실제 PostgreSQL을 사용한 상담 앱 시험 4개가 통과했다. 별도의 독립 TLS PostgreSQL 두 대에서 순방향·원본 복귀 시험 3개가 통과했다. 이전 첨부 2개와 복귀 첨부 3개를 대조했고, 목적지에서 원본 저장소를 사용할 수 없는 동안에도 첨부를 내려받았다. 테스트 HTTP 클라이언트와 승인용 시험 SQL을 사용했다. 실행 전후 저장소 CA·소스 해시, DB 시계·파일 제거, Versity 컨테이너와 두 볼륨 정리를 확인했다.
+
+원문은 `local-dev-records/sova-native-store-final-dec13-hWFkLi/native`에 있다. 자격 교체와 왕복 실행 보고서의 SHA-256은 각각 `abc62c04fdd1a2026a9244fbe69f3620a12d5f08415e0aae55e616e126a75426`, `81bd31369853d621ba6a7ca4dbd44a7a69cf7d84870550689d38ac7799191655`다. [Versity Gateway TLS 설정](https://github.com/versity/versitygw/wiki/Docker)
+
+### 12월 13일 이전 원장의 버전 보존과 사설 CA
+
+Object Lock은 `Enabled`라고 응답하지만 버전 보관 경로가 빠진 Versity에서는 버전 관리 상태와 쓰기 버전이 모두 없었다. `c63d1af`부터 실제 원장 항목을 추가하기 전에 Object Lock과 버전 보존을 함께 조회한다. 이 환경에서 원장을 추가하려는 호출을 거부하고 독립 조회로 기록이 0건임을 확인했다. 버전 보관 경로가 있는 전용 저장소에서는 기록 1건을 추가한 뒤 버전이 지정된 내용과 잠금을 다시 읽었다. [버킷 버전 관리 API](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketVersioning.html) · [Object Lock 구성 API](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObjectLockConfiguration.html)
+
+`414ccbf`에서 서비스 설정의 `ca_file`을 사용해 사설 HTTPS witness를 연결할 수 있다. 실제 Versity에서 다른 CA로는 연결을 거부하고, 등록한 CA로는 원장 기록을 추가·재조회했다. 원문은 `local-dev-records/sova-object-version-final-dec13-noIZzt`와 `local-dev-records/sova-witness-config-tls-dec13-VmVGZ8/versioned-verified`에 있다. 버전 보존이 빠진 버킷의 관측 SHA-256은 `7abff6d29b013572a65c5837b5bd8277ac0e384babc519cc0fe238e44833074e`, 서비스 설정의 CA 검증은 `ea5fb652041d42db59b124315fe754d8552d5e6c2ed440029f8075512fbeca42`다. [운영 마운트와 권한](../../deploy/kubernetes/README.md)
