@@ -1156,6 +1156,13 @@ def test_consultation_http_uses_encrypted_destination_and_recovers_after_revocat
     failure = app.get(uri)
     assert failure.status_code == 503
     assert failure.json() == {"error": "object_store_unavailable"}
+    replay = app.put(uri, content=content, headers=headers)
+    assert replay.status_code == 200 and replay.json() == upload.json()
+    assert app.put(uri, content=b"different statement", headers=headers).status_code == 409
+    assert app.put(uri, content=content, headers=headers | {"X-Filename": "other.txt"}).status_code == 409
+    assert neighbor.put(uri, content=content, headers=headers).status_code == 403
+    with gateway.get_object(Bucket=bucket, Key=f"{PREFIX}/{attachment}")["Body"] as stored:
+        assert stored.read() == value
 
     new_id = str(uuid4())
     new_uri = f"/api/rooms/{room}/attachments/{new_id}"

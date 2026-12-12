@@ -289,7 +289,8 @@ def main(argv=None):
         if args.suite == "attachment-rotation":
             tests = ("tests/integration/test_onprem_object_encryption.py",)
             selector, suite_timeout = ("storage_credentials_rotate_without_restarting or "
-                                       "consultation_attachment_api_remains_usable"), 420
+                                       "consultation_attachment_api_remains_usable or "
+                                       "consultation_http_uses_encrypted_destination"), 420
         else:
             tests, selector, suite_timeout = ("tests/integration/test_consultation_data_transition.py",), None, 420
     elif args.suite == "ai-transport":
@@ -461,9 +462,9 @@ def main(argv=None):
         report["openbao_sha256"] = args.openbao_sha256
         sources.extend(repo / path for path in (
             "tests/integration/test_consultation_workload.py", "tests/postgres_fixtures.py", "tests/s3_fixtures.py",
-            "examples/consultation/onprem_objects.py", "examples/consultation/private_files.py",
-            "examples/consultation/service.py", "examples/consultation/storage.py",
+            "examples/consultation/schema.sql",
         ))
+        sources.extend(sorted((repo / "examples/consultation").glob("*.py")))
     if args.suite == "consultation":
         sources.extend(sorted((repo / "examples/consultation").glob("*.py")))
         sources.append(repo / "tests/postgres_fixtures.py")
@@ -636,6 +637,8 @@ def main(argv=None):
             report["passed"] = report["passed"] and evidence.is_file()
             if evidence.is_file():
                 report["ai_schema_upgrade_sha256"] = sha256(evidence.read_bytes()).hexdigest()
+        if args.suite == "attachment-rotation":
+            report["passed"] = report["passed"] and counts["tests"] == 3 and counts["skipped"] == 0
         if args.suite == "platform-exit":
             evidence = output / "customer-operations-after-platform-exit.json"
             report["passed"] = report["passed"] and evidence.is_file()

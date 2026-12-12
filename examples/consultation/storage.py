@@ -294,9 +294,10 @@ class ConsultationStore:
 
     def prepare_attachment(self, actor, room_id, attachment_id, filename, content):
         with self.connect() as conn:
-            return self._prepare_attachment(
+            result, _ = self._prepare_attachment(
                 conn, actor, room_id, attachment_id, filename, content
             )
+            return result
 
     def finish_attachment(self, actor, room_id, attachment_id):
         with self.connect() as conn:
@@ -312,11 +313,14 @@ class ConsultationStore:
         if the DB connection dies while a storage request is still in flight.
         """
         with self.connect() as conn:
-            result = self._prepare_attachment(
+            result, state = self._prepare_attachment(
                 conn, actor, room_id, attachment_id, filename, content
             )
-            put_object(result["id"], content)
-            self._finish_attachment(conn, actor, room_id, result["id"])
+            if state == "prepared":
+                put_object(result["id"], content)
+                self._finish_attachment(conn, actor, room_id, result["id"])
+            elif state != "ready":
+                raise Conflict()
         return result
 
     def _prepare_attachment(
@@ -337,7 +341,7 @@ class ConsultationStore:
         self.room(conn, actor, room_id, lock=True)
         prior = self.query(
             conn,
-            "SELECT room_id,author_id,content_digest,filename FROM {schema}.attachments WHERE attachment_id=%s",
+            "SELECT room_id,author_id,content_digest,filename,state FROM {schema}.attachments WHERE attachment_id=%s",
             (attachment_id,),
         ).fetchone()
         if prior:
@@ -361,7 +365,7 @@ class ConsultationStore:
                     len(content),
                 ),
             )
-        return {"id": attachment_id, "content_digest": fingerprint}
+        return {"id": attachment_id, "content_digest": fingerprint}, prior[4] if prior else "prepared"
 
     def _finish_attachment(self, conn, actor, room_id, attachment_id):
         self.write_gate(conn)

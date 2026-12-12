@@ -290,6 +290,10 @@ def test_pause_drains_attachment_storage_and_metadata_commit(consultation):
         store.upload_attachment(
             actor, room, str(uuid4()), "blocked", b"no", lambda *_: called.append(True)
         )
+    with pytest.raises(WritesPaused):
+        store.upload_attachment(
+            actor, room, attachment, "file.txt", b"drained data", lambda *_: called.append(True)
+        )
     assert called == []
 
 
