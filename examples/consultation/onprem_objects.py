@@ -14,7 +14,7 @@ import ssl
 from threading import Lock
 from urllib.parse import urlsplit
 
-from .objects import ObjectUnavailable, object_id
+from .objects import ObjectUnavailable, conditional_write_can_be_reconciled, object_id
 from .private_files import private_file, private_text
 from .storage import AppError, Conflict
 
@@ -321,7 +321,7 @@ class OnPremS3Objects:
             status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
             if status == 403 or code in {"403", "AccessDenied"}:
                 raise ObjectUnavailable("s3_write_denied") from None
-            if code not in {"PreconditionFailed", "412"} and status not in {500, 502, 503, 504}:
+            if not conditional_write_can_be_reconciled(exc.response):
                 raise ObjectUnavailable("s3_write_unavailable") from None
         except (ConnectionClosedError, ReadTimeoutError):
             pass  # The object server may have committed the PUT before the response was lost.

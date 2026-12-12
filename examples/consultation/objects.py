@@ -1,6 +1,7 @@
 """Opaque attachment keys. Authorization is checked before any object lookup."""
 
 import base64
+from contextlib import closing
 import hashlib
 import os
 import re
@@ -22,6 +23,19 @@ def object_id(value):
         return str(UUID(str(value)))
     except (ValueError, TypeError, AttributeError) as exc:
         raise AppError() from exc
+
+
+def conditional_write_can_be_reconciled(response):
+    """Allow a readback only for known conditional or ambiguous write results."""
+    code = response.get("Error", {}).get("Code")
+    status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    if status in (401, 403) or code in {"AccessDenied", "403"}:
+        return False
+    return (
+        (status in (None, 412) and code in {"PreconditionFailed", "412"})
+        or (status == 409 and code == "ConditionalRequestConflict")
+        or status in {500, 502, 503, 504}
+    )
 
 
 class LocalObjects:
@@ -100,7 +114,7 @@ class S3Objects:
         self.client.close()
 
     def put(self, key, content):
-        from botocore.exceptions import ClientError, BotoCoreError
+        from botocore.exceptions import BotoCoreError, ClientError, ConnectionClosedError, ReadTimeoutError
 
         if type(content) is not bytes or not 1 <= len(content) <= 1048576:
             raise AppError()
@@ -120,12 +134,17 @@ class S3Objects:
                 ).decode("ascii"),
             )
         except ClientError as exc:
-            if exc.response["Error"]["Code"] not in {"PreconditionFailed", "412"}:
-                raise ObjectUnavailable() from exc
-            if self.get(key) != content:
-                raise Conflict() from exc
-        except BotoCoreError as exc:
-            raise ObjectUnavailable() from exc
+            if not conditional_write_can_be_reconciled(exc.response):
+                raise ObjectUnavailable() from None
+        except (ConnectionClosedError, ReadTimeoutError):
+            pass  # The upload may have committed before the response was lost.
+        except BotoCoreError:
+            raise ObjectUnavailable() from None
+        else:
+            return
+
+        if not hmac.compare_digest(self.get(key), content):
+            raise Conflict()
 
     def get(self, key):
         from botocore.exceptions import ClientError, BotoCoreError
@@ -137,22 +156,21 @@ class S3Objects:
                 Key=self.prefix + "/" + object_id(key),
                 ChecksumMode="ENABLED",
             )
-        except (ClientError, BotoCoreError) as exc:
-            raise ObjectUnavailable() from exc
-        try:
-            if (
-                response.get("ServerSideEncryption") != "aws:kms"
-                or response.get("SSEKMSKeyId") != self.kms_key_id
-                or type(response.get("ContentLength")) is not int
-                or not 1 <= response["ContentLength"] <= 1048576
-            ):
-                raise ObjectUnavailable()
-            data = response["Body"].read(1048577)
-            checksum = base64.b64encode(hashlib.sha256(data).digest()).decode("ascii")
-            if len(data) != response["ContentLength"] or not hmac.compare_digest(
-                checksum, response.get("ChecksumSHA256", "")
-            ):
-                raise ObjectUnavailable()
-            return data
-        finally:
-            response["Body"].close()
+            with closing(response["Body"]) as body:
+                length, expected = response.get("ContentLength"), response.get("ChecksumSHA256")
+                if (
+                    response.get("ServerSideEncryption") != "aws:kms"
+                    or response.get("SSEKMSKeyId") != self.kms_key_id
+                    or type(length) is not int
+                    or not 1 <= length <= 1048576
+                    or type(expected) is not str
+                    or not expected.isascii()
+                ):
+                    raise ObjectUnavailable()
+                data = body.read(1048577)
+                checksum = base64.b64encode(hashlib.sha256(data).digest()).decode("ascii")
+                if len(data) != length or not hmac.compare_digest(checksum, expected):
+                    raise ObjectUnavailable()
+                return data
+        except (ClientError, BotoCoreError, OSError, AttributeError, KeyError, TypeError):
+            raise ObjectUnavailable() from None

@@ -954,6 +954,43 @@ def test_real_immutable_attachment_survives_unavailable_write_readback(protected
     assert objects.get(attachment) == content
 
 
+def test_conditional_conflict_only_reads_the_existing_real_encrypted_attachment(protected_store, monkeypatch):
+    objects, root, bucket = protected_store
+    attachment, content = str(uuid4()), b"owned immutable attachment"
+    objects.put(attachment, content)
+    location = {"Bucket": bucket, "Key": f"{PREFIX}/{attachment}"}
+    with root.get_object(**location)["Body"] as body:
+        ciphertext = body.read()
+    calls = []
+    read = Relay.do_GET
+
+    def conditional_conflict(handler):
+        calls.append(handler.command)
+        assert handler.headers["If-None-Match"] == "*"
+        handler.rfile.read(int(handler.headers["Content-Length"]))
+        body = b"<Error><Code>ConditionalRequestConflict</Code></Error>"
+        handler.send_response(409)
+        handler.send_header("Content-Type", "application/xml")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    def record_read(handler):
+        calls.append(handler.command)
+        return read(handler)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(Relay, "do_PUT", conditional_conflict)
+        fault.setattr(Relay, "do_GET", record_read)
+        objects.put(attachment, content)
+        with pytest.raises(Conflict):
+            objects.put(attachment, b"different content")
+    assert calls == ["PUT", "GET", "PUT", "GET"]
+    with root.get_object(**location)["Body"] as body:
+        assert body.read() == ciphertext
+
+
 def test_real_ciphertext_scope_rotation_and_token_revocation(protected_store, transit):
     objects, root, bucket = protected_store
     endpoint, tls, ca_file, _, token_file, audit, admin, app_token = transit

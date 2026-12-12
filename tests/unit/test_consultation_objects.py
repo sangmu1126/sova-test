@@ -16,6 +16,7 @@ import pytest
 
 from examples.consultation.objects import S3Objects, ObjectUnavailable
 from examples.consultation.onprem_objects import OnPremS3Objects, TransitCipher, _RotatingS3Client
+from examples.consultation.storage import Conflict
 
 ACCOUNT = "111122223333"
 KMS = (
@@ -236,12 +237,57 @@ def test_s3_write_is_owner_scoped_encrypted_checked_and_nonoverwriting(objects):
     assert store.get(key) == data
 
 
+@pytest.mark.parametrize("status,code", [(412, "PreconditionFailed"), (409, "ConditionalRequestConflict"),
+                                        (503, "ServiceUnavailable")])
+def test_s3_uncertain_conditional_write_is_resolved_by_one_verified_read(objects, status, code):
+    store, stub = objects
+    key = str(uuid4())
+    stub.add_client_error("put_object", http_status_code=status, service_error_code=code)
+    stub.add_response("get_object", response(b"already stored"), expected_get(key))
+    store.put(key, b"already stored")
+
+
+@pytest.mark.parametrize("content,found,error", [
+    (b"stored", b"stored", None), (b"different", b"stored", Conflict),
+    (b"stored", None, ObjectUnavailable),
+])
+def test_s3_response_loss_does_not_resend_or_assume_an_upload(objects, monkeypatch, content, found, error):
+    store, stub = objects
+    key = str(uuid4())
+    send = Mock(side_effect=exceptions.ReadTimeoutError(endpoint_url="https://s3.example"))
+    monkeypatch.setattr(store.client, "put_object", send)
+    if found is None:
+        stub.add_client_error("get_object", service_error_code="NoSuchKey", http_status_code=404,
+                              expected_params=expected_get(key))
+    else:
+        stub.add_response("get_object", response(found), expected_get(key))
+    if error is None:
+        store.put(key, content)
+    else:
+        with pytest.raises(error):
+            store.put(key, content)
+    assert send.call_count == 1 and send.call_args.kwargs["IfNoneMatch"] == "*"
+
+
+@pytest.mark.parametrize("status,code", [(403, "AccessDenied"), (409, "OtherConflict"), (503, "AccessDenied")])
+def test_s3_denials_and_other_conflicts_never_start_a_readback(objects, monkeypatch, status, code):
+    store, stub = objects
+    stub.add_client_error("put_object", service_error_code=code, http_status_code=status)
+    read = Mock(side_effect=AssertionError("No readback is permitted"))
+    monkeypatch.setattr(store.client, "get_object", read)
+    with pytest.raises(ObjectUnavailable):
+        store.put(str(uuid4()), b"synthetic")
+    read.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "field,value",
     [
         ("ServerSideEncryption", "AES256"),
         ("SSEKMSKeyId", "different-key"),
         ("ChecksumSHA256", "incorrect"),
+        ("ChecksumSHA256", None),
+        ("ChecksumSHA256", "잘못된 값"),
         ("ContentLength", 2000000),
     ],
 )
@@ -251,11 +297,28 @@ def test_different_encryption_checksum_or_oversize_object_is_not_accepted(
     store, stub = objects
     key = str(uuid4())
     result = response(b"synthetic")
-    result[field] = value
+    if value is None:
+        result.pop(field)
+    else:
+        result[field] = value
     stub.add_response("get_object", result, expected_get(key))
     with pytest.raises(ObjectUnavailable):
         store.get(key)
     assert result["Body"]._raw_stream.closed
+
+
+def test_s3_unfinished_readback_stream_is_unavailable_and_closed(objects):
+    store, stub = objects
+    key = str(uuid4())
+    receipt = response(b"synthetic")
+    wire = Mock()
+    wire.read.side_effect = TimeoutError("private transport detail")
+    receipt["Body"] = StreamingBody(wire, receipt["ContentLength"])
+    stub.add_response("get_object", receipt, expected_get(key))
+    with pytest.raises(ObjectUnavailable) as exc:
+        store.get(key)
+    assert str(exc.value) == ""
+    wire.close.assert_called_once()
 
 
 def test_owner_or_kms_permission_failure_is_generic_and_not_success(objects):
