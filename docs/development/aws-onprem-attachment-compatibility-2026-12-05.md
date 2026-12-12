@@ -25,6 +25,8 @@ RDS, S3, Secrets Manager, Cognito, ECS가 함께 있는 AWS 원본을 차단한 
 
 상담 앱의 AWS 설정은 기존과 같이 정확한 버킷 소유자와 KMS 키 ARN을 요구한다. 로컬 게이트웨이에서 일반 첨부 읽기는 성공했고, 같은 파일을 AWS KMS 전용 설정으로 읽으면 앱이 거부하는 것을 확인했다. 목적지에서 그 보호 수준을 보장하려면 고객 키를 사용하는 대상 저장소의 암호화·키 접근·회전 증거가 별도로 필요하다. [상담 앱 객체 어댑터](../../examples/consultation/objects.py) · [보호 수준 비교 게이트](../protection-parity.md)
 
+AWS 첨부 클라이언트는 등록 리전의 SDK 엔드포인트를 사용한다. 공유 AWS 프로필의 사용자 지정 S3 URL은 읽기·쓰기에 채택하지 않는다. 동일한 합성 프로필로 SDK 기본 구성은 지정 URL을 선택했고 상담 앱 구성은 AWS 서울 리전의 주소를 선택했다. 이 시험은 클라이언트 설정만 비교했으며 네트워크 요청은 발생하지 않았다. [AWS SDK 엔드포인트 설정](https://docs.aws.amazon.com/sdkref/latest/guide/feature-ss-endpoints.html)
+
 ### 쓰기 응답이 불명확할 때의 확인
 
 AWS S3와 온프레미스 S3 어댑터는 조건부 쓰기의 412, 정확한 `ConditionalRequestConflict` 409, 지정된 5xx 또는 응답 유실에 대해 같은 키를 한 번 읽는다. AWS의 확인 읽기는 등록된 버킷 소유자·KMS 키·본문 길이·SHA-256을 검사한다. 온프레미스에서는 암호문의 체크섬을 검사하고 현재 첨부 ID에 결속된 암호문을 OpenBao에서 복호화한다. 확인 결과가 같은 본문이면 접수를 확정하고, 다른 본문이면 충돌로 처리한다. 없거나 읽을 수 없는 파일은 미확정으로 두고 권한 거부는 확인 읽기를 시작하지 않는다. 두 어댑터는 이 처리 중 쓰기 요청을 다시 보내지 않는다. [Amazon S3 PutObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html)

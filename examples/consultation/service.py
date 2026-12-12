@@ -144,6 +144,7 @@ def configured_objects():
             read_timeout=3,
             retries={"total_max_attempts": 1, "mode": "standard"},
             signature_version="s3v4",
+            ignore_configured_endpoint_urls=True,
         ),
     )
     try:

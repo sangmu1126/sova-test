@@ -1,9 +1,11 @@
 """S3 SDK contract doubles; not a claim of real S3/KMS qualification."""
 
 import base64
+from contextlib import closing
 import hashlib
 from io import BytesIO
 import json
+import os
 import ssl
 from unittest.mock import Mock
 from uuid import uuid4
@@ -346,3 +348,30 @@ def test_cross_account_kms_and_mutable_key_alias_registration_rejected(objects):
                 kms_key_id=key,
                 account_id=ACCOUNT,
             )
+
+
+def test_managed_s3_backend_uses_the_region_endpoint_even_with_a_shared_override(tmp_path, monkeypatch):
+    from examples.consultation.service import configured_objects
+
+    config = tmp_path / "aws-config"
+    config.write_text("[profile attachment-test]\nservices = fixture\n[services fixture]\n"
+                      "s3 =\n    endpoint_url = https://storage.fixture.invalid\n")
+    for name in tuple(os.environ):
+        if name.startswith("AWS_ENDPOINT_URL"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    monkeypatch.setenv("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "false")
+    session = boto3.Session(profile_name="attachment-test", aws_access_key_id="fixture-access",
+                            aws_secret_access_key="fixture-secret", region_name="ap-northeast-2")
+    with closing(session.client("s3")) as comparison:
+        assert comparison.meta.endpoint_url == "https://storage.fixture.invalid"
+
+    monkeypatch.setattr(boto3, "client", session.client)
+    for name, value in {
+        "CONSULTATION_OBJECT_BACKEND": "s3", "CONSULTATION_S3_REGION": "ap-northeast-2",
+        "CONSULTATION_S3_BUCKET": "sova-private-fixture", "CONSULTATION_S3_PREFIX": "apps/app-a",
+        "CONSULTATION_S3_KMS_KEY_ARN": KMS, "CONSULTATION_S3_OWNER_ACCOUNT": ACCOUNT,
+    }.items():
+        monkeypatch.setenv(name, value)
+    with closing(configured_objects()) as objects:
+        assert objects.client.meta.endpoint_url == "https://s3.ap-northeast-2.amazonaws.com"
