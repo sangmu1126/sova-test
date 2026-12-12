@@ -3,6 +3,7 @@ mounted files, a worker's owner ID names its pod and process instance, and
 the execution file is checked before any connection is opened."""
 
 import json
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -47,6 +48,32 @@ def test_secrets_are_read_from_mounted_files_never_from_the_environment(tmp_path
     with pytest.raises(ContractError):
         ServiceConfig.from_env(service_env(
             tmp_path, SOVA_DATABASE_URL_FILE=write(tmp_path, "empty", "  \n")))
+
+
+def test_s3_witness_pins_the_registered_private_ca(tmp_path, monkeypatch):
+    client = Mock()
+    monkeypatch.setattr("boto3.client", client)
+    ca = write(tmp_path, "witness-ca.pem", "test registration")
+    settings = {"endpoint": "https://witness.internal:7070", "ca_file": ca}
+    env = service_env(
+        tmp_path, SOVA_WITNESS="s3://witness-fixture",
+        SOVA_WITNESS_S3_FILE=write(tmp_path, "witness.json", json.dumps(settings)),
+    )
+    witness = ServiceConfig.from_env(env).witness_for()("tenant-a")
+    assert witness.client is client.return_value
+    assert client.call_args.kwargs["verify"] == ca
+    assert client.call_args.kwargs["endpoint_url"] == settings["endpoint"]
+    client.reset_mock()
+
+    for invalid in (
+        settings | {"endpoint": "http://witness.internal:7070"},
+        settings | {"ca_file": "relative.pem"},
+        settings | {"ca_file": False},
+    ):
+        write(tmp_path, "witness.json", json.dumps(invalid))
+        with pytest.raises(ContractError, match="Witness private CA"):
+            ServiceConfig.from_env(env).witness_for()
+    client.assert_not_called()
 
 
 def test_the_jwks_is_fetched_over_https_except_for_a_loopback_test_issuer(tmp_path):

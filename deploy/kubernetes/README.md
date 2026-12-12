@@ -12,6 +12,8 @@ replica는 모두 상태가 없다. 등록, 계획, authority, lease, effect led
 
 S3 witness 기록을 추가할 때 버킷의 Object Lock과 버전 보존 설정을 먼저 조회한다. 쓰기 주체에는 지정 버킷의 `s3:GetBucketObjectLockConfiguration`과 `s3:GetBucketVersioning` 읽기 권한이 필요하다. 실제 기록은 반환된 버전으로 다시 읽어 내용과 잠금 기간을 대조한다.
 
+사설 S3 witness는 `https://` 주소와 컨테이너에 마운트한 CA PEM의 절대 경로를 `ca_file`에 지정한다. API와 작업자 모두 같은 신뢰 파일을 사용한다. 연결할 때 서버 인증서와 호스트 이름을 검증한다.
+
 ## 구성
 
 - `base/`: 환경에 무관한 매니페스트. namespace, 이미지, 설정값은 overlay가 정한다.
@@ -28,7 +30,7 @@ git에는 두지 않는다. 값은 파일로 mount되고, 환경 변수에는 �
 |---|---|---|
 | `sova-database` | `runtime-dsn` | runtime role의 연결 문자열 (API, 워커) |
 | | `migration-dsn` | 스키마 소유자의 연결 문자열 (migrate Job만 사용) |
-| `sova-witness` | `config.json` | witness 저장소 설정. `endpoint`, `region`, `addressing_style`, `retention_seconds`, `mode`, 그리고 선택 항목 `access_key_id`·`secret_access_key` |
+| `sova-witness` | `config.json` | witness 저장소 설정. `endpoint`, `region`, `addressing_style`, `retention_seconds`, `mode`, 선택 항목 `access_key_id`·`secret_access_key`·`ca_file` |
 | `sova-worker-evidence` | `key` | 워커 증거 서명 키. Ed25519, 32바이트 hex |
 | `sova-execution` | `execution.json` 등 | 워커 어댑터 카탈로그와 그 파일들. 형식은 `src/sova/service/catalog.py` |
 

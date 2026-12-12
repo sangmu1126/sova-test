@@ -32,6 +32,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+from urllib.parse import urlsplit
 
 from sova.domain.contracts import ContractError
 from sova.service.auth import oidc_url
@@ -132,19 +133,38 @@ class LedgerConfig:
             from sova.adapters.s3_authority_witness import S3ObjectLockAuthorityWitness
 
             s3 = self.witness_s3
-            if set(s3) - {"endpoint", "region", "access_key_id", "secret_access_key",
+            if set(s3) - {"endpoint", "ca_file", "region", "access_key_id", "secret_access_key",
                           "addressing_style", "retention_seconds", "mode"}:
                 raise ContractError("Unknown witness store settings")
+            endpoint = s3.get("endpoint")
+            trust = {}
+            if "ca_file" in s3:
+                ca_file = s3["ca_file"]
+                try:
+                    origin = urlsplit(endpoint if type(endpoint) is str else "")
+                    is_https_origin = (
+                        type(endpoint) is str
+                        and all("!" <= char <= "~" and char != "\\" for char in endpoint)
+                        and origin.scheme == "https" and origin.hostname and origin.username is None
+                        and origin.password is None and origin.path in ("", "/")
+                        and not origin.query and not origin.fragment and origin.port != 0
+                    )
+                except ValueError:
+                    is_https_origin = False
+                if (not is_https_origin or type(ca_file) is not str
+                        or not Path(ca_file).is_absolute() or not Path(ca_file).is_file()):
+                    raise ContractError("Witness private CA requires an HTTPS endpoint and an absolute CA file")
+                trust["verify"] = ca_file
             # Without keys the pod's own workload identity is used (IRSA, Workload Identity).
             keys = ({"aws_access_key_id": s3["access_key_id"],
                      "aws_secret_access_key": s3["secret_access_key"]}
                     if s3.get("access_key_id") else {})
             client = boto3.client(
-                "s3", endpoint_url=s3.get("endpoint"), region_name=s3.get("region", "us-east-1"),
+                "s3", endpoint_url=endpoint, region_name=s3.get("region", "us-east-1"),
                 config=Config(connect_timeout=5, read_timeout=15,
                               retries={"max_attempts": 3, "mode": "standard"},
                               s3={"addressing_style": s3.get("addressing_style", "auto")}),
-                **keys)
+                **keys, **trust)
             bucket = self.witness[len("s3://"):].strip("/")
             return lambda tenant: S3ObjectLockAuthorityWitness(
                 client, bucket, tenant_id=tenant,
