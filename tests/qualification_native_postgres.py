@@ -249,6 +249,7 @@ def main(argv=None):
     intake_clients = args.intake_clients or (2 if args.parallel_intake_clients else 1)
     pg, security_source, pool_source = checked_inputs(args)
     suite_env, identity_owner, suite_timeout = {}, None, 270
+    storage_ca = None
     if args.suite == "intake":
         tests = ("tests/integration/test_order_intake.py",)
         selector = ("logical-independent-servers or status_pool_saturation or pooled_intake_checks "
@@ -278,10 +279,17 @@ def main(argv=None):
                 "SOVA_TEST_OPENBAO_BINARY")
         suite_env = {key: os.environ.get(key, "") for key in keys}
         openbao = Path(suite_env["SOVA_TEST_OPENBAO_BINARY"])
-        if (not all(suite_env.values()) or not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", suite_env[keys[0]])
+        storage_endpoint = re.fullmatch(r"(https?)://127\.0\.0\.1:([0-9]{1,5})", suite_env[keys[0]])
+        if (not all(suite_env.values()) or storage_endpoint is None
+                or not 1 <= int(storage_endpoint[2]) <= 65535
                 or not openbao.is_absolute() or not openbao.is_file()
                 or not re.fullmatch(r"[a-f0-9]{64}", args.openbao_sha256 or "")):
             parser.error("Encrypted attachment tests require a run-owned loopback store and pinned native OpenBao")
+        if storage_endpoint[1] == "https":
+            storage_ca = Path(os.environ.get("SOVA_TEST_S3_CA_FILE", ""))
+            if not storage_ca.is_absolute() or not storage_ca.is_file():
+                parser.error("Direct HTTPS storage requires an absolute SOVA_TEST_S3_CA_FILE")
+            suite_env["SOVA_TEST_S3_CA_FILE"] = str(storage_ca)
         with openbao.open("rb") as executable:
             if file_digest(executable, "sha256").hexdigest() != args.openbao_sha256:
                 parser.error("OpenBao binary differs from the qualification pin")
@@ -420,6 +428,11 @@ def main(argv=None):
         "missing_client_certificate_denied": transport_denials,
     }
     generated = []
+    if args.suite in ("attachment-rotation", "consultation-transition"):
+        report["s3_tls_path"] = "direct" if storage_ca is not None else "relay"
+        if storage_ca is not None:
+            with storage_ca.open("rb") as trust:
+                report["s3_trust_sha256"] = file_digest(trust, "sha256").hexdigest()
     if identity_owner:
         report["identity_owner"] = identity_owner
         with args.browser_executable.open("rb") as executable:
@@ -754,6 +767,14 @@ def main(argv=None):
         if changes or report["source_checkout_mismatches"]:
             report["met_example_budgets"] = False
             report["passed"] = False
+        if storage_ca is not None:
+            try:
+                with storage_ca.open("rb") as trust:
+                    trust_unchanged = file_digest(trust, "sha256").hexdigest() == report["s3_trust_sha256"]
+            except OSError:
+                trust_unchanged = False
+            report["s3_trust_unchanged"] = trust_unchanged
+            report["passed"] = report["passed"] and trust_unchanged
         (output / "run.json").write_text(json.dumps(report, indent=2) + "\n")
     passed = report.get("met_example_budgets") if args.suite == "intake" else report.get("passed")
     return 0 if passed else 1
