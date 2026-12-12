@@ -25,6 +25,12 @@ RDS, S3, Secrets Manager, Cognito, ECS가 함께 있는 AWS 원본을 차단한 
 
 상담 앱의 AWS 설정은 기존과 같이 정확한 버킷 소유자와 KMS 키 ARN을 요구한다. 로컬 게이트웨이에서 일반 첨부 읽기는 성공했고, 같은 파일을 AWS KMS 전용 설정으로 읽으면 앱이 거부하는 것을 확인했다. 목적지에서 그 보호 수준을 보장하려면 고객 키를 사용하는 대상 저장소의 암호화·키 접근·회전 증거가 별도로 필요하다. [상담 앱 객체 어댑터](../../examples/consultation/objects.py) · [보호 수준 비교 게이트](../protection-parity.md)
 
+### 쓰기 응답이 불명확할 때의 확인
+
+AWS S3와 온프레미스 S3 어댑터는 조건부 쓰기의 412, 정확한 `ConditionalRequestConflict` 409, 지정된 5xx 또는 응답 유실에 대해 같은 키를 한 번 읽는다. AWS의 확인 읽기는 등록된 버킷 소유자·KMS 키·본문 길이·SHA-256을 검사한다. 온프레미스에서는 암호문의 체크섬을 검사하고 현재 첨부 ID에 결속된 암호문을 OpenBao에서 복호화한다. 확인 결과가 같은 본문이면 접수를 확정하고, 다른 본문이면 충돌로 처리한다. 없거나 읽을 수 없는 파일은 미확정으로 두고 권한 거부는 확인 읽기를 시작하지 않는다. 두 어댑터는 이 처리 중 쓰기 요청을 다시 보내지 않는다. [Amazon S3 PutObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html)
+
+`1b50c7a`의 SDK 계약 시험 39개를 통과했다. AWS의 응답 유실·충돌·미확정 확인 읽기와 무결성 검사를 합성 응답으로 재현했다. 별도 TLS PostgreSQL·Versity·OpenBao는 실제로 실행했다. 시험 중계기가 지정한 조건부 409를 반환했을 때 같은 내용은 확인 읽기로 확정했고, 다른 내용은 거부했다. 각 시도는 쓰기 1회와 확인 읽기 1회였다. 기존 암호문 바이트, 로컬 시험 4개, 시계, DB·저장소 자원 정리를 확인했다. 원문은 `local-dev-records/sova-attachment-relay-dec12-7HhI45/readback`이며 실행 보고서 SHA-256은 `94cc4b7188b472998048db138cf741270af0a8a49d3f6043186ee7c93c4cb50f`다.
+
 ## 실행
 
 기존 개발용 로컬 게이트웨이에 접속할 수 있는 상태에서 다음과 같이 실행한다.

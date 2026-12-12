@@ -165,4 +165,10 @@ ARM64 Versity의 전용 버킷과 실제 TLS OpenBao Agent를 같은 시험에 �
 
 전용 TLS PostgreSQL·OpenBao·Versity에서 실제 키 서비스 자격을 철회한 뒤 완료 요청 재전송은 HTTP 200, 새 업로드와 이전 첨부 내려받기는 HTTP 503이었다. 재전송 전후 기존 암호문 바이트가 일치했고, 내용·파일명 변경은 409, 다른 상담방 요청은 403이었다. 쓰기 중지 중에는 완료된 요청의 재전송도 거부됐다. 상담 앱 회귀 20개와 암호화·자격 교체 시험 3개가 통과했다. 전용 DB와 S3 컨테이너·볼륨을 제거했다. 원문은 `local-dev-records/sova-attachment-replay-dec12-1bN3EP`이며 상담 회귀와 실제 저장소 실행 보고서의 SHA-256은 각각 `0a99fb9892cffbecd822e1639db4367e7760d5e3c6548614fbc1e07c18b7b3d5`, `9b887f7506caca0495a05177b4b3b8df0328c639165c16a89b9b208ac6fff710`이다.
 
+### 첨부 이전 기한과 사전 복사 결과의 만료
+
+`fbf0822`는 출발지 읽기, 목적지 쓰기, 목적지 확인 읽기를 각각 시작하기 전에 이전 기한을 확인한다. 사전 복사 기록을 쓰는 경우 그 기록의 만료와 실행 기한 중 빠른 시각을 적용한다. 이미 시작한 저장소 요청이 끝난 뒤 기한이 지났으면 다음 요청과 완료 판정을 보류한다. 저장된 파일은 남을 수 있어 후속 실행에서 같은 키·본문을 다시 확인한다. 기존 업무 쓰기 차단은 유지된다.
+
+실제 TLS PostgreSQL과 로컬 첨부 파일을 사용했다. 출발지 읽기가 기한에 끝난 경우 목적지 쓰기 0회, 목적지 쓰기가 기한에 끝난 경우 확인 읽기 0회, 사전 복사 확인 도중 만료된 경우 이전 영수증 미발급을 확인했다. 업무 쓰기 차단을 유지한 상태에서 새 실행은 파일을 정확히 대조했다. 암호화 저장소와 독립 TLS PostgreSQL 두 대의 별도 왕복 시험에서 이전 첨부 2개와 복귀 첨부 3개를 확인했다. 사전 복사 1개와 쓰기 차단 직전의 신규 첨부도 포함됐다. 시험 23개와 왕복 3개, DB 시계, 전용 DB·S3 자원 제거가 통과했다. 원문은 `local-dev-records/sova-attachment-relay-dec12-7HhI45/{deadline,deadline-return/native}`에 있고 각 실행 보고서 SHA-256은 `931c5fac7b61678cae1ad8d4d9ded07b97ae4770d25453bbabf37ed1d3443d26`, `43fd07be9cba92b1fc405340c04c0ec5890e17a27c623a29a819a81c47e84eec`다.
+
 관련 시험 3개가 통과했고 DB·Versity 컨테이너·볼륨을 정리했다. 원문은 `local-dev-records/sova-encrypted-current-recheck-dec12-oNOwRC/qualification`에 있다. 양방향 보고서의 SHA-256은 `e3199dea44d704127ffc5761420e825f687d74ead3cb06845d36f422baf46e18`이다.
