@@ -1,6 +1,7 @@
 """An isolated OpenBao Transit process and the loopback S3 integration fixture."""
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,7 +12,7 @@ from pathlib import Path
 import socket
 import ssl
 import subprocess
-from threading import Thread
+from threading import Event, Thread
 import time
 from datetime import UTC, datetime
 from urllib.parse import urlsplit
@@ -402,6 +403,11 @@ def verify_agent_during_expiry(cipher, token, identity, content, ciphertext, *, 
     last_round = began
     max_probe_gap = 0.0
     state = "running"
+    step = "agent_token_read"
+
+    def observe_stage(stage):
+        nonlocal step
+        step = stage
 
     def record():
         result = {"state": state, "planned_seconds": seconds, "probe_interval_seconds": interval,
@@ -436,8 +442,8 @@ def verify_agent_during_expiry(cipher, token, identity, content, ciphertext, *, 
                 step = "new_ciphertext"
                 assert cipher.decrypt(identity, cipher.encrypt(identity, content)) == content
                 if check_objects is not None:
-                    step = "attachment_roundtrip"
-                    check_objects(rounds)
+                    observe_stage("attachment_prepare")
+                    check_objects(rounds, observe_stage)
                 rounds += 1
             except (ObjectUnavailable, OSError) as exc:
                 unavailable += 1
@@ -544,7 +550,7 @@ def test_native_agent_renews_and_reauthenticates_with_the_registered_leaf(transi
     key_version = 1
     app_rotations = 0
 
-    def check_objects(round_number):
+    def check_objects(round_number, observe_stage):
         nonlocal key_version, app_rotations
         objects, root, bucket = attached
         attachment = str(uuid4())
@@ -555,9 +561,14 @@ def test_native_agent_renews_and_reauthenticates_with_the_registered_leaf(transi
             app_rotations += 1
             app_pair = request.getfixturevalue("transit_client_identity")[2 + app_rotations % 2]
             replace_token(app_client_pem, "".join(path.read_text() for path in app_pair))
+        observe_stage("attachment_write")
         objects.put(attachment, content)
-        assert objects.get(identity) == objects.get(attachment) == content
+        observe_stage("attachment_read_existing")
+        assert objects.get(identity) == content
+        observe_stage("attachment_read_new")
+        assert objects.get(attachment) == content
         if round_number in (0, 15):
+            observe_stage("attachment_ciphertext_inspection")
             with root.get_object(Bucket=bucket, Key=f"{PREFIX}/{attachment}")["Body"] as body:
                 data = body.read()
             assert data.startswith(f"vault:v{key_version}:".encode()) and content not in data
@@ -705,6 +716,24 @@ def test_openbao_kv_rotation_revocation_and_audit(transit):
     assert any(item["request"]["path"] == "auth/token/revoke" for item in receipts)
 
 
+class ThreadedTLSStoreRelay(ThreadingHTTPServer):
+    daemon_threads = False
+
+    def __init__(self, handler, tls):
+        super().__init__(("127.0.0.1", 0), handler)
+        self.socket = tls.wrap_socket(self.socket, server_side=True, do_handshake_on_connect=False)
+
+    def finish_request(self, request, address):
+        # Bound each connection in its own worker so accepting new requests
+        # does not wait for TLS negotiation on a previous connection.
+        request.settimeout(5)
+        try:
+            request.do_handshake()
+        except OSError:
+            return  # The server closes the failed socket before handling any HTTP.
+        super().finish_request(request, address)
+
+
 class Relay(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -778,11 +807,10 @@ def protected_store(s3_stores, transit, monkeypatch, tmp_path, request):
     _, _, ca_file, key_file, token_file, _, _, _ = transit
     root = s3_stores["root"]("target")
     gateway = urlsplit(root.meta.endpoint_url)
-    with transit_test_bucket(root) as bucket, ThreadingHTTPServer(("127.0.0.1", 0), Relay) as relay:
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(ca_file, key_file)
+    with transit_test_bucket(root) as bucket, ThreadedTLSStoreRelay(Relay, tls) as relay:
         relay.gateway = gateway.hostname, gateway.port
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        tls.load_cert_chain(ca_file, key_file)
-        relay.socket = tls.wrap_socket(relay.socket, server_side=True)
         worker = Thread(target=relay.serve_forever, daemon=True)
         worker.start()
         try:
@@ -841,6 +869,46 @@ def protected_store(s3_stores, transit, monkeypatch, tmp_path, request):
                 objects.close()
         finally:
             relay.shutdown()
+            worker.join(timeout=7)
+
+
+def test_tls_store_relay_serves_an_independent_request_during_negotiation(tmp_path):
+    ca, key = certificate(tmp_path)
+    server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_tls.load_cert_chain(ca, key)
+    client_tls = ssl.create_default_context(cafile=str(ca))
+    first_negotiating, release = Event(), Event()
+
+    def hold_first_negotiation(socket, _server_name, _context):
+        if not first_negotiating.is_set():
+            first_negotiating.set()
+            if not release.wait(8):
+                return ssl.ALERT_DESCRIPTION_INTERNAL_ERROR
+
+    server_tls.sni_callback = hold_first_negotiation
+
+    class Health(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    with ThreadedTLSStoreRelay(Health, server_tls) as server, ThreadPoolExecutor(1) as clients:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            endpoint = f"https://localhost:{server.server_address[1]}"
+            first = clients.submit(gateway_call, endpoint, client_tls, "health", timeout=5)
+            try:
+                assert first_negotiating.wait(3)
+                assert gateway_call(endpoint, client_tls, "health") == (200, {})
+                assert not first.done()
+            finally:
+                release.set()
+            assert first.result(timeout=5) == (200, {})
+        finally:
+            server.shutdown()
             worker.join(timeout=7)
 
 
