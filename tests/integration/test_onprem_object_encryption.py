@@ -7,6 +7,7 @@ import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
 import secrets
 from pathlib import Path
 import socket
@@ -18,8 +19,9 @@ from datetime import UTC, datetime
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from botocore.exceptions import ClientError, ConnectionClosedError
+from botocore.exceptions import ClientError, ConnectionClosedError, SSLError as S3SSLError
 import pytest
+from urllib3.exceptions import SSLError as WrappedSSLError
 
 from examples.consultation.objects import ObjectUnavailable
 from examples.consultation.onprem_objects import OnPremS3Objects, TransitCipher, configured_onprem_objects
@@ -387,6 +389,27 @@ def unavailable_reason(error):
     return "other_io"
 
 
+def observe_sdk_tls_error(error):
+    if not isinstance(error, S3SSLError):
+        return None
+    transport = error.kwargs.get("error")
+    layers = []
+    for _ in range(4):
+        if isinstance(transport, WrappedSSLError) and len(transport.args) == 1:
+            layers.append("urllib3_ssl_error")
+            transport = transport.args[0]
+            continue
+        break
+    fields = {"layers": layers, "transport_type": type(transport).__name__}
+    if isinstance(transport, OSError) and type(transport.errno) is int:
+        fields["errno"] = transport.errno
+    if isinstance(transport, ssl.SSLError):
+        reason = transport.reason
+        if type(reason) is str and re.fullmatch(r"[A-Z0-9_]{1,64}", reason):
+            fields["openssl_reason"] = reason
+    return fields
+
+
 def verify_agent_during_expiry(
     cipher, token, identity, content, ciphertext, *, check_objects=None, attachment_progress=None
 ):
@@ -557,9 +580,19 @@ def test_native_agent_renews_and_reauthenticates_with_the_registered_leaf(transi
     identity = str(uuid4())
     key_version = 1
     app_rotations = 0
+    s3_tls_diagnostic = None
+
+    def observe_storage_request(caught_exception, attempts, **_):
+        nonlocal s3_tls_diagnostic
+        if diagnostic := observe_sdk_tls_error(caught_exception):
+            s3_tls_diagnostic = diagnostic | {"sdk_attempts": attempts}
+
+    if attached is not None:
+        attached[0]._client.meta.events.register("needs-retry.s3", observe_storage_request)
 
     def check_objects(round_number, observe_stage):
-        nonlocal key_version, app_rotations
+        nonlocal key_version, app_rotations, s3_tls_diagnostic
+        s3_tls_diagnostic = None
         objects, root, bucket = attached
         attachment = str(uuid4())
         if round_number // 15 + 1 > key_version:
@@ -584,13 +617,16 @@ def test_native_agent_renews_and_reauthenticates_with_the_registered_leaf(transi
             assert data.startswith(f"vault:v{key_version}:".encode()) and content not in data
 
     def attachment_progress():
-        return {
+        progress = {
             "s3_tls_path": (
                 "direct" if attached[1].meta.endpoint_url.startswith("https://") else "relay"
             ),
             "transit_key_version": key_version,
             "transit_client_certificate_replacements": app_rotations,
         }
+        if s3_tls_diagnostic is not None:
+            progress["sdk_tls_diagnostic"] = s3_tls_diagnostic
+        return progress
 
     def token_value():
         return token.read_text().strip() if token.is_file() else ""
@@ -1158,8 +1194,17 @@ def test_unauthorized_storage_principal_and_wrong_cert_hostname(
             endpoint = os.environ["CONSULTATION_ONPREM_S3_ENDPOINT"]
             config.setenv("CONSULTATION_ONPREM_S3_ENDPOINT", endpoint.replace("localhost", "127.0.0.1"))
         with closing(configured_onprem_objects()) as mismatched:
+            diagnostics = []
+
+            def observe(caught_exception, attempts, **_):
+                if diagnostic := observe_sdk_tls_error(caught_exception):
+                    diagnostics.append(diagnostic | {"sdk_attempts": attempts})
+
+            mismatched._client.meta.events.register("needs-retry.s3", observe)
             with pytest.raises(ObjectUnavailable, match="^s3_read_tls_peer_identity$"):
                 mismatched.get(attachment)
+            assert len(diagnostics) == 1 and diagnostics[0]["sdk_attempts"] == 1
+            assert diagnostics[0]["transport_type"] in {"CertificateError", "SSLCertVerificationError"}
     endpoint, _, ca_file, _, token_file, _, _, _ = transit
     direct_ip = endpoint.replace("localhost", "127.0.0.1")
     cipher = TransitCipher(
