@@ -25,6 +25,16 @@
 
 같은 콘솔 소스에서 별도 승인 원본 복귀도 통과했다. 서로 다른 두 신원의 PKCE 로그인·자기 승인 거부를 확인했다. 이전 과정의 신규 주문을 포함한 논리 주문 4건이 모두 확정됐고, 요청 5회 중 쓰기 차단 구간의 HTTP 오류는 1건이었다. 콘솔과 실제 DB를 확인하고 두 작업자, 시험 DB와 인증 서버를 정리했다. 같은 묶음의 실행 결과 불명 시 보류는 인증 서버 준비 시간 600초를 넘어 브라우저 업무 흐름을 시작하지 못했다. 원문은 `local-dev-records/sova-console-exact-negative-dec12-RzzBia`, 복귀 보고서 SHA-256은 `3713d40dc116a7dac07cbdb399647b730592c391479c2d305f18abdca57c17eb`, 준비 실패 보고서는 `b211c866cbb98c8db4c484265136defcad83a0c6129b2d1cd54c2bd8d1885db9`다. 작업자 종료 보류의 이전 통과 기록은 고정한 별도 소스로 남아 있다. [사용자 경로 기록](user-journey-six-themes-2026-11-19.md)
 
+### 현행 코드의 브라우저 사용자 흐름
+
+`86ec257`로 콘솔을 빌드하고 실제 Chromium·Keycloak·TLS PostgreSQL에서 실행기 종료 흐름을 통과했다. DB 복사 직후 실행기를 강제 종료하고 같은 계획에 보안 보류를 기록했다. 다음 실행기는 복사를 반복하거나 목적지 쓰기를 열지 않았다. 화면에서 `SOURCE_FENCED`, 미확정 효과, 원장 보류 한 건과 영향을 받은 워크로드를 확인했다. 독립 SQL 대조에서 기존 주문 한 건은 일치했고 차단 요청 두 건은 HTTP 503으로 기록됐다. 화면의 AWS·온프레미스 환경 이름과 의존성 인벤토리는 시험용 등록 값이다.
+
+두 신원의 PKCE 로그인, 자기 승인 HTTP 403, 브라우저 오류 0건을 확인했다. Keycloak 준비에 47.89초가 걸렸다. 소스와 콘솔 빌드 지문, DB 시계, 시험 DB·인증 컨테이너·네트워크 제거를 확인했다. 원문은 `local-dev-records/sova-intake-resume-dec12-Qd6EWD/browser-unknown`에 있다. 업무 보고서 SHA-256은 `2dc24a3b2affedddec4bd9801bd1b09a67f9e2e9d0a6b4aa41be00ff19f7cc53`, 실행 보고서 SHA-256은 `e4fa38cb3bdcc61cdcebdf06f517eebbdd73f47ef310dcb87e3f6f9d40edc312`다.
+
+같은 `86ec257` 콘솔 빌드의 정상 이전도 통과했다. 브라우저에서 두 계정의 승인 분리와 워크로드 지도를 확인했다. 쓰기 차단 중 HTTP 503 한 건을 기록하고 전환 후 진행한 주문을 포함해 세 건을 확정했다. 목적지 DB 대조와 전용 DB·인증 서버 제거가 통과했다. 원문은 `local-dev-records/sova-intake-resume-dec12-Qd6EWD/browser-complete`에 있다. 업무 보고서 SHA-256은 `55852cc38b0554a7aa0dedcacda11e1b7b8e09f1fe4dd7bdf8a600105c455e0d`다.
+
+별도 승인을 거치는 원본 복귀도 같은 콘솔 빌드에서 통과했다. 처음 목적지에서 접수한 주문을 포함해 네 건을 원본에서 확인했다. HTTP 요청 다섯 회 중 쓰기 차단 구간 응답은 503 한 건이었다. 출발과 복귀 실행기가 모두 정상 종료했고 DB 시계와 전용 DB·인증 서버·네트워크 정리가 통과했다. 원문은 `local-dev-records/sova-intake-resume-dec12-Qd6EWD/browser-failback`에 있다. 업무 보고서 SHA-256은 `728ae2e62852748001bed8a9b53213ca89fc8a265398195cdd014ca9a391c4e0`다.
+
 ## 첨부파일 연속 시험과 종료 검사
 
 | 코드와 시험 | 시간 | 성공 | 응답 불가 | 최대 표본 간격 | 판정 |
