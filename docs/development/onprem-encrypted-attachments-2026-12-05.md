@@ -191,6 +191,19 @@ ARM64 Versity의 전용 버킷과 실제 TLS OpenBao Agent를 같은 시험에 �
 
 원문은 `local-dev-records/sova-native-store-final-dec13-hWFkLi/native`에 있다. 자격 교체와 왕복 실행 보고서의 SHA-256은 각각 `abc62c04fdd1a2026a9244fbe69f3620a12d5f08415e0aae55e616e126a75426`, `81bd31369853d621ba6a7ca4dbd44a7a69cf7d84870550689d38ac7799191655`다. [Versity Gateway TLS 설정](https://github.com/versity/versitygw/wiki/Docker)
 
+#### 45분 직접 TLS와 중계 비교
+
+| 고정 코드와 경로 | 성공 회차 | 응답 불가 | Agent 토큰 변경 | 최대 표본 간격 | 판정 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `c811632`의 시험 TLS 중계 | 2,367 | 1 | 63 | 2.739초 | 미통과 |
+| `b517f83`의 Versity 직접 TLS | 2,336 | 0 | 62 | 4.348초 | 로컬 지속 기준 통과 |
+
+중계 시험에서는 24분 31.440초에 새 첨부의 S3 읽기가 `s3_read_tls`로 실패했다. 해당 회차 중 토큰 파일 교체는 관측되지 않았다. 쓰기 결과 미확정은 0건이고 별도 권한·호스트명 거부 시험 1개는 통과했다. 직접 TLS 시험에서는 앱의 Transit 클라이언트 인증서를 38회 교체했고 마지막 Transit 키 버전은 156이었다. 두 실행 모두 실행 전후 파일 해시와 저장소 컨테이너·볼륨 제거를 확인했다. 인증서 구성과 전송 계층이 다른 두 실행을 같은 호스트에서 일부 병렬로 진행했다. 표본 수 차이를 성능 차이로 해석하려면 반복 시험이 필요하다.
+
+중계 원문은 `local-dev-records/sova-attachment-reason-dec13-rKIyO5/dense`, 직접 TLS 원문은 `local-dev-records/sova-direct-attachment-dec13-21q3bw/direct`에 있다. 상태 파일의 SHA-256은 각각 `335b59d5facb448c5ce8a5b3e4bd6ba618065740d2e872d5625f75f18d6c7008`, `a63c7e9f966619e2bb5ab623676e9cc843cb59f268391373268266d5fbeb578b`다.
+
+`dd289c5`의 지속 시험기는 SDK가 통보한 TLS 오류에서 예외 유형·횟수·OpenSSL의 제한된 오류 코드만 보관한다. 두 경로의 다른 서버 이름 또는 다른 CA 시험에서, 검증 거부를 SDK 시도 1회로 기록했다. 접속 주소·요청 데이터·자격증명과 예외 메시지는 보고서에 넣지 않는다. `414ccbf`의 기존 중계 회귀 5개도 별도 TLS PostgreSQL에서 통과했다. [Boto3 이벤트 계약](https://docs.aws.amazon.com/boto3/latest/guide/events.html#needs-retry)
+
 ### 12월 13일 이전 원장의 버전 보존과 사설 CA
 
 Object Lock은 `Enabled`라고 응답하지만 버전 보관 경로가 빠진 Versity에서는 버전 관리 상태와 쓰기 버전이 모두 없었다. `c63d1af`부터 실제 원장 항목을 추가하기 전에 Object Lock과 버전 보존을 함께 조회한다. 이 환경에서 원장을 추가하려는 호출을 거부하고 독립 조회로 기록이 0건임을 확인했다. 버전 보관 경로가 있는 전용 저장소에서는 기록 1건을 추가한 뒤 버전이 지정된 내용과 잠금을 다시 읽었다. [버킷 버전 관리 API](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketVersioning.html) · [Object Lock 구성 API](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObjectLockConfiguration.html)
