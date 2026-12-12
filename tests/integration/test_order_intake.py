@@ -453,6 +453,7 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
     tls = ssl.create_default_context(cafile=ca)
     before_cutover, fenced, accepted_under_fence = Event(), Event(), Event()
     separate_client = separate_dispatchers and os.environ.get("SOVA_TEST_INDEPENDENT_INTAKE_CLIENT") == "1"
+    prewarm_writers = separate_client and os.environ.get("SOVA_TEST_PREWARM_INTAKE_WRITERS") == "1"
     clients = os.environ.get("SOVA_TEST_INTAKE_CLIENT_PROCESSES")
     if clients is None:
         clients = "2" if os.environ.get("SOVA_TEST_PARALLEL_INTAKE_CLIENTS") == "1" else "1"
@@ -514,7 +515,8 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
 
     def observe_independent_client(entry):
         body = {"entry": entry, "ca_file": ca, "headers": headers, "count": count,
-                "interval": interval, "events_directory": str(events_dir), "batch_status": batch_status}
+                "interval": interval, "events_directory": str(events_dir), "batch_status": batch_status,
+                "prewarm_writer": prewarm_writers}
         command = [sys.executable, str(Path(__file__).resolve().parents[1] / "qualification_intake_client.py")]
         children = []
         with ExitStack() as clients:
@@ -643,6 +645,7 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
                "load_profile": profile, "offered_interval_ms": round(interval * 1000),
                "separate_client_process": separate_client,
                "client_processes": client_count if separate_client else 0,
+               "writer_health_reads_before_offers": client_count if prewarm_writers else 0,
                "maximum_schedule_delay_ms": max_launch_delay,
                "first_attempt_uploads_observed": len(uploads),
                "first_attempt_uploads_within_interval": on_time_uploads,
@@ -695,7 +698,9 @@ def test_fixed_rate_admission_and_completion_across_one_planned_cutover(
     assert stages["acceptance_to_confirmation"]["samples"] == stages["scheduled_to_confirmation"]["samples"] == count
     assert stages["launch_to_first_upload"]["samples"] == len(uploads)
     assert stages["http_headers_start_to_body_sent"]["samples"] == len(uploads)
-    assert 0 < stages["tls_handshake"]["samples"] <= stages["tcp_connect"]["samples"]
+    tls_handshakes = stages["tls_handshake"]["samples"]
+    assert tls_handshakes <= stages["tcp_connect"]["samples"]
+    assert tls_handshakes or prewarm_writers
 
 
 def independent_business(control_dsn):

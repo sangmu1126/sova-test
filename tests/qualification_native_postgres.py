@@ -227,6 +227,8 @@ def main(argv=None):
                         help="Reserve four admission and four status connections instead of sharing eight")
     parser.add_argument("--batch-intake-status", action="store_true",
                         help="Collect pending confirmations through the bounded status endpoint")
+    parser.add_argument("--prewarm-intake-writers", action="store_true",
+                        help="Measure established HTTPS writers after a health read on each test client")
     clients = parser.add_mutually_exclusive_group()
     clients.add_argument("--parallel-intake-clients", action="store_true",
                          help="Split the same arrival schedule between two process-local event loops")
@@ -242,6 +244,8 @@ def main(argv=None):
     parser.add_argument("--local-model-config", type=Path)
     parser.add_argument("--openbao-sha256")
     args = parser.parse_args(argv)
+    if args.prewarm_intake_writers and args.suite != "intake":
+        parser.error("Writer prewarming applies only to the intake suite")
     intake_clients = args.intake_clients or (2 if args.parallel_intake_clients else 1)
     pg, security_source, pool_source = checked_inputs(args)
     suite_env, identity_owner, suite_timeout = {}, None, 270
@@ -400,6 +404,7 @@ def main(argv=None):
         "parallel_intake_clients": intake_clients > 1,
         "intake_client_processes": intake_clients if args.suite == "intake" else None,
         "batch_intake_status": args.batch_intake_status if args.suite == "intake" else None,
+        "prewarm_intake_writers": args.prewarm_intake_writers if args.suite == "intake" else None,
         "cloud_resources_created": False,
         "qualification_issued": False,
         "started_at": datetime.now(UTC).isoformat(),
@@ -554,6 +559,7 @@ def main(argv=None):
                              SOVA_TEST_INTAKE_STORE_POOL="1", SOVA_TEST_INDEPENDENT_INTAKE_CLIENT="1",
                              SOVA_TEST_SPLIT_STATUS_POOL="1" if args.split_status_pool else "0",
                              SOVA_TEST_BATCH_INTAKE_STATUS="1" if args.batch_intake_status else "0",
+                             SOVA_TEST_PREWARM_INTAKE_WRITERS="1" if args.prewarm_intake_writers else "0",
                              SOVA_TEST_INTAKE_CLIENT_PROCESSES=str(intake_clients),
                              SOVA_TEST_INTAKE_LOAD_PROFILE=args.profile)
             target_monitor = None
@@ -710,6 +716,7 @@ def main(argv=None):
                 and all(stopped.values())
                 and len(stopped) == 3
                 and proof["client_processes"] == intake_clients
+                and proof["writer_health_reads_before_offers"] == (intake_clients if args.prewarm_intake_writers else 0)
                 and proof.get("batch_status", False) is args.batch_intake_status
                 and proof["offered_schedule_met"]
                 and proof["first_attempt_accepted"] == proof["confirmed"] == count

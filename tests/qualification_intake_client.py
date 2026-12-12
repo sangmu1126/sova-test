@@ -65,7 +65,7 @@ async def poll_status_batches(queue, reader, entry, headers, on_request):
 
 
 async def observe_intake(entry, *, tls, headers, count, interval, accepted, confirmed,
-                         shard=0, client_count=1, start_at=None, batch_status=False):
+                         shard=0, client_count=1, synchronize_start=None, batch_status=False, prewarm_writer=False):
     async with (
         httpx.AsyncClient(verify=tls, trust_env=False, timeout=3,
                           limits=httpx.Limits(max_connections=16 // client_count)) as writer,
@@ -189,7 +189,12 @@ async def observe_intake(entry, *, tls, headers, count, interval, accepted, conf
             timing["unavailable_status_polls"] = unavailable_polls
             return key, None
 
-        start = loop.time() if start_at is None else start_at
+        if prewarm_writer:
+            # This read uses the writer's existing connection limit and no order data.
+            readiness = await writer.get(entry + "/healthz")
+            if readiness.status_code != 200 or readiness.json() != {"status": "ok"}:
+                raise RuntimeError("The intake writer's HTTPS connection could not be readied")
+        start = await synchronize_start() if synchronize_start is not None else loop.time()
         tasks = []
         batcher = asyncio.create_task(
             poll_status_batches(queue, reader, entry, headers, count_status_request),
@@ -217,14 +222,16 @@ def main():
     shard, client_count = config["shard"], config["client_count"]
     if type(shard) is not int or type(client_count) is not int or client_count not in (1, 2, 4) or not 0 <= shard < client_count:
         raise ValueError("Invalid independent intake client partition")
-    (directory / f"client-{shard}.ready").touch(exist_ok=False)
     scheduled = directory / "start.monotonic"
-    deadline = time.monotonic() + 10
-    while not scheduled.exists():
-        if time.monotonic() >= deadline:
-            raise TimeoutError("The shared launch deadline was not published")
-        time.sleep(.012)
-    config["start_at"] = float(scheduled.read_text())
+
+    async def synchronize_start():
+        (directory / f"client-{shard}.ready").touch(exist_ok=False)
+        deadline = time.monotonic() + 10
+        while not scheduled.exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("The shared launch deadline was not published")
+            await asyncio.sleep(.012)
+        return float(scheduled.read_text())
 
     def accepted():
         if (directory / "fenced").exists():
@@ -234,7 +241,8 @@ def main():
         if report.get("served_by") == "source":
             (directory / "source-confirmed").touch(exist_ok=True)
 
-    outcome = asyncio.run(observe_intake(**config, tls=tls, accepted=accepted, confirmed=confirmed))
+    outcome = asyncio.run(observe_intake(**config, tls=tls, accepted=accepted, confirmed=confirmed,
+                                        synchronize_start=synchronize_start))
     json.dump(outcome, sys.stdout)
 
 
