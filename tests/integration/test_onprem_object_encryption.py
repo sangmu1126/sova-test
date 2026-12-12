@@ -387,7 +387,9 @@ def unavailable_reason(error):
     return "other_io"
 
 
-def verify_agent_during_expiry(cipher, token, identity, content, ciphertext, *, check_objects=None):
+def verify_agent_during_expiry(
+    cipher, token, identity, content, ciphertext, *, check_objects=None, attachment_progress=None
+):
     raw_seconds = os.environ.get("SOVA_TEST_AGENT_SOAK_SECONDS")
     if not raw_seconds:
         return
@@ -420,6 +422,8 @@ def verify_agent_during_expiry(cipher, token, identity, content, ciphertext, *, 
                   "unconfirmed_write_readback_reasons": unconfirmed_readback_reasons,
                   "failure_samples_truncated": unavailable > len(failure_samples),
                   "maximum_probe_gap_seconds": round(max_probe_gap, 3)}
+        if attachment_progress is not None:
+            result["attachment_progress"] = attachment_progress()
         temporary = path.with_suffix(".tmp")
         with temporary.open("x", encoding="utf-8") as output:
             os.fchmod(output.fileno(), 0o600)
@@ -471,6 +475,8 @@ def verify_agent_during_expiry(cipher, token, identity, content, ciphertext, *, 
                               "credential_file_changed_since_round_begin": changed}
                     if readback_reason is not None:
                         sample["readback_reason"] = readback_reason
+                    if attachment_progress is not None:
+                        sample["attachment_progress"] = attachment_progress()
                     failure_samples.append(sample)
             record()
             remaining = began + seconds - time.monotonic()
@@ -557,12 +563,14 @@ def test_native_agent_renews_and_reauthenticates_with_the_registered_leaf(transi
         objects, root, bucket = attached
         attachment = str(uuid4())
         if round_number // 15 + 1 > key_version:
+            observe_stage("attachment_transit_key_rotate")
             assert admin(f"{MOUNT}/keys/{KEY}/rotate", {})[0] in {200, 204}
             key_version += 1
         if strict_transport and round_number // 60 > app_rotations:
-            app_rotations += 1
-            app_pair = request.getfixturevalue("transit_client_identity")[2 + app_rotations % 2]
+            observe_stage("attachment_client_cert_replace")
+            app_pair = request.getfixturevalue("transit_client_identity")[2 + (app_rotations + 1) % 2]
             replace_token(app_client_pem, "".join(path.read_text() for path in app_pair))
+            app_rotations += 1
         observe_stage("attachment_write")
         objects.put(attachment, content)
         observe_stage("attachment_read_existing")
@@ -574,6 +582,15 @@ def test_native_agent_renews_and_reauthenticates_with_the_registered_leaf(transi
             with root.get_object(Bucket=bucket, Key=f"{PREFIX}/{attachment}")["Body"] as body:
                 data = body.read()
             assert data.startswith(f"vault:v{key_version}:".encode()) and content not in data
+
+    def attachment_progress():
+        return {
+            "s3_tls_path": (
+                "direct" if attached[1].meta.endpoint_url.startswith("https://") else "relay"
+            ),
+            "transit_key_version": key_version,
+            "transit_client_certificate_replacements": app_rotations,
+        }
 
     def token_value():
         return token.read_text().strip() if token.is_file() else ""
@@ -628,8 +645,11 @@ def test_native_agent_renews_and_reauthenticates_with_the_registered_leaf(transi
             assert gateway_call(endpoint, replacement_context, f"{MOUNT}/keys/{KEY}", token=replacement)[0] == 403
             if attached is not None:
                 assert attached[0].get(identity) == content
-            verify_agent_during_expiry(cipher, token, identity, content, ciphertext,
-                                       check_objects=check_objects if attached is not None else None)
+            verify_agent_during_expiry(
+                cipher, token, identity, content, ciphertext,
+                check_objects=check_objects if attached is not None else None,
+                attachment_progress=attachment_progress if attached is not None else None,
+            )
             output.flush()
             log = (tmp_path / "native-agent.log").read_text()
             assert first not in log and replacement not in log
@@ -802,76 +822,87 @@ def transit_test_bucket(root):
         root.delete_bucket(Bucket=bucket)
 
 
+@contextmanager
+def protected_store_endpoint(endpoint, ca_file, key_file):
+    gateway = urlsplit(endpoint)
+    if gateway.scheme == "https":
+        yield endpoint, os.environ["SOVA_TEST_S3_CA_FILE"]
+        return
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(ca_file, key_file)
+    with ThreadedTLSStoreRelay(Relay, tls) as relay:
+        relay.gateway = gateway.hostname, gateway.port
+        worker = Thread(target=relay.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield f"https://localhost:{relay.server_address[1]}", ca_file
+        finally:
+            relay.shutdown()
+            worker.join(timeout=7)
+
+
 @pytest.fixture
 def protected_store(s3_stores, transit, monkeypatch, tmp_path, request):
     from examples.consultation.service import configured_objects
 
     _, _, ca_file, key_file, token_file, _, _, _ = transit
     root = s3_stores["root"]("target")
-    gateway = urlsplit(root.meta.endpoint_url)
-    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls.load_cert_chain(ca_file, key_file)
-    with transit_test_bucket(root) as bucket, ThreadedTLSStoreRelay(Relay, tls) as relay:
-        relay.gateway = gateway.hostname, gateway.port
-        worker = Thread(target=relay.serve_forever, daemon=True)
-        worker.start()
-        try:
-            root.put_bucket_policy(
-                Bucket=bucket,
-                Policy=json.dumps(
-                    {
-                        "Version": "2012-10-17",
-                        "Statement": [
-                            {
-                                "Effect": "Allow",
-                                "Action": ["s3:GetObject", "s3:PutObject"],
-                                "Principal": {
-                                    "AWS": s3_stores["principals"]["target"]["app"]
-                                },
-                                "Resource": f"arn:aws:s3:::{bucket}/{PREFIX}/*",
-                            }
-                        ],
-                    }
-                ),
-            )
-            source, _ = os.environ["SOVA_TEST_S3_WRITERS"].split(",", 1)
-            access, secret = source.split(":", 1)
-            files = {name: tmp_path / name for name in ("access", "secret")}
-            for name, value in (("access", access), ("secret", secret)):
-                files[name].touch(mode=0o600)
-                files[name].write_text(value)
-            values = {
-                "CONSULTATION_OBJECT_BACKEND": "onprem-s3",
-                "CONSULTATION_ONPREM_S3_ENDPOINT": f"https://localhost:{relay.server_address[1]}",
-                "CONSULTATION_ONPREM_S3_CA_FILE": str(ca_file),
-                "CONSULTATION_ONPREM_S3_ACCESS_FILE": str(files["access"]),
-                "CONSULTATION_ONPREM_S3_SECRET_FILE": str(files["secret"]),
-                "CONSULTATION_S3_REGION": "us-east-1",
-                "CONSULTATION_S3_BUCKET": bucket,
-                "CONSULTATION_S3_PREFIX": PREFIX,
-                "CONSULTATION_TRANSIT_ENDPOINT": transit[0],
-                "CONSULTATION_TRANSIT_CA_FILE": str(ca_file),
-                "CONSULTATION_TRANSIT_TOKEN_FILE": str(token_file),
-                "CONSULTATION_TRANSIT_MOUNT": MOUNT,
-                "CONSULTATION_TRANSIT_KEY": KEY,
-                "CONSULTATION_TRANSIT_SCOPE": SCOPE,
-            }
-            if os.environ.get("SOVA_TEST_AGENT_MTLS") == "1":
-                identity_file = tmp_path / "workload-identity.pem"
-                pair = request.getfixturevalue("transit_client_identity")[2]
-                replace_token(identity_file, "".join(path.read_text() for path in pair))
-                values["CONSULTATION_TRANSIT_CLIENT_PEM_FILE"] = str(identity_file)
-            for field, value in values.items():
-                monkeypatch.setenv(field, value)
-            objects = configured_objects()
+    with transit_test_bucket(root) as bucket, protected_store_endpoint(
+        root.meta.endpoint_url, ca_file, key_file
+    ) as (endpoint, store_ca):
+        root.put_bucket_policy(
+            Bucket=bucket,
+            Policy=json.dumps(
+                {
+                    "Version": "2012-10-17",
+                    "Statement": [
+                        {
+                            "Effect": "Allow",
+                            "Action": ["s3:GetObject", "s3:PutObject"],
+                            "Principal": {
+                                "AWS": s3_stores["principals"]["target"]["app"]
+                            },
+                            "Resource": f"arn:aws:s3:::{bucket}/{PREFIX}/*",
+                        }
+                    ],
+                }
+            ),
+        )
+        source, _ = os.environ["SOVA_TEST_S3_WRITERS"].split(",", 1)
+        access, secret = source.split(":", 1)
+        files = {name: tmp_path / name for name in ("access", "secret")}
+        for name, value in (("access", access), ("secret", secret)):
+            files[name].touch(mode=0o600)
+            files[name].write_text(value)
+        values = {
+            "CONSULTATION_OBJECT_BACKEND": "onprem-s3",
+            "CONSULTATION_ONPREM_S3_ENDPOINT": endpoint,
+            "CONSULTATION_ONPREM_S3_CA_FILE": str(store_ca),
+            "CONSULTATION_ONPREM_S3_ACCESS_FILE": str(files["access"]),
+            "CONSULTATION_ONPREM_S3_SECRET_FILE": str(files["secret"]),
+            "CONSULTATION_S3_REGION": "us-east-1",
+            "CONSULTATION_S3_BUCKET": bucket,
+            "CONSULTATION_S3_PREFIX": PREFIX,
+            "CONSULTATION_TRANSIT_ENDPOINT": transit[0],
+            "CONSULTATION_TRANSIT_CA_FILE": str(ca_file),
+            "CONSULTATION_TRANSIT_TOKEN_FILE": str(token_file),
+            "CONSULTATION_TRANSIT_MOUNT": MOUNT,
+            "CONSULTATION_TRANSIT_KEY": KEY,
+            "CONSULTATION_TRANSIT_SCOPE": SCOPE,
+        }
+        if os.environ.get("SOVA_TEST_AGENT_MTLS") == "1":
+            identity_file = tmp_path / "workload-identity.pem"
+            pair = request.getfixturevalue("transit_client_identity")[2]
+            replace_token(identity_file, "".join(path.read_text() for path in pair))
+            values["CONSULTATION_TRANSIT_CLIENT_PEM_FILE"] = str(identity_file)
+        for field, value in values.items():
+            monkeypatch.setenv(field, value)
+        objects = configured_objects()
 
-            try:
-                yield objects, root, bucket
-            finally:
-                objects.close()
+        try:
+            yield objects, root, bucket
         finally:
-            relay.shutdown()
-            worker.join(timeout=7)
+            objects.close()
 
 
 def test_tls_store_relay_serves_an_independent_request_during_negotiation(tmp_path):

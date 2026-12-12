@@ -5,11 +5,13 @@ one endpoint serves both sides), ``SOVA_TEST_S3_ROOT`` the administrative
 ``access:secret`` valid on both, and ``SOVA_TEST_S3_WRITERS`` two writer
 accounts ``access:secret`` present on both: the application first, then a
 second writer path. ``SOVA_TEST_S3_PLATFORM`` optionally names the
-platform's own account, for platform-exit tests. Only loopback endpoints are accepted, so these tests can
-never reach a real cloud account.
+platform's own account, for platform-exit tests. HTTPS loopback endpoints
+require a trust file in ``SOVA_TEST_S3_CA_FILE``. Only loopback endpoints are
+accepted, so these tests can never reach a real cloud account.
 """
 
 import os
+from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
@@ -31,9 +33,17 @@ def s3_stores():
     import botocore.config
 
     urls = [u.strip() for u in endpoints.split(",") if u.strip()]
+    parsed = [urlparse(url) for url in urls]
     if len(urls) not in (1, 2) or any(
-            urlparse(u).hostname not in ("127.0.0.1", "localhost", "::1") for u in urls):
+        url.scheme not in {"http", "https"} or url.hostname not in {"127.0.0.1", "localhost", "::1"}
+        for url in parsed
+    ):
         raise pytest.UsageError("Object-storage tests run only against loopback stores")
+    ca_file = os.environ.get("SOVA_TEST_S3_CA_FILE")
+    if any(url.scheme == "https" for url in parsed) and (
+        not ca_file or not Path(ca_file).is_file()
+    ):
+        raise pytest.UsageError("HTTPS object-storage tests require SOVA_TEST_S3_CA_FILE")
     source_url, target_url = urls[0], urls[-1]
     root = _pair(os.environ["SOVA_TEST_S3_ROOT"])
     writers = [_pair(w) for w in os.environ["SOVA_TEST_S3_WRITERS"].split(",")]
@@ -47,7 +57,7 @@ def s3_stores():
     def client(url, credentials):
         return boto3.client("s3", endpoint_url=url, aws_access_key_id=credentials[0],
                             aws_secret_access_key=credentials[1], region_name="us-east-1",
-                            config=config)
+                            config=config, verify=ca_file if urlparse(url).scheme == "https" else True)
 
     endpoints = {"source": source_url, "target": target_url}
     principals = {"app": writers[0][0], "other": writers[1][0]}
