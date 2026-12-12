@@ -203,6 +203,12 @@ Prometheus 조회기는 권한과 크기를 확인한 열린 파일에서만 클
 
 변경 이력과 서명 근거는 HTTP 200으로 조회됐다. 로그아웃 뒤 화면과 토큰이 남지 않았으며 브라우저 오류 0건, DB·Keycloak·네트워크 정리를 확인했다. 실제 공급자의 청구서 조회와 비용 절감 자격은 별도다. 원문은 `local-dev-records/sova-billing-browser-dec12-qzoqAu/qualification`이며 요약 SHA-256은 `30f5c0ab4a8e91ac4d9da332dcb5d0745ec6e28baa311831e556b77365085bbb`다.
 
+### 공급자별 공개 단가 수집 시각
+
+`481670f`에서 공개 단가 파일에 공급자별 수집 시각을 추가했다. 24시간이 지나면 그 단가만 과거 기록으로 표시한다. 기존 버전 1 파일은 공통 시각을 사용한다. 미래 날짜나 전체 최솟값과 행의 시각이 맞지 않는 파일은 단가를 미확인으로 표시한다. 다른 관측 결과는 계속 조회된다. 실제 운영 청구액은 별도의 FOCUS 출처와 등록 범위로 표시한다.
+
+실제 Chromium·Keycloak·TLS PostgreSQL을 연결한 콘솔에서 합성 AWS 단가를 최신 기록으로, 이틀 전 Azure 단가를 과거 기록으로 표시했다. 화면의 시각을 API 값과 대조하고 고정한 소스와 콘솔 빌드 지문을 검증했다. 별도로 보관한 Azure 공개 API 원문은 버전 2로 가져온 뒤 기존 단가·수집 시각·원본 SHA-256과 일치했다. 브라우저와 DB·인증 서버·네트워크를 정리했다. 원문은 `local-dev-records/sova-attachment-replay-dec12-1bN3EP/browser-rates`이며 실행 보고서 SHA-256은 `19b865620d1676776786f5c536b598d145bbec6bbc06cca4afec624778a5e49b`, 화면 SHA-256은 `d92d214216d36d1d10b531b0f7a67916ddfbcdac0d99d2b56f6c4dc4587e97af`다.
+
 ### Collector 자격 회수와 관측 저장 재검증
 
 `2102494`에서 실제 mTLS Collector, Prometheus와 TLS PostgreSQL을 연결했다. 두 환경의 Prometheus 표본은 재시작 전후 같은 조회 시각에서 일치했다. 출발지 앱의 준비·저하·회복 기록 세 건은 PostgreSQL에서 각각 해당 추적과 일치했고, 목적지 기록 한 건은 별도 범위로 읽었다. 입력에는 시험용 데이터와 통제된 상태 변경을 사용했다.
