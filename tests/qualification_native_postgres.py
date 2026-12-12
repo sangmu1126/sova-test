@@ -371,6 +371,8 @@ def main(argv=None):
         suite_env = {key: os.environ.get(key, "") for key in keys}
         if (not all(suite_env.values()) or not re.fullmatch(r"https?://127\.0\.0\.1:[0-9]{1,5}", suite_env[keys[0]])):
             parser.error("Authority requires a single run-owned loopback object store")
+        if ca_file := os.environ.get("SOVA_TEST_S3_CA_FILE"):
+            suite_env["SOVA_TEST_S3_CA_FILE"] = ca_file
     else:
         from qualification_workspace_oidc import OPTIMIZED_IMAGE
 

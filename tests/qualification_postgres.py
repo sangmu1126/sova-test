@@ -296,6 +296,8 @@ def main():
                 or not re.fullmatch(r"https?://127\.0\.0\.1:[0-9]{1,5}", endpoint)
                 or not all(witness_env.values())):
             parser.error("Object Lock requires the isolated authority test file and one registered loopback store")
+        if ca_file := os.environ.get("SOVA_TEST_S3_CA_FILE"):
+            witness_env["SOVA_TEST_S3_CA_FILE"] = ca_file
     browser_options = (args.browser_tools, args.browser_executable, args.browser_node)
     if any(browser_options):
         if not all(browser_options) or args.suite not in ('settlement', 'journey', 'history'):
