@@ -13,6 +13,22 @@ import httpx
 from sova.qualification.order_intake import MAX_STATUS_IDS
 
 
+FIRST_UPLOAD_EVENTS = {
+    "connection.connect_tcp.started": "tcp_started",
+    "connection.connect_tcp.complete": "tcp_complete",
+    "connection.start_tls.started": "tls_started",
+    "connection.start_tls.complete": "tls_complete",
+    "http11.send_request_headers.started": "headers_started",
+    "http2.send_request_headers.started": "headers_started",
+    "http11.send_request_body.complete": "body_complete",
+    "http2.send_request_body.complete": "body_complete",
+}
+
+
+def elapsed_ms(start, end):
+    return max(0, (end - start) * 1000) if start is not None and end is not None else None
+
+
 def retry_delay(response, default):
     value = response.headers.get("retry-after", "")
     return min(4, max(1, int(value))) if value.isascii() and value.isdecimal() and len(value) <= 2 else default
@@ -81,14 +97,11 @@ async def observe_intake(entry, *, tls, headers, count, interval, accepted, conf
             key = f"cutover-{number:03d}"
             statuses, refused = [], []
             admitted = None
-            first_sent_at = None
+            first_upload_events = {}
 
             async def trace_first_upload(event, _details):
-                nonlocal first_sent_at
-                if first_sent_at is None and event in (
-                    "http11.send_request_body.complete", "http2.send_request_body.complete",
-                ):
-                    first_sent_at = loop.time()
+                if stage := FIRST_UPLOAD_EVENTS.get(event):
+                    first_upload_events.setdefault(stage, loop.time())
 
             for attempt in range(3):
                 try:
@@ -116,13 +129,20 @@ async def observe_intake(entry, *, tls, headers, count, interval, accepted, conf
                     paused = 1
                 if attempt < 2:
                     await asyncio.sleep(paused + (number % 11) / 50)
+            first_sent_at = first_upload_events.get("body_complete")
+            headers_at = first_upload_events.get("headers_started")
+            tcp_at = first_upload_events.get("tcp_started")
             timing = {
                 "accepted": admitted is not None, "attempt_statuses": statuses, "refusals": refused,
-                "launch_delay_ms": max(0, (started - offered_at) * 1000),
-                "first_upload_delay_ms": (max(0, (first_sent_at - offered_at) * 1000)
-                                          if first_sent_at is not None else None),
-                "first_upload_from_launch_ms": (max(0, (first_sent_at - started) * 1000)
-                                                if first_sent_at is not None else None),
+                "launch_delay_ms": elapsed_ms(offered_at, started),
+                "first_upload_delay_ms": elapsed_ms(offered_at, first_sent_at),
+                "first_upload_from_launch_ms": elapsed_ms(started, first_sent_at),
+                "first_upload_tcp_started": tcp_at is not None,
+                "first_upload_launch_to_transport_ms": elapsed_ms(started, tcp_at if tcp_at is not None else headers_at),
+                "first_upload_tcp_ms": elapsed_ms(tcp_at, first_upload_events.get("tcp_complete")),
+                "first_upload_tls_ms": elapsed_ms(first_upload_events.get("tls_started"),
+                                                  first_upload_events.get("tls_complete")),
+                "first_upload_http_send_ms": elapsed_ms(headers_at, first_sent_at),
             }
             timings[key] = timing
             if admitted is None:
