@@ -1,12 +1,15 @@
 """Authority witness chain and recovery incarnation (AT-33, §15.6)."""
 
 from dataclasses import replace
+from datetime import timedelta
 import json
+from unittest.mock import Mock
 
 from contract_world import build_world
 import pytest
 
 from sova.adapters.file_authority_witness import FileAuthorityWitness
+from sova.adapters.s3_authority_witness import S3ObjectLockAuthorityWitness
 from sova.domain.contracts import ContractError
 from sova.domain.handoff_authority import (
     ROLLBACK_RECOVERY,
@@ -21,6 +24,25 @@ from sova.domain.handoff_authority import (
 from sova.domain.plan_compiler import compile_revision
 
 UNIT = "1" * 64
+
+
+@pytest.mark.parametrize("versioning", [{}, {"Status": "Suspended"}])
+def test_the_s3_witness_refuses_to_append_before_versioning_is_enabled(versioning):
+    client = Mock()
+    client.get_object_lock_configuration.return_value = {
+        "ObjectLockConfiguration": {"ObjectLockEnabled": "Enabled"},
+    }
+    client.get_bucket_versioning.return_value = versioning
+    witness = S3ObjectLockAuthorityWitness(
+        client, "witness-fixture", tenant_id="tenant-a", retention=timedelta(hours=1)
+    )
+
+    with pytest.raises(ContractError, match="^Witness bucket versioning is not enabled$"):
+        witness.append("orders", UNIT, "opened", {"revision": 1})
+
+    client.get_bucket_versioning.assert_called_once_with(Bucket="witness-fixture")
+    client.get_paginator.assert_not_called()
+    client.put_object.assert_not_called()
 
 
 def test_the_witness_chain_detects_edited_history(tmp_path):

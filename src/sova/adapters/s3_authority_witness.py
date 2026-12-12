@@ -53,13 +53,19 @@ class S3ObjectLockAuthorityWitness:
         self.max_entries, self.clock = max_entries, clock
 
     def require_locked_bucket(self):
-        """The bucket must enforce Object Lock; a plain bucket is not a witness."""
+        """Require both retention configuration and actual versioning support."""
         try:
             config = self.client.get_object_lock_configuration(Bucket=self.bucket)
         except ClientError as error:
             raise ContractError("Witness bucket without Object Lock") from error
         if config.get("ObjectLockConfiguration", {}).get("ObjectLockEnabled") != "Enabled":
             raise ContractError("Witness bucket without Object Lock")
+        try:
+            versioning = self.client.get_bucket_versioning(Bucket=self.bucket)
+        except ClientError as error:
+            raise ContractError("Witness bucket versioning cannot be confirmed") from error
+        if versioning.get("Status") != "Enabled":
+            raise ContractError("Witness bucket versioning is not enabled")
 
     def _prefix(self, application_id, unit_digest):
         identifier(application_id)
@@ -143,6 +149,7 @@ class S3ObjectLockAuthorityWitness:
         identifier(action, "action", limit=512)
         if type(document) is not dict:
             raise ContractError("Authority record document required")
+        self.require_locked_bucket()
         count, previous, _ = self._chain(application_id, unit_digest)
         if count == self.max_entries:
             raise ContractError("Authority witness longer than its bound")

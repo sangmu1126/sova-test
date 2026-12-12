@@ -10,6 +10,8 @@ control plane은 이미지 하나(`deploy/service/Dockerfile`)를 세 가지 명
 
 replica는 모두 상태가 없다. 등록, 계획, authority, lease, effect ledger는 DB에 있다. authority witness는 모든 replica가 함께 쓰는 Object Lock bucket이다.
 
+S3 witness 기록을 추가할 때 버킷의 Object Lock과 버전 보존 설정을 먼저 조회한다. 쓰기 주체에는 지정 버킷의 `s3:GetBucketObjectLockConfiguration`과 `s3:GetBucketVersioning` 읽기 권한이 필요하다. 실제 기록은 반환된 버전으로 다시 읽어 내용과 잠금 기간을 대조한다.
+
 ## 구성
 
 - `base/`: 환경에 무관한 매니페스트. namespace, 이미지, 설정값은 overlay가 정한다.
