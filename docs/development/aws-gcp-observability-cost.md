@@ -22,7 +22,7 @@ AWS Price List API에서 서울 Linux Shared `t3.small` 온디맨드 단가를 �
 ## 연결 방법
 
 1. [AWS↔GCP 시험 실행 절차](aws-gcp-direct-qualification.md)에 `--measure`를 추가한다. 시험은 기존 개인 계정 범위, 임시 환경, 실행 종료·리소스 정리 절차를 사용한다.
-2. 퍼블릭 가격 원문을 각각 준비하고 `PYTHONPATH=src python infra/personal-journey/direct_cloud_pricing.py --aws <AWS Price List JSON> --gcp <선택한 표 JSON> --out <새 비공개 결과 파일>`로 정규화한다. GCP 원문은 최종 페이지 URL, 수집 UTC 시각(`retrieved_at`), 선택된 지역 문자열(`region`), 표 헤더 배열(`heading`), e2-small 행 배열(`values`)을 보존한다. 서울의 기본 온디맨드 열을 확인한다. API 입력은 가격 소스를 대신 인증하지 않으므로 운영자가 공식 출처를 확인해 보관한다.
+2. 공개 가격 원문을 각각 준비하고 `PYTHONPATH=src python infra/personal-journey/direct_cloud_pricing.py --aws <AWS Price List JSON> --aws-observed-at <최초 수집 시각> --gcp <선택한 표 JSON> --out <새 비공개 결과 파일>`로 정규화한다. AWS 수집 시각에는 UTC 오프셋을 포함한다. GCP 원문은 최종 페이지 URL, 수집 UTC 시각(`retrieved_at`), 지역 문자열(`region`), 표 헤더 배열(`heading`), e2-small 행 배열(`values`)을 보존한다. 운영자가 공식 출처와 수집 기록을 확인하고 보관한다. 합산된 가격 파일의 신선도는 가장 오래된 수집 시각을 기준으로 판단한다.
 3. 등록한 동일 앱의 운영자 측 측정 설정에 선택적으로 `cross_cloud`를 넣는다. 기존 `health`, `cost` 키는 원래 동작을 위해 그대로 둘 수 있다. 파일은 해당 운영자가 읽을 수 있는 비공개 파일로 둔다.
 
 ```json

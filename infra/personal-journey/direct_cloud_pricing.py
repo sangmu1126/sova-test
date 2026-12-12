@@ -114,17 +114,35 @@ def azure_price(catalog, observed):
     return matches[max(eligible)]
 
 
+def observation_timestamp(value):
+    try:
+        stamp = datetime.fromisoformat(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("Use an ISO 8601 capture time with a UTC offset") from None
+    if stamp.tzinfo is None:
+        raise argparse.ArgumentTypeError("The capture time must include a UTC offset")
+    return stamp.astimezone(UTC)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aws", type=Path)
+    parser.add_argument("--aws-observed-at", type=observation_timestamp, help="Original AWS response capture time")
     parser.add_argument("--gcp", type=Path)
     azure_source = parser.add_mutually_exclusive_group()
     azure_source.add_argument("--azure", type=Path)
     azure_source.add_argument("--capture-azure", type=Path, help="Write a new raw quote from the official Azure retail API")
+    parser.add_argument("--azure-observed-at", type=observation_timestamp, help="Original Azure response capture time")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if not any((args.aws, args.gcp, args.azure, args.capture_azure)):
         parser.error("Supply at least one independently captured provider source")
+    supplied = {"aws": args.aws_observed_at, "azure": args.azure_observed_at}
+    for provider, file in (("aws", args.aws), ("azure", args.azure)):
+        if bool(file) != bool(supplied[provider]):
+            parser.error(f"Use --{provider} and --{provider}-observed-at together for a saved response")
+    if any(stamp is not None and stamp > datetime.now(UTC) for stamp in supplied.values()):
+        parser.error("A saved response capture time must be in the past")
     os.umask(0o077)
     live_azure = asyncio.run(capture_azure_price()) if args.capture_azure else None
     if live_azure is not None:
@@ -142,7 +160,7 @@ def main():
         else:
             with path.open("rb") as file:
                 source = file.read(_MAX_PUBLIC_RESPONSE + 1)
-                captured = datetime.fromtimestamp(os.fstat(file.fileno()).st_mtime, UTC)
+            captured = supplied.get(provider)
         if len(source) > _MAX_PUBLIC_RESPONSE:
             raise ValueError("Public price source exceeds the bound")
         decoded = json.loads(source, parse_float=Decimal if provider == "azure" else float)

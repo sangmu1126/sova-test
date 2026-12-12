@@ -2,6 +2,7 @@ import asyncio
 from copy import deepcopy
 from datetime import UTC, datetime
 from decimal import Decimal
+from hashlib import sha256
 import importlib.util
 import json
 from pathlib import Path
@@ -9,7 +10,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from sova.service.direct_cloud_reads import _rates
+from sova.service.direct_cloud_reads import _rates, read_cross_cloud
 
 
 _SPEC = importlib.util.spec_from_file_location(
@@ -55,17 +56,40 @@ def test_incomplete_ambiguous_or_other_meter_is_never_mapped_to_a_price(untruste
         azure_price(untrusted, NOW)
 
 
-def test_public_azure_capture_enters_the_existing_read_model(tmp_path, monkeypatch):
+def test_saved_azure_capture_uses_original_time_and_enters_the_existing_read_model(tmp_path, monkeypatch):
     raw, out = tmp_path / "azure.json", tmp_path / "rates.json"
     values = {key: float(value) if isinstance(value, Decimal) else value for key, value in ROW.items()}
     raw.write_text(json.dumps(catalog(values)))
-    monkeypatch.setattr("sys.argv", ["direct_cloud_pricing", "--azure", str(raw), "--out", str(out)])
+    monkeypatch.setattr("sys.argv", [
+        "direct_cloud_pricing", "--azure", str(raw), "--azure-observed-at", "2021-11-02T09:00:00+09:00",
+        "--out", str(out),
+    ])
     main()
     report = json.loads(out.read_text())
+    assert report["observed_at"] == "2021-11-02T00:00:00+00:00"
+    assert report["rates"][0]["source_sha256"] == sha256(raw.read_bytes()).hexdigest()
     view = _rates(report)
     assert view["rates"][0]["compute_730h_usd"] == "77.380"
     assert view["complete_tco"] is False
     assert view["missing_providers"] == ["aws", "gcp"]
+    console = read_cross_cloud({"monitoring_file": None, "pricing_file": str(out)}, ("tenant", "chat"), NOW,
+                               lambda path: (json.loads(Path(path).read_text()), sha256(out.read_bytes()).hexdigest()))
+    assert console["public_compute"]["state"] == "historical"
+
+
+@pytest.mark.parametrize("provider", ["aws", "azure"])
+@pytest.mark.parametrize("observed_at", [None, "2021-11-02T00:00:00", "2999-01-01T00:00:00Z"])
+def test_saved_price_without_original_time_cannot_be_published(tmp_path, monkeypatch, provider, observed_at):
+    raw, out = tmp_path / "raw.json", tmp_path / "rates.json"
+    raw.write_text("{}")
+    arguments = ["direct_cloud_pricing", f"--{provider}", str(raw), "--out", str(out)]
+    if observed_at:
+        arguments.extend((f"--{provider}-observed-at", observed_at))
+    monkeypatch.setattr("sys.argv", arguments)
+    with pytest.raises(SystemExit) as refusal:
+        main()
+    assert refusal.value.code == 2
+    assert not out.exists()
 
 
 class RetailBody(httpx.AsyncByteStream):
