@@ -171,4 +171,14 @@ ARM64 Versity의 전용 버킷과 실제 TLS OpenBao Agent를 같은 시험에 �
 
 실제 TLS PostgreSQL과 로컬 첨부 파일을 사용했다. 출발지 읽기가 기한에 끝난 경우 목적지 쓰기 0회, 목적지 쓰기가 기한에 끝난 경우 확인 읽기 0회, 사전 복사 확인 도중 만료된 경우 이전 영수증 미발급을 확인했다. 업무 쓰기 차단을 유지한 상태에서 새 실행은 파일을 정확히 대조했다. 암호화 저장소와 독립 TLS PostgreSQL 두 대의 별도 왕복 시험에서 이전 첨부 2개와 복귀 첨부 3개를 확인했다. 사전 복사 1개와 쓰기 차단 직전의 신규 첨부도 포함됐다. 시험 23개와 왕복 3개, DB 시계, 전용 DB·S3 자원 제거가 통과했다. 원문은 `local-dev-records/sova-attachment-relay-dec12-7HhI45/{deadline,deadline-return/native}`에 있고 각 실행 보고서 SHA-256은 `931c5fac7b61678cae1ad8d4d9ded07b97ae4770d25453bbabf37ed1d3443d26`, `43fd07be9cba92b1fc405340c04c0ec5890e17a27c623a29a819a81c47e84eec`다.
 
+### 로컬 시험 중계의 TLS 대기와 장애 관측
+
+`50132f6`의 시험 중계는 접속을 받는 루프와 TLS 협상을 분리한다. 각 연결의 작업 스레드에서 TLS 협상을 수행하고 답이 없는 소켓에는 5초 상한을 적용한다. 검증기는 첫 정상 TLS 연결의 서버 콜백을 통제된 상태에서 잠시 대기시켰고, 그동안 두 번째 정상 연결의 HTTP 200을 확인했다. 이후 첫 연결도 HTTP 200으로 완료했다. 원문 `local-dev-records/sova-attachment-relay-dec12-7HhI45/tls-concurrency.xml`의 SHA-256은 `308594f37f36cde808ae6dd70663984ef80b9e46483053546ac069a6b9dd7a08`이다. [Python TLS 문서](https://docs.python.org/3.12/library/ssl.html#ssl.SSLContext.wrap_socket)
+
+지속 시험은 첨부 쓰기, 기존 파일 읽기, 새 파일 읽기와 암호문 검사를 각각 기록한다. 쓰기 결과를 확인할 수 없었던 경우에만 확인 읽기의 원인 코드도 보존한다. 이 계측으로 직전 45분 시험에서 확인한 18건의 원인을 소급해 판단하지 않는다.
+
+`50132f6`의 45분 시험에서 회차 사이에 1초를 기다렸다. 2,415회 성공, 응답 불가 1회, Agent 토큰 변경 63회이며 가장 긴 표본 간격은 2.122초였다. 실패 시점은 39분 19.122초였고, 기존 첨부를 S3에서 읽는 중 `s3_read_tls`가 기록됐다. 해당 회차의 토큰 파일은 바뀌지 않았다. 쓰기 결과 미확정은 0건이었다. 시험은 무오류 기준에 미달했고 전용 저장소 컨테이너와 볼륨은 정리했다. 원문은 `local-dev-records/sova-attachment-relay-dec12-7HhI45/dense`이며 상태·JUnit SHA-256은 각각 `013cd7690121e3abaf2afee04e145608c84beacdbe5bc84f7b5b115f1d2a1088`, `6ad8b3ce567bf927c117e5e30caa6f7526c976aeebdb3b1101b92b3d431c387b`다.
+
+`165cdd5`부터 S3 TLS 오류에 인증서 검증 실패와 TLS 연결 종료를 각 코드로 남긴다. 최초 회귀에서는 SDK가 별도 유형으로 감싼 호스트명 불일치를 구분하지 못했다. 해당 유형을 추가한 뒤 실제 로컬 저장소에서 주소와 인증서가 맞지 않는 읽기를 구분했고, TLS PostgreSQL·OpenBao·Versity 시험 5개와 SDK 단위 시험 42개가 통과했다. 앱의 첨부 오류는 HTTP 503으로 전달된다. 앞선 45분 시험의 TLS 오류는 상세 원인 미확인으로 보존한다. 원문은 `local-dev-records/sova-attachment-relay-dec12-7HhI45/tls-verified`이며 실행 보고서 SHA-256은 `04d3be7cb7e5b4cc6b71712137f51ef66467e6650a0a4a7cfd2f41cb5fee73fa`다.
+
 관련 시험 3개가 통과했고 DB·Versity 컨테이너·볼륨을 정리했다. 원문은 `local-dev-records/sova-encrypted-current-recheck-dec12-oNOwRC/qualification`에 있다. 양방향 보고서의 SHA-256은 `e3199dea44d704127ffc5761420e825f687d74ead3cb06845d36f422baf46e18`이다.
