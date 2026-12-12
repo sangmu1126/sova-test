@@ -30,6 +30,7 @@ type Rate = {
   hourly_usd: string;
   compute_730h_usd: string;
   source_url: string;
+  freshness?: Frame;
 };
 export type DirectCloud = {
   monitoring: Frame & {
@@ -113,7 +114,13 @@ export function checkDirectCloud(input: unknown): DirectCloud {
           r.source_url !== sources[r.provider] ||
           !/^\d+\.\d{1,12}$/.test(r.hourly_usd) ||
           Number(r.hourly_usd) <= 0 ||
-          !/^\d+\.\d{1,12}$/.test(r.compute_730h_usd),
+          !/^\d+\.\d{1,12}$/.test(r.compute_730h_usd) ||
+          (r.freshness !== undefined &&
+            (!validState(r.freshness) ||
+              r.freshness.state === "unavailable" ||
+              Date.parse(r.freshness.valid_until!) -
+                Date.parse(r.freshness.observed_at!) !==
+                86_400_000)),
       ))
   )
     throw new Error("공개 VM 단가를 확인하지 못했습니다.");
@@ -160,7 +167,7 @@ export function DirectCloudPanel({
   const pauses = monitoring.write_windows_ms || {};
 
   return (
-    <section aria-label="AWS·GCP 횡단 관측">
+    <section aria-label="클라우드 횡단 관측">
       <CloudOperations
         periodic={data.periodic}
         billing={data.billing}
@@ -233,14 +240,11 @@ export function DirectCloudPanel({
             : `${(pauses.failback / 1000).toFixed(2)}초`}
         </p>
       )}
-      <h3>서울 VM 공개 단가 · {state(pricing, tick)}</h3>
+      <h3>서울 VM 공개 단가</h3>
       <p>
         VM 한 대를 730시간 가동하는 가정입니다. 디스크·네트워크·이중 운영 비용과
         실제 청구액은 별도입니다.
       </p>
-      {pricing.observed_at && (
-        <p>가격 조회 시각 {timestamp(pricing.observed_at)}</p>
-      )}
       <table className="workspace-observations-table">
         <thead>
           <tr>
@@ -248,12 +252,13 @@ export function DirectCloudPanel({
             <th>VM 유형</th>
             <th>시간당 USD</th>
             <th>730시간 USD</th>
-            <th>출처</th>
+            <th>출처·수집 시각</th>
           </tr>
         </thead>
         <tbody>
           {rateRows.map((provider) => {
             const rate = rates.find((r) => r.provider === provider);
+            const observation = rate?.freshness ?? pricing;
             return (
               <tr key={provider}>
                 <td>{rateProviders[provider]}</td>
@@ -264,9 +269,22 @@ export function DirectCloudPanel({
                 </td>
                 <td>
                   {rate ? (
-                    <a href={rate.source_url} target="_blank" rel="noreferrer">
-                      공식 단가
-                    </a>
+                    <>
+                      <a
+                        href={rate.source_url}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        공식 단가
+                      </a>
+                      <br />
+                      <small>
+                        {state(observation, tick)} ·{" "}
+                        <time dateTime={observation.observed_at}>
+                          {timestamp(observation.observed_at)}
+                        </time>
+                      </small>
+                    </>
                   ) : (
                     "미확인"
                   )}

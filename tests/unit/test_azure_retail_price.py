@@ -66,7 +66,9 @@ def test_saved_azure_capture_uses_original_time_and_enters_the_existing_read_mod
     ])
     main()
     report = json.loads(out.read_text())
+    assert report["version"] == 2
     assert report["observed_at"] == "2021-11-02T00:00:00+00:00"
+    assert report["rates"][0]["observed_at"] == report["observed_at"]
     assert report["rates"][0]["source_sha256"] == sha256(raw.read_bytes()).hexdigest()
     view = _rates(report)
     assert view["rates"][0]["compute_730h_usd"] == "77.380"
@@ -75,6 +77,7 @@ def test_saved_azure_capture_uses_original_time_and_enters_the_existing_read_mod
     console = read_cross_cloud({"monitoring_file": None, "pricing_file": str(out)}, ("tenant", "chat"), NOW,
                                lambda path: (json.loads(Path(path).read_text()), sha256(out.read_bytes()).hexdigest()))
     assert console["public_compute"]["state"] == "historical"
+    assert console["public_compute"]["rates"][0]["freshness"]["state"] == "historical"
 
 
 @pytest.mark.parametrize("provider", ["aws", "azure"])

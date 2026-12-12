@@ -500,6 +500,8 @@ def main(argv=None):
             "contract_world.py", "qualification_workspace_oidc.py", "qualification_imported_identity.py",
             "qualification_runtime.py", "qualification_workspace_browser.mjs", "qualification_service.py", "qualification_worker.py",
         )])
+        if args.suite == "history":
+            sources.append(repo / "tests/qualification_change_history_browser.mjs")
         generated.extend(sorted(path for path in (repo / "console/dist").rglob("*") if path.is_file()))
     report.update(record_sources(repo, sources, generated))
 
@@ -619,7 +621,8 @@ def main(argv=None):
             else:
                 case = "workspace-change-history"
                 history = json.loads((output / "change-history-browser/result.json").read_text())
-                browser_verified = (history["scoped_billing_visible"] is True and history["fixture_billing_exports"] is True)
+                browser_verified = (history["scoped_billing_visible"] is True and history["fixture_billing_exports"] is True
+                                    and history["provider_rate_capture_visible"] is True and history["fixture_public_rates"] is True)
             identity = json.loads((output / f"{case}-identity.json").read_text())
             report["passed"] = (browser_verified and identity["run_id"].startswith("sova-journey-oidc-")
                                 and identity.get("authorization_form_ready") is True

@@ -31,13 +31,17 @@ def _measure(value, maximum):
     return value
 
 
-def _frame(raw, record_digest, now, ttl):
-    observed = utc(datetime.fromisoformat(raw["observed_at"]))
+def _freshness(observed_at, now, ttl):
+    observed = utc(datetime.fromisoformat(observed_at))
     if observed > now:
         raise ContractError("Future observation")
     until = observed + ttl
     return {"state": "fresh" if now < until else "historical", "observed_at": observed.isoformat(),
-            "valid_until": until.isoformat(), "record_sha256": record_digest}
+            "valid_until": until.isoformat()}
+
+
+def _frame(raw, record_digest, now, ttl):
+    return {**_freshness(raw["observed_at"], now, ttl), "record_sha256": record_digest}
 
 
 def _monitoring(raw, scope, run_id):
@@ -78,13 +82,17 @@ def _monitoring(raw, scope, run_id):
 
 def _rates(raw):
     _keys(raw, "version observed_at kind currency rates")
-    if raw["kind"] != "public_vm_hourly_rates" or raw["currency"] != "USD":
+    if (type(raw["version"]) is not int or raw["version"] not in (1, 2)
+            or raw["kind"] != "public_vm_hourly_rates" or raw["currency"] != "USD"):
         raise ContractError("Expected USD public compute rates")
     if type(raw["rates"]) is not list or not 1 <= len(raw["rates"]) <= len(RATE_PROFILES):
         raise ContractError("Bounded provider rate list required")
-    found = {}
+    found, observed = {}, []
+    fields = "provider region machine hourly_usd source_url source_sha256"
+    if raw["version"] == 2:
+        fields += " observed_at"
     for row in raw["rates"]:
-        _keys(row, "provider region machine hourly_usd source_url source_sha256")
+        _keys(row, fields)
         provider = row["provider"]
         if provider not in RATE_PROFILES or provider in found or (
             row["region"], row["machine"], row["source_url"]
@@ -96,7 +104,11 @@ def _rates(raw):
         item = CostItem("compute", Decimal(price), "USD", row["source_url"], row["source_sha256"])
         if not item.amount:
             raise ContractError("A missing public rate is not zero")
+        if raw["version"] == 2:
+            observed.append(utc(datetime.fromisoformat(row["observed_at"])))
         found[provider] = {**row, "compute_730h_usd": format(item.amount * HOURS, "f")}
+    if observed and min(observed) != utc(datetime.fromisoformat(raw["observed_at"])):
+        raise ContractError("Public rate bundle must preserve its oldest capture time")
     expected = RATE_PROFILES if "azure" in found else PROFILES
     return {"currency": "USD", "hours": HOURS, "rates": list(found.values()),
             "missing_providers": sorted(expected.keys() - found.keys()), "complete_tco": False}
@@ -156,9 +168,13 @@ def read_cross_cloud(spec, scope, now, load):
         if path is not None:
             try:
                 raw, record_digest = load(path)
-                if type(raw["version"]) is not int or raw["version"] != 1:
+                versions = (1, 2) if kind == "public_compute" else (1,)
+                if type(raw["version"]) is not int or raw["version"] not in versions:
                     raise ContractError("Unsupported direct-cloud record")
                 body = reader(raw)
+                if kind == "public_compute" and raw["version"] == 2:
+                    for rate in body["rates"]:
+                        rate["freshness"] = _freshness(rate.pop("observed_at"), now, ttl)
                 frames[kind] = {**_frame(raw, record_digest, now, ttl), **body}
             except (OSError, ContractError, KeyError, TypeError, ValueError, OverflowError, InvalidOperation):
                 frames[kind] = {"state": "unavailable", "reason": "collector_record_invalid_or_unreadable"}

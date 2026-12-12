@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sova.domain.contracts import ContractError
 from sova.domain.costs import COST_CATEGORIES, TRANSITION_CATEGORIES
+from sova.service.direct_cloud_reads import RATE_PROFILES
 from sova.service.operational_reads import OperationalReadModels
 from sova.service.control_plane import (
     ControlPlane,
@@ -699,6 +700,33 @@ def test_cloud_health_and_compute_pricing_project_independently(tmp_path):
     assert str(tmp_path) not in json.dumps(projected)
     assert "cross_cloud" not in reader.read("other", "orders")
     assert "cross_cloud" not in reader.read("tenant", "other")
+
+
+@pytest.mark.parametrize("invalid", [None, "future_row", "incorrect_bundle_time"])
+def test_public_rate_recency_is_bound_to_each_capture(tmp_path, invalid):
+    entry, _, _, path, rates = direct_cloud(tmp_path)
+    old = NOW - timedelta(days=1)
+    region, machine, url = RATE_PROFILES["azure"]
+    rates.update(version=2, observed_at=old.isoformat())
+    rates["rates"][0]["observed_at"] = NOW.isoformat()
+    rates["rates"].append({"provider": "azure", "region": region, "machine": machine,
+                          "source_url": url, "hourly_usd": "0.106", "source_sha256": "b" * 64,
+                          "observed_at": old.isoformat()})
+    if invalid == "future_row":
+        rates["rates"][0]["observed_at"] = (NOW + timedelta(microseconds=1)).isoformat()
+    if invalid == "incorrect_bundle_time":
+        rates["observed_at"] = NOW.isoformat()
+    path.write_text(json.dumps(rates))
+    result = OperationalReadModels([entry], clock=lambda: NOW).read("tenant", "orders")["cross_cloud"]
+    assert result["monitoring"]["state"] == "fresh"
+    frame = result["public_compute"]
+    if invalid:
+        assert frame["state"] == "unavailable" and "rates" not in frame
+    else:
+        assert frame["state"] == "historical"
+        aws, azure = frame["rates"]
+        assert aws["freshness"]["state"] == "fresh" and aws["freshness"]["observed_at"] == NOW.isoformat()
+        assert azure["freshness"]["state"] == "historical" and azure["freshness"]["valid_until"] == NOW.isoformat()
 
 
 @pytest.mark.parametrize("invalid", ["foreign_run", "incomplete", "fabricated_counts", "secret", "future"])

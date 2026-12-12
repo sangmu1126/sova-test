@@ -46,7 +46,8 @@ try {
   await mark("scoped-billing");
   const billingResponse = await billing;
   const billingBody = await billingResponse.text();
-  const focus = JSON.parse(billingBody).focus_billing;
+  const operational = JSON.parse(billingBody);
+  const focus = operational.focus_billing;
   if (billingResponse.status() !== 200 || focus?.complete_invoice !== false ||
       focus.comparison_authorized !== false || focus.authorizes_execution !== false ||
       focus.sources.length !== 3 || /987654\.32|fixture-private-|unselected-app/.test(billingBody))
@@ -64,6 +65,23 @@ try {
     const row = costs.getByRole("row").filter({ hasText: provider + "-billing-fixture" });
     for (const heading of headings) await row.getByText(heading, { exact: true }).waitFor();
   }
+  await mark("public-rate-capture");
+  const prices = operational.cross_cloud?.public_compute;
+  if (prices?.state !== "historical" || prices?.complete_tco !== false)
+    throw new Error("Unexpected aggregate public pricing scope");
+  const pricing = page.getByRole("region", { name: "클라우드 횡단 관측" });
+  for (const [provider, label, expected, visible] of [
+    ["aws", "AWS EC2", "fresh", "최신 수집 기록"],
+    ["azure", "Azure VM", "historical", "과거 기록"],
+  ]) {
+    const rate = prices.rates.find(row => row.provider === provider);
+    if (rate?.freshness?.state !== expected) throw new Error("Missing provider observation window");
+    const row = pricing.getByRole("row").filter({ hasText: label });
+    await row.getByText(new RegExp(visible)).waitFor();
+    if (await row.locator("time").getAttribute("datetime") !== rate.freshness.observed_at)
+      throw new Error("The provider capture time was not displayed");
+  }
+  await pricing.screenshot({ path: join(c.directory, "public-rates.png") });
   await mark("readiness");
   const readinessResponse = await readiness;
   const observation = await readinessResponse.json();
@@ -98,7 +116,7 @@ try {
   if (await page.getByText(c.event, { exact: true }).count()) throw new Error("History remained after logout");
   console.log(JSON.stringify({ pkce, token_exchanges: tokenExchanges, history_http_status: response.status(),
     readiness_http_status: readinessResponse.status(), signed_readiness_visible: true, artifact_digest_visible: true, bounded_client_completion_visible: true,
-    billing_http_status: billingResponse.status(), scoped_billing_visible: true,
+    billing_http_status: billingResponse.status(), scoped_billing_visible: true, provider_rate_capture_visible: true,
     incomplete_run_visible: true,
     private_app_absent: true, persistent_tokens_absent: true, logout_cleared: true, page_errors: errors }));
 } catch {

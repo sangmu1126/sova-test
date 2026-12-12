@@ -177,9 +177,9 @@ def main():
         rows.append({
             "provider": provider, "region": region, "machine": machine,
             "hourly_usd": format(Decimal(hourly).normalize(), "f"),
-            "source_url": url, "source_sha256": sha256(source).hexdigest(),
+            "source_url": url, "source_sha256": sha256(source).hexdigest(), "observed_at": observed.isoformat(),
         })
-    report = {"version": 1, "observed_at": min(dates).isoformat(), "currency": "USD",
+    report = {"version": 2, "observed_at": min(dates).isoformat(), "currency": "USD",
               "kind": "public_vm_hourly_rates", "rates": rows}
     projected = _rates(report)
     with args.out.open("x") as output:
