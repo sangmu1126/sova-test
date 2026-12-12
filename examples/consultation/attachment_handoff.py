@@ -74,15 +74,21 @@ def _database(conn):
     return conn.info.host, conn.info.port, conn.info.dbname
 
 
-def _transfer(entry, source, destination, deadline, *, staged=False):
+def _require_handoff_time(deadline):
     if monotonic() >= deadline:
         raise AttachmentHandoffBlocked("Attachment handoff deadline reached")
+
+
+def _transfer(entry, source, destination, deadline, *, staged=False):
+    _require_handoff_time(deadline)
     attachment_id, checksum, size = entry
     if not staged:
         payload = source.get(attachment_id)
         if len(payload) != size or hashlib.sha256(payload).hexdigest() != checksum:
             raise AttachmentHandoffBlocked("Source attachment differs from its application record")
+        _require_handoff_time(deadline)
         destination.put(attachment_id, payload)
+        _require_handoff_time(deadline)
     observed = destination.get(attachment_id)
     if len(observed) != size or hashlib.sha256(observed).hexdigest() != checksum:
         raise AttachmentHandoffBlocked("Destination attachment readback differs")
@@ -113,6 +119,7 @@ def transfer_attachments(
     conn, *, schema, expected_epoch, source, destination, timeout_seconds=120, staged=None
 ):
     _validate(schema, expected_epoch, source, destination, timeout_seconds)
+    deadline = monotonic() + timeout_seconds
     reused = frozenset()
     if staged is not None:
         if (not isinstance(staged, StagedAttachments) or staged.schema != schema
@@ -120,7 +127,7 @@ def transfer_attachments(
                 or staged.destination is not destination or monotonic() >= staged.expires):
             raise AttachmentHandoffBlocked("Attachment staging does not match the closed writer and stores")
         reused = frozenset(staged.entries)
-    deadline = monotonic() + timeout_seconds
+        deadline = min(deadline, staged.expires)
     table = sql.Identifier(schema)
     control_key = int.from_bytes(
         hashlib.sha256(schema.encode()).digest()[:8], "big", signed=True
@@ -146,8 +153,7 @@ def transfer_attachments(
                 + b"\n"
             )
             size_total += entry[2]
-        if monotonic() >= deadline:
-            raise AttachmentHandoffBlocked("Attachment handoff deadline reached")
+        _require_handoff_time(deadline)
 
     receipt = {
         "scope": "reference_app_attachments",

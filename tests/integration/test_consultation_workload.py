@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import ExitStack
+from dataclasses import replace
 from datetime import timedelta
 import hashlib
 from threading import Barrier, Event
@@ -17,6 +18,7 @@ pytest.importorskip(
 pytest.importorskip("opentelemetry.sdk")
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
+from examples.consultation import attachment_handoff
 from examples.consultation.operator import prepare, set_writes
 from examples.consultation.objects import LocalObjects
 from examples.consultation.service import ATTACHMENT_CONCURRENCY, create_app
@@ -340,6 +342,64 @@ def test_storage_response_loss_leaves_no_ready_metadata_and_retry_converges(
             ).fetchone()[0]
             == 1
         )
+
+
+@pytest.mark.parametrize("expires_during,expected", [
+    ("source_read", ["source_read"]),
+    ("target_write", ["source_read", "target_write"]),
+    ("staged_read", ["staged_read"]),
+])
+def test_attachment_handoff_stops_at_the_next_boundary_after_expiry(
+    consultation, tmp_path, monkeypatch, expires_during, expected,
+):
+    app = consultation["clients"][0]
+    schema = consultation["schema"]
+    room, key = consultation["users"][0]["room_id"], str(uuid4())
+    content = b"synthetic handoff attachment"
+    upload = app.put(f"/api/rooms/{room}/attachments/{key}", content=content,
+                     headers={"Content-Type": "application/octet-stream", "X-Filename": "trial.txt"})
+    assert upload.status_code == 200
+    source = consultation["objects"]
+    target = LocalObjects(tmp_path / "destination-objects")
+    staged = None
+    calls, clock = [], 100.0
+
+    def record(operation, step):
+        def call(*args):
+            nonlocal clock
+            calls.append(step)
+            result = operation(*args)
+            if step == expires_during:
+                clock = 101.0
+            return result
+        return call
+
+    with psycopg.connect(consultation["dsn"], autocommit=True) as owner:
+        if expires_during == "staged_read":
+            staged = attachment_handoff.stage_ready_attachments(
+                owner, schema=schema, expected_epoch=app.get("/health").json()["writer_epoch"],
+                source=source, destination=target,
+            )
+            staged = replace(staged, expires=101.0)
+        epoch = set_writes(owner, schema=schema, enabled=False)
+        with monkeypatch.context() as delay:
+            delay.setattr(attachment_handoff, "monotonic", lambda: clock)
+            delay.setattr(source, "get", record(source.get, "source_read"))
+            delay.setattr(target, "put", record(target.put, "target_write"))
+            delay.setattr(target, "get", record(target.get, "staged_read"))
+            with pytest.raises(attachment_handoff.AttachmentHandoffBlocked, match="deadline reached"):
+                attachment_handoff.transfer_attachments(
+                    owner, schema=schema, expected_epoch=epoch, source=source, destination=target,
+                    timeout_seconds=10 if staged else 1, staged=staged,
+                )
+        assert app.get("/health").json()["writes_enabled"] is False
+        assert calls == expected
+        assert (target.root / key).exists() is (expires_during != "source_read")
+        receipt = attachment_handoff.transfer_attachments(
+            owner, schema=schema, expected_epoch=epoch, source=source, destination=target,
+        )
+        assert receipt["attachments_verified"] == 1 and receipt["authorizes_execution"] is False
+        assert target.get(key) == content
 
 
 def test_app_role_cannot_disable_gate_or_rewrite_audit(consultation):
