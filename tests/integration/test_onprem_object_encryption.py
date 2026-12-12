@@ -957,8 +957,15 @@ def test_transit_fixture_removes_objects_beyond_the_first_page(s3_stores):
     assert missing.value.response["ResponseMetadata"]["HTTPStatusCode"] == 404
 
 
-def test_real_immutable_attachment_survives_unavailable_write_readback(protected_store, monkeypatch):
-    objects, root, bucket = protected_store
+@pytest.fixture
+def relay_protected_store(protected_store):
+    if protected_store[1].meta.endpoint_url.startswith("https://"):
+        pytest.skip("Controlled S3 response injection requires the test relay")
+    return protected_store
+
+
+def test_real_immutable_attachment_survives_unavailable_write_readback(relay_protected_store, monkeypatch):
+    objects, root, bucket = relay_protected_store
     attachment = str(uuid4())
     content = b"owned encrypted read-back fixture"
     location = {"Bucket": bucket, "Key": f"{PREFIX}/{attachment}"}
@@ -987,8 +994,8 @@ def test_real_immutable_attachment_survives_unavailable_write_readback(protected
     assert objects.get(attachment) == content
 
 
-def test_conditional_conflict_only_reads_the_existing_real_encrypted_attachment(protected_store, monkeypatch):
-    objects, root, bucket = protected_store
+def test_conditional_conflict_only_reads_the_existing_real_encrypted_attachment(relay_protected_store, monkeypatch):
+    objects, root, bucket = relay_protected_store
     attachment, content = str(uuid4()), b"owned immutable attachment"
     objects.put(attachment, content)
     location = {"Bucket": bucket, "Key": f"{PREFIX}/{attachment}"}

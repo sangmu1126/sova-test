@@ -299,8 +299,9 @@ def main(argv=None):
             selector, suite_timeout = ("storage_credentials_rotate_without_restarting or "
                                        "consultation_attachment_api_remains_usable or "
                                        "consultation_http_uses_encrypted_destination or "
-                                       "conditional_conflict_only_reads_the_existing_real_encrypted_attachment or "
                                        "unauthorized_storage_principal_and_wrong_cert_hostname"), 420
+            if storage_ca is None:
+                selector += " or conditional_conflict_only_reads_the_existing_real_encrypted_attachment"
         else:
             tests, selector, suite_timeout = ("tests/integration/test_consultation_data_transition.py",), None, 420
     elif args.suite == "ai-transport":
@@ -658,7 +659,8 @@ def main(argv=None):
             if evidence.is_file():
                 report["ai_schema_upgrade_sha256"] = sha256(evidence.read_bytes()).hexdigest()
         if args.suite == "attachment-rotation":
-            report["passed"] = report["passed"] and counts["tests"] == 5 and counts["skipped"] == 0
+            expected_tests = 5 if storage_ca is None else 4
+            report["passed"] = report["passed"] and counts["tests"] == expected_tests and counts["skipped"] == 0
         if args.suite == "platform-exit":
             evidence = output / "customer-operations-after-platform-exit.json"
             report["passed"] = report["passed"] and evidence.is_file()
