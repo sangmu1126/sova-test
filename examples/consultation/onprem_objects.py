@@ -57,6 +57,20 @@ def encode(value):
     return base64.b64encode(value).decode("ascii")
 
 
+def _s3_tls_reason(operation, error):
+    from urllib3.exceptions import SSLError as WrappedSSLError
+    from urllib3.util.ssl_match_hostname import CertificateError as HostnameError
+
+    transport = error.kwargs.get("error")
+    if isinstance(transport, WrappedSSLError) and len(transport.args) == 1:
+        transport = transport.args[0]
+    if isinstance(transport, (ssl.SSLCertVerificationError, HostnameError)):
+        return f"s3_{operation}_tls_peer_identity"
+    if isinstance(transport, (ssl.SSLEOFError, ssl.SSLZeroReturnError)):
+        return f"s3_{operation}_tls_interrupted"
+    return f"s3_{operation}_tls"
+
+
 class TransitCipher:
     def __init__(self, *, endpoint, ca_file, token_file, mount, key, scope, client_pem_file=None):
         if (
@@ -325,8 +339,8 @@ class OnPremS3Objects:
                 raise ObjectUnavailable("s3_write_unavailable") from None
         except (ConnectionClosedError, ReadTimeoutError):
             pass  # The object server may have committed the PUT before the response was lost.
-        except SSLError:
-            raise ObjectUnavailable("s3_write_tls") from None
+        except SSLError as error:
+            raise ObjectUnavailable(_s3_tls_reason("write", error)) from None
         except BotoCoreError:
             raise ObjectUnavailable("s3_write_transport") from None
         else:
@@ -381,8 +395,8 @@ class OnPremS3Objects:
             if status == 404 or error in {"404", "NoSuchKey"}:
                 raise ObjectUnavailable("s3_read_not_found") from None
             raise ObjectUnavailable("s3_read_unavailable") from None
-        except SSLError:
-            raise ObjectUnavailable("s3_read_tls") from None
+        except SSLError as error:
+            raise ObjectUnavailable(_s3_tls_reason("read", error)) from None
         except (ConnectTimeoutError, EndpointConnectionError):
             raise ObjectUnavailable("s3_read_connection") from None
         except ReadTimeoutError:

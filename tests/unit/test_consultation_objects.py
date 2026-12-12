@@ -15,6 +15,7 @@ from botocore import exceptions
 from botocore.response import StreamingBody
 from botocore.stub import Stubber
 import pytest
+from urllib3.exceptions import SSLError as WrappedSSLError
 
 from examples.consultation.objects import S3Objects, ObjectUnavailable
 from examples.consultation.onprem_objects import OnPremS3Objects, TransitCipher, _RotatingS3Client
@@ -61,6 +62,10 @@ def test_transit_returns_only_safe_tls_diagnosis_and_never_retries(monkeypatch, 
 
 @pytest.mark.parametrize("failure,reason", [
     (exceptions.SSLError(endpoint_url="https://storage.fixture", error="bad certificate"), "s3_read_tls"),
+    (exceptions.SSLError(endpoint_url="https://storage.fixture", error=WrappedSSLError(
+        ssl.SSLCertVerificationError("private diagnostic"))), "s3_read_tls_peer_identity"),
+    (exceptions.SSLError(endpoint_url="https://storage.fixture", error=WrappedSSLError(
+        ssl.SSLEOFError("private diagnostic"))), "s3_read_tls_interrupted"),
     (exceptions.EndpointConnectionError(endpoint_url="https://storage.fixture"), "s3_read_connection"),
     (exceptions.ReadTimeoutError(endpoint_url="https://storage.fixture"), "s3_read_timeout"),
     (exceptions.ConnectionClosedError(endpoint_url="https://storage.fixture"), "s3_read_interrupted"),

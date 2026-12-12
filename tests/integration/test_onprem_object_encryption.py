@@ -376,8 +376,10 @@ def unavailable_reason(error):
         "transit_tls_client_rejected", "transit_tls_interrupted", "transit_tls_peer_error",
         "transit_credential_unavailable", "transit_client_identity_unavailable",
         "s3_write_denied", "s3_write_unavailable", "s3_write_transport", "s3_write_unconfirmed", "s3_write_tls",
+        "s3_write_tls_peer_identity", "s3_write_tls_interrupted",
         "s3_read_metadata_invalid", "s3_read_integrity_failed", "s3_read_denied", "s3_read_not_found",
         "s3_read_unavailable", "s3_read_transport", "s3_read_tls", "s3_read_connection",
+        "s3_read_tls_peer_identity", "s3_read_tls_interrupted",
         "s3_read_timeout", "s3_read_interrupted", "attachment_ciphertext_invalid",
         "s3_credentials_unavailable",
     }:
@@ -1096,7 +1098,7 @@ def test_transit_server_ca_rotates_for_an_existing_token_authenticated_client(tm
 
 
 def test_unauthorized_storage_principal_and_wrong_cert_hostname(
-    protected_store, s3_stores, transit
+    protected_store, s3_stores, transit, monkeypatch
 ):
     objects, root, bucket = protected_store
     attachment = str(uuid4())
@@ -1111,6 +1113,12 @@ def test_unauthorized_storage_principal_and_wrong_cert_hostname(
     root_objects = OnPremS3Objects(root, bucket=bucket, prefix=PREFIX, cipher=objects._cipher)
     with pytest.raises(ObjectUnavailable, match="^s3_read_not_found$"):
         root_objects.get(str(uuid4()))
+    with monkeypatch.context() as config:
+        endpoint = os.environ["CONSULTATION_ONPREM_S3_ENDPOINT"]
+        config.setenv("CONSULTATION_ONPREM_S3_ENDPOINT", endpoint.replace("localhost", "127.0.0.1"))
+        with closing(configured_onprem_objects()) as mismatched:
+            with pytest.raises(ObjectUnavailable, match="^s3_read_tls_peer_identity$"):
+                mismatched.get(attachment)
     endpoint, _, ca_file, _, token_file, _, _, _ = transit
     direct_ip = endpoint.replace("localhost", "127.0.0.1")
     cipher = TransitCipher(
