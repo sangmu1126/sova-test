@@ -1145,8 +1145,11 @@ def test_unauthorized_storage_principal_and_wrong_cert_hostname(
     with pytest.raises(ObjectUnavailable, match="^s3_read_not_found$"):
         root_objects.get(str(uuid4()))
     with monkeypatch.context() as config:
-        endpoint = os.environ["CONSULTATION_ONPREM_S3_ENDPOINT"]
-        config.setenv("CONSULTATION_ONPREM_S3_ENDPOINT", endpoint.replace("localhost", "127.0.0.1"))
+        if urlsplit(root.meta.endpoint_url).scheme == "https":
+            config.setenv("CONSULTATION_ONPREM_S3_CA_FILE", str(transit[2]))
+        else:
+            endpoint = os.environ["CONSULTATION_ONPREM_S3_ENDPOINT"]
+            config.setenv("CONSULTATION_ONPREM_S3_ENDPOINT", endpoint.replace("localhost", "127.0.0.1"))
         with closing(configured_onprem_objects()) as mismatched:
             with pytest.raises(ObjectUnavailable, match="^s3_read_tls_peer_identity$"):
                 mismatched.get(attachment)

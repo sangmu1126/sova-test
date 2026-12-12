@@ -35,13 +35,16 @@ def s3_stores():
     urls = [u.strip() for u in endpoints.split(",") if u.strip()]
     parsed = [urlparse(url) for url in urls]
     if len(urls) not in (1, 2) or any(
-        url.scheme not in {"http", "https"} or url.hostname not in {"127.0.0.1", "localhost", "::1"}
+        url.scheme not in {"http", "https"}
+        or url.hostname not in {"127.0.0.1", "localhost", "::1"}
+        or url.username is not None or url.password is not None
+        or url.path not in {"", "/"} or url.query or url.fragment
         for url in parsed
     ):
         raise pytest.UsageError("Object-storage tests run only against loopback stores")
     ca_file = os.environ.get("SOVA_TEST_S3_CA_FILE")
     if any(url.scheme == "https" for url in parsed) and (
-        not ca_file or not Path(ca_file).is_file()
+        not ca_file or not Path(ca_file).is_absolute() or not Path(ca_file).is_file()
     ):
         raise pytest.UsageError("HTTPS object-storage tests require SOVA_TEST_S3_CA_FILE")
     source_url, target_url = urls[0], urls[-1]
@@ -51,8 +54,14 @@ def s3_stores():
         raise pytest.UsageError("Two writer accounts expected: application, other")
     platform = (_pair(os.environ["SOVA_TEST_S3_PLATFORM"])
                 if os.environ.get("SOVA_TEST_S3_PLATFORM") else None)
-    config = botocore.config.Config(retries={"max_attempts": 1}, connect_timeout=5,
-                                    read_timeout=30)
+    config = botocore.config.Config(
+        s3={"addressing_style": "path"},
+        ignore_configured_endpoint_urls=True,
+        proxies={},
+        retries={"max_attempts": 1},
+        connect_timeout=5,
+        read_timeout=30,
+    )
 
     def client(url, credentials):
         return boto3.client("s3", endpoint_url=url, aws_access_key_id=credentials[0],
